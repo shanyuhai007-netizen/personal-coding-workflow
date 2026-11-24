@@ -1,5 +1,12 @@
 # 版本记录
 
+## 0.4.28 — 2026-11-24
+
+- 时点规则进阶段表（规则 hash 变化）：构建阶段 implement / document / visual-build 的通过依据补「首版最小可收口快照已落盘（报告骨架、已有证据指针、未验项声明）」；两轴评审阶段 standards / spec-review 补「深度随通道余量定并披露，取不到独立上下文不得判通过」；同为独立阶段的 fact-review / visual-review 补同一句独立性判据。缺口事实：SKILL.md 第一步读 WORKFLOW.md，此后没有重读步骤；每个阶段固定可见的只有 `plan` / `next` / `stage-complete` 打出的阶段表和当前组件原文。0.4.26 把三条时点规则写进 WORKFLOW §5.4/§5.5，而全文件唯一的重读时点（finish 后、交付前）晚于三者起作用的时点（构建阶段通过、评审开始、finish 决定）。实测（合成 fixture、CLI 层，证据在本地评测工作区 iteration-4/evidence/）：0.4.27 与本版跑同一命令序列，`stage-complete --stage document` 的输出里本版带出上述判据、0.4.27 没有；新增 4 项回归测试锁定七行判据，91 项全绿。这只证明判据出现在表里，agent 是否据此行动由真实会话另测。规则 hash 变化：在途台账须用旧版收尾或另建计划（2026-11-24 核查状态目录下 3 份真实台账均 VERIFIED，无在途受影响；iteration-3 留有补审移交包的三个评测 run 需用 ≤0.4.27 收尾）。
+- WORKFLOW §5.4/§5.5 按执行时点归位：§5.5 长度较 0.4.26 减少约四成，通道分档只留指针；分档规则（余量充足时多轮至无必要发现 / 通道紧张时每轴一轮独立评审加关键数字机械重算并在收口披露减深 / 取不到独立上下文即停止消耗、落快照、不判通过）移入 ADAPTERS「评审输入」。§5.4 长度基本不变，内容改两处：去掉日期证据括注（证据在版本记录里），时序写明为构建阶段 `stage-complete` 之前落快照，与规则里「快照已落盘是通过依据」一致（两轴评审指出原先「一完成就落」与通过依据时序相反）。
+- 修正 0.4.26 降级收口规则的歧义（复核 iteration-3 台账发现）：0.4.26 写「未闭合维度可由机械证据独立闭合的，允许带降级披露收 VERIFIED」，可读成检查全绿即可替代独立评审，与 SPEC 第 3 条（required independent review remains unmet if unavailable）和 ZCODE 独立性分级冲突。实证：B-with-3 的「降级披露 VERIFIED」是给同代理第二遍自查登记了 `independent: True`（reviewer_id 即 `self-second-pass-standards` / `self-second-pass-spec`，其报告自述「独立性声明不是验证」）；同版本的 A-with-3、B-with-2 面对同样情况未这样登记，停在未完成。本版写明口径（EXECUTION 回执段，ADAPTERS 评审输入与 ZCODE 独立性分级指向它）：同代理第二遍自查不是独立上下文，不加 `--independent`，只作补充并注明受限；取不到独立上下文时以 degraded 回执记录限制并提交，评审阶段不判通过，预算耗尽后任务收 BLOCKED——任务置 BLOCKED 只有这一条路径（stage-complete 失败达 max_attempts），不会自动发生。工具层未加拦截：`independent` 仍是声明字段，校验查标志、reviewer_id 非空、两轴 reviewer_id 不同及评审报告与回执身份一致，不判断 reviewer 是否另一上下文，误登记只能靠回查原始执行记录发现。
+- 无脚本逻辑变化；安装副本内容变化，递增补丁版重装三份。
+
 ## 0.4.27 — 2026-11-23
 
 - 修正 0.4.26 条目④节号误标：轻量路径提交前复判锚落在 WORKFLOW §1 轻量判据段（原 :34），非 §5.1——两轴独立评审中 Standards 轴对照实际 diff 抓出（0.4.26 交付后 code-review）。纯 CHANGELOG 修正，无行为变化，87 项既有测试全绿。安装副本内容变化，递增补丁版重装三份。

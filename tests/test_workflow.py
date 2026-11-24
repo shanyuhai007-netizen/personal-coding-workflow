@@ -500,6 +500,48 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.state()['status'], 'VERIFIED')
         self.assertEqual(self.state()['external_actions'], {})
 
+    def table_row(self, result, stage):
+        """The stage-table row exactly as the CLI printed it for one stage."""
+        rows = [line for line in result.stdout.splitlines() if line.startswith('| ' + stage + ' · ')]
+        self.assertEqual(len(rows), 1, result.stdout)
+        return rows[0]
+
+    def test_table_printed_after_a_build_stage_passes_carries_the_snapshot_criterion(self):
+        # The snapshot rule applies the moment a build stage passes. WORKFLOW.md is read once
+        # at task start, so the rule has to be in the table that stage-complete prints then.
+        self.assertEqual(self.plan().returncode, 0)
+        self.assertEqual(self.complete('preflight').returncode, 0)
+        result = self.complete('document')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = self.table_row(result, 'document')
+        self.assertIn('最小可收口快照已落盘', row)
+        self.assertTrue(row.rstrip().endswith('通过 |'), row)
+
+    def test_implement_and_review_rows_carry_their_time_point_criteria(self):
+        result = self.plan(behavior_change=True, nontrivial=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        table = self.cli('next', self.record)
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('最小可收口快照已落盘', self.table_row(table, 'implement'))
+        for stage in ('standards', 'spec-review'):
+            with self.subTest(stage=stage):
+                row = self.table_row(table, stage)
+                self.assertIn('深度随通道余量定并披露', row)
+                self.assertIn('取不到独立上下文不得判通过', row)
+
+    def test_independent_visual_stages_carry_their_time_point_criteria(self):
+        self.assertEqual(self.plan(visual_change=True).returncode, 0)
+        table = self.cli('next', self.record)
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('最小可收口快照已落盘', self.table_row(table, 'visual-build'))
+        self.assertIn('取不到独立上下文不得判通过', self.table_row(table, 'visual-review'))
+
+    def test_fact_review_row_carries_the_independence_criterion(self):
+        self.assertEqual(self.plan(intent='design', formal_decision=True, nontrivial=True).returncode, 0)
+        table = self.cli('next', self.record)
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('取不到独立上下文不得判通过', self.table_row(table, 'fact-review'))
+
     def test_old_task_receipt_dependencies_and_degraded_do_not_pass(self):
         self.assertEqual(self.plan().returncode, 0)
         self.assertIn('Dependencies unmet', self.complete('verify').stderr)

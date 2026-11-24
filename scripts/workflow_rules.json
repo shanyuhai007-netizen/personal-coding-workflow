@@ -125,7 +125,7 @@
       },
       "components": [],
       "independent": true,
-      "done_when": "从原始材料独立核验关键事实、语义和推论",
+      "done_when": "从原始材料独立核验关键事实、语义和推论；取不到独立上下文不得判通过",
       "after": [
         "research",
         "measure",
@@ -230,7 +230,7 @@
       "components": [
         "tdd"
       ],
-      "done_when": "公共边界逐切片red→green；已有实现可核验复用",
+      "done_when": "公共边界逐切片red→green；已有实现可核验复用；首版最小可收口快照已落盘（报告骨架、已有证据指针、未验项声明）",
       "after": [
         "clarify",
         "research",
@@ -255,7 +255,7 @@
       },
       "components": [],
       "scope": "tree",
-      "done_when": "范围内文档完成，相称检查通过",
+      "done_when": "范围内文档完成，相称检查通过；首版最小可收口快照已落盘（报告骨架、已有证据指针、未验项声明）",
       "after": [
         "clarify",
         "research",
@@ -278,7 +278,7 @@
         ]
       },
       "components": [],
-      "done_when": "范围内视觉实现完成，必要行为检查通过",
+      "done_when": "范围内视觉实现完成，必要行为检查通过；首版最小可收口快照已落盘（报告骨架、已有证据指针、未验项声明）",
       "after": [
         "visual-direction",
         "web",
@@ -321,7 +321,7 @@
       "components": [
         "ui-taste-loop"
       ],
-      "done_when": "按视觉适配协议核验最终截图，必需缺陷已处理、无重要回退、审计及真值有依据",
+      "done_when": "按视觉适配协议核验最终截图，必需缺陷已处理、无重要回退、审计及真值有依据；取不到独立上下文不得判通过",
       "after": [
         "implement",
         "visual-build",
@@ -371,7 +371,7 @@
       ],
       "scope": "tree",
       "independent": true,
-      "done_when": "完整交付树Standards评审无未解决必要发现",
+      "done_when": "完整交付树Standards评审无未解决必要发现；深度随通道余量定并披露，取不到独立上下文不得判通过",
       "after": [
         "verify",
         "spec",
@@ -398,7 +398,7 @@
       ],
       "scope": "tree",
       "independent": true,
-      "done_when": "完整交付树Spec评审无未解决必要发现",
+      "done_when": "完整交付树Spec评审无未解决必要发现；深度随通道余量定并披露，取不到独立上下文不得判通过",
       "after": [
         "verify",
         "spec",
