@@ -51,6 +51,17 @@ class ReadingTests(unittest.TestCase):
         path.write_text(''.join(json.dumps(record) + '\n' for record in records) + tail)
         return path
 
+    def assert_unavailable_cost_file(self, result, code, *reason_parts):
+        """The run exited with code and its stdout is the unavailable --cost file, whose reason names each part."""
+        self.assertEqual(result.returncode, code, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual({key: reading[key] for key in ('basis', 'last_request')},
+                         {'basis': 'unavailable', 'last_request': {'basis': 'unavailable'}})
+        self.assertEqual(set(reading), {'basis', 'last_request', 'reason'})
+        for part in reason_parts:
+            self.assertIn(part, reading['reason'])
+        return reading
+
     def test_help_states_read_only_and_zcode_only(self):
         result = self.cli('--help')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -70,9 +81,9 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['session'], MAIN)
         self.assertEqual(reading['kind'], 'main')
         self.assertEqual(reading['source'], str(path))
-        self.assertEqual(reading['last_request']['basis'],
-                         'ZCode model-io last main_turn response.usage.inputTokens, session ' + MAIN
-                         + ', completed 2026-12-02T10:05:00.000Z')
+        basis = 'ZCode model-io last main_turn response.usage.inputTokens, session ' + MAIN + ', completed 2026-12-02T10:05:00.000Z'
+        self.assertEqual(reading['last_request']['basis'], basis)
+        self.assertEqual(reading['basis'], basis)  # The object is a --cost file as is.
 
     def test_truncated_last_line_is_skipped_for_the_complete_record_before_it(self):
         cut = json.dumps(main_record(60000, '2026-12-02T10:09:00.000Z'))[:40]
@@ -87,11 +98,10 @@ class ReadingTests(unittest.TestCase):
     def test_missing_rollout_file_reports_unavailable(self):
         (self.root / 'cli' / 'rollout').mkdir(parents=True)
         result = self.cli('--root', self.root, '--session', MAIN, '--json')
-        self.assertEqual(result.returncode, 1, result.stderr)
-        reading = json.loads(result.stdout)
-        self.assertEqual(reading['last_request'], {'basis': 'unavailable'})
-        self.assertIn('model-io-' + MAIN + '.jsonl', reading['reason'])
-        self.assertEqual(set(reading), {'last_request', 'reason'})
+        reading = self.assert_unavailable_cost_file(result, 1, 'model-io-' + MAIN + '.jsonl', 'not found')
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(reading['reason'],
+                         'rollout file not found: ' + str(self.root / 'cli' / 'rollout' / ('model-io-' + MAIN + '.jsonl')))
 
     def test_unusable_rollout_content_reports_unavailable(self):
         title_only = [main_record(318, '2026-12-02T10:00:00.000Z', query='session_title', messages=1)]
@@ -105,12 +115,7 @@ class ReadingTests(unittest.TestCase):
             with self.subTest(label):
                 path = self.rollout(MAIN, records, tail=tail)
                 result = self.cli('--root', self.root, '--session', MAIN, '--json')
-                self.assertEqual(result.returncode, 1, result.stderr)
-                reading = json.loads(result.stdout)
-                self.assertEqual(reading['last_request'], {'basis': 'unavailable'})
-                self.assertEqual(set(reading), {'last_request', 'reason'})
-                self.assertIn(reason, reading['reason'])
-                self.assertIn(path.name, reading['reason'])
+                self.assert_unavailable_cost_file(result, 1, reason, path.name)
 
     def test_text_output_names_the_reading_or_the_unavailable_reason(self):
         self.rollout(MAIN, [main_record(114361, '2026-12-02T10:05:00.000Z')])
@@ -125,8 +130,10 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(result.stdout, '')
         self.assertIn('not found', result.stderr)
-        self.assertIn('{"last_request": {"basis": "unavailable"}}', result.stderr)
+        # The way to a --cost file is the --json output, not a hand-written object.
+        self.assertIn('--json', result.stderr)
         self.assertIn('--cost', result.stderr)
+        self.assertIn('do not estimate', result.stderr)
 
     def test_session_id_is_read_from_process_arguments(self):
         parent = '/Users/u/.zcode/cli/exec/bash-startup/' + MAIN + '/'
@@ -144,6 +151,11 @@ class ReadingTests(unittest.TestCase):
         result = self.cli('--root', self.root, env=self.process_table_env())
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stdout, '')
+        self.assertIn('--session', result.stderr)
+
+    def test_unidentified_session_with_json_prints_an_unavailable_cost_file(self):
+        result = self.cli('--root', self.root, '--json', env=self.process_table_env())
+        self.assert_unavailable_cost_file(result, 2, '--session')
         self.assertIn('--session', result.stderr)
 
     def test_session_is_found_by_walking_up_at_most_six_processes(self):
@@ -171,6 +183,8 @@ class ReadingTests(unittest.TestCase):
             agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z'),
             agent_record('model_network_status', 45678, '2026-12-02T12:01:05.000Z'),
             agent_record('turn_complete', 999999, '2026-12-02T12:01:06.000Z', modelRequestCount=7)])
+        # Both records exist: the transcript is the source and the model-io file is not consulted.
+        self.rollout(CHILD, [subagent_record(144620, '2026-12-02T12:01:00.000Z', 10)])
         result = self.cli('--root', self.root, '--session', CHILD, '--json')
         self.assertEqual(result.returncode, 0, result.stderr)
         reading = json.loads(result.stdout)
@@ -195,18 +209,44 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['last_request']['tokens'], 222)
         self.assertEqual(reading['source'], str(newer))
 
-    def test_missing_subagent_transcript_reports_unavailable(self):
-        self.transcript(PARENT, [agent_record('model_complete', 222, '2026-12-02T12:00:00.000Z')]).rename(
-            self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT) / 'other.jsonl')
+    def test_subagent_without_transcript_falls_back_to_its_own_rollout_file(self):
+        # While it is running, a subagent's directory holds metadata.json only (ZCode 3.8.1, 2026-12-02).
+        (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT)).mkdir(parents=True)
+        (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT) / 'metadata.json').write_text('{}')
+        path = self.rollout(CHILD, [subagent_record(16000, '2026-12-02T15:40:16.026Z', 7),
+                                    subagent_record(144620, '2026-12-02T15:40:24.718Z', 10),
+                                    main_record(318, '2026-12-02T15:40:25.000Z', query='session_title', messages=1)])
         result = self.cli('--root', self.root, '--session', CHILD, '--json')
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
         reading = json.loads(result.stdout)
-        self.assertEqual(reading['last_request'], {'basis': 'unavailable'})
-        self.assertIn('agent_' + AGENT, reading['reason'])
+        self.assertEqual(reading['last_request']['tokens'], 144620)
+        self.assertEqual(reading['completed_at'], '2026-12-02T15:40:24.718Z')
+        self.assertEqual(reading['message_count'], 10)
+        self.assertEqual(reading['session'], CHILD)
+        self.assertEqual(reading['kind'], 'subagent')
+        self.assertEqual(reading['source'], str(path))
+        self.assertEqual(reading['basis'], 'ZCode model-io last subagent response.usage.inputTokens, session ' + CHILD
+                         + ', completed 2026-12-02T15:40:24.718Z')
+
+    def test_subagent_without_transcript_or_rollout_record_reports_unavailable(self):
+        (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT)).mkdir(parents=True)
+        title_only = [main_record(318, '2026-12-02T15:40:25.000Z', query='session_title', messages=1)]
+        file = 'model-io-' + CHILD + '.jsonl'
+        # Both files are named: the model-io file name alone already contains the agent id.
+        cases = (('no model-io file either', None, ('transcript.jsonl', 'agent_' + AGENT, file)),
+                 ('empty model-io file', [], ('empty', file)),
+                 ('no subagent request in it', title_only, ('subagent record', file)))
+        for label, records, parts in cases:
+            with self.subTest(label):
+                (self.root / 'cli' / 'rollout' / file).unlink(missing_ok=True)
+                if records is not None:
+                    self.rollout(CHILD, records)
+                result = self.cli('--root', self.root, '--session', CHILD, '--json')
+                self.assert_unavailable_cost_file(result, 1, *parts)
         result = self.cli('--root', self.root, '--session', CHILD)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
-        self.assertIn('{"last_request": {"basis": "unavailable"}}', result.stderr)
+        self.assertIn('--cost', result.stderr)
 
     def test_default_root_is_the_zcode_directory_under_home(self):
         (self.root / 'home' / '.zcode' / 'cli' / 'rollout').mkdir(parents=True)
@@ -246,8 +286,10 @@ class ReadingTests(unittest.TestCase):
                 result = self.cli('--root', self.root, '--session', session, '--json')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 reading = json.loads(result.stdout)
-                self.assertEqual(set(reading), {'last_request', 'session', 'kind', 'source', 'completed_at', 'message_count'})
+                self.assertEqual(set(reading), {'basis', 'last_request', 'session', 'kind', 'source', 'completed_at',
+                                               'message_count'})
                 self.assertEqual(set(reading['last_request']), {'tokens', 'basis'})
+                self.assertIs(type(reading['basis']), str)
                 self.assertIs(type(reading['last_request']['tokens']), int)
                 self.assertIs(type(reading['last_request']['basis']), str)
                 self.assertEqual(reading['message_count'], count)
@@ -316,6 +358,11 @@ def main_record(tokens, completed, query='main_turn', messages=14):
 def agent_record(kind, tokens, at, **usage_extra):
     return {'id': 'entry-1', 'payload': {'usage': dict(usage(tokens), **usage_extra)}, 'sequenceNumber': 0,
             'sessionId': CHILD, 'timestamp': at, 'traceId': 'trace-1', 'turnId': 'turn-1', 'type': kind}
+
+
+def subagent_record(tokens, completed, messages):
+    """One request of the child as its own model-io file holds it."""
+    return {**main_record(tokens, completed, query='subagent', messages=messages), 'sessionId': CHILD}
 
 
 MAIN = 'sess_11111111-1111-4111-8111-000000000001'

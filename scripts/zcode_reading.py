@@ -5,6 +5,7 @@ Reads ZCode's own request records under --root and writes nothing. ZCode only: t
 undocumented; the paths and fields read here were checked on ZCode 3.8.1 (2026-12-02).
 """
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -62,9 +63,9 @@ def count(value):
     return value if type(value) is int and value >= 0 else None
 
 
-def main_request(record):
-    """Tokens, completion time and message count of a main_turn record; None for any other record."""
-    if not isinstance(record, dict) or record.get('querySource') != 'main_turn':
+def model_io_request(record, query):
+    """Tokens, completion time and message count of a model_io record of one query source; None for any other record."""
+    if not isinstance(record, dict) or record.get('querySource') != query:
         return None
     response = record.get('response')
     tokens = input_tokens(response.get('usage') if isinstance(response, dict) else None)
@@ -73,6 +74,10 @@ def main_request(record):
     request = record.get('request')
     messages = request.get('messageCount') if isinstance(request, dict) else None
     return tokens, text(record.get('completedAt')), count(messages)
+
+
+MAIN_TURN = partial(model_io_request, query='main_turn')
+SUBAGENT_TURN = partial(model_io_request, query='subagent')
 
 
 def subagent_request(record):
@@ -120,28 +125,42 @@ def last_value(path, select):
 
 def read(root, session):
     """Reading of the latest request of one session; the ValueError says why nothing could be read."""
-    if session.startswith(SUBAGENT):
-        agent = session[len(SUBAGENT):]
-        path = transcript(root, agent)
-        if path is None:
-            raise ValueError('no transcript.jsonl of agent_' + agent + ' under ' + str(root / 'cli' / 'agents'))
-        kind, select, record = 'subagent', subagent_request, 'model_complete record with payload.usage.inputTokens'
-        basis = 'ZCode subagent transcript last model_complete payload.usage.inputTokens, agent agent_' + agent
-    else:
-        path = root / 'cli' / 'rollout' / ('model-io-' + session + '.jsonl')
-        if not path.is_file():
-            raise ValueError('rollout file not found: ' + str(path))
-        kind, select, record = 'main', main_request, 'main_turn record with response.usage.inputTokens'
+    rollout = root / 'cli' / 'rollout' / ('model-io-' + session + '.jsonl')
+    if not session.startswith(SUBAGENT):
+        path, kind, select, record = rollout, 'main', MAIN_TURN, 'main_turn record with response.usage.inputTokens'
         basis = 'ZCode model-io last main_turn response.usage.inputTokens, session ' + session
+        missing = 'rollout file not found: ' + str(rollout)
+    else:
+        # A subagent's transcript is written once it has ended (ZCode 3.8.1, 2026-12-02); while it runs, its own
+        # model-io file is the record being written.
+        agent, kind = session[len(SUBAGENT):], 'subagent'
+        path = transcript(root, agent)
+        if path is not None:
+            select, record = subagent_request, 'model_complete record with payload.usage.inputTokens'
+            basis = 'ZCode subagent transcript last model_complete payload.usage.inputTokens, agent agent_' + agent
+            missing = 'transcript not found: ' + str(path)
+        else:
+            path, select, record = rollout, SUBAGENT_TURN, 'subagent record with response.usage.inputTokens'
+            basis = 'ZCode model-io last subagent response.usage.inputTokens, session ' + session
+            missing = ('no transcript.jsonl of agent_' + agent + ' under ' + str(root / 'cli' / 'agents')
+                       + ' and rollout file not found: ' + str(rollout))
+    if not path.is_file():
+        raise ValueError(missing)
     if not path.stat().st_size:
         raise ValueError('record file is empty: ' + str(path))
     found = last_value(path, select)
     if found is None:
         raise ValueError('no ' + record + ' in ' + str(path))
     tokens, completed, messages = found
-    return {'last_request': {'tokens': tokens, 'basis': basis + ', completed ' + (completed or 'unknown')},
+    basis += ', completed ' + (completed or 'unknown')
+    return {'basis': basis, 'last_request': {'tokens': tokens, 'basis': basis},
             'session': session, 'kind': kind, 'source': str(path), 'completed_at': completed,
             'message_count': messages}
+
+
+def unavailable(reason):
+    """--cost file for a stage whose reading could not be taken; nothing is estimated."""
+    return {'basis': 'unavailable', 'last_request': {'basis': 'unavailable'}, 'reason': reason}
 
 
 def main():
@@ -149,21 +168,24 @@ def main():
     parser.add_argument('--session', help='Session id; taken from the Bash start-up arguments when omitted')
     parser.add_argument('--root', default=str(Path.home() / '.zcode'),
                         help='Directory holding cli/rollout and cli/agents (default: %(default)s)')
-    parser.add_argument('--json', action='store_true', help='Print one JSON object instead of a line of text')
+    parser.add_argument('--json', action='store_true',
+                        help='Print one JSON object instead of a line of text; it serves as the stage-complete --cost file as is')
     args = parser.parse_args()
     session = args.session or current_session()
     if not session:
-        print('Cannot tell which session this is; pass the id with --session', file=sys.stderr)
+        reason = 'Cannot tell which session this is; pass the id with --session'
+        if args.json:
+            print(json.dumps(unavailable(reason), ensure_ascii=False))
+        print(reason, file=sys.stderr)
         return 2
     try:
         reading = read(Path(args.root).expanduser(), session)
     except (OSError, ValueError) as exc:
         if args.json:
-            print(json.dumps({'last_request': {'basis': 'unavailable'}, 'reason': str(exc)}, ensure_ascii=False))
+            print(json.dumps(unavailable(str(exc)), ensure_ascii=False))
         else:
             print('unavailable: ' + str(exc), file=sys.stderr)
-            print('write {"last_request": {"basis": "unavailable"}} in the stage-complete --cost file; do not estimate',
-                  file=sys.stderr)
+            print('add --json and write the output into the stage-complete --cost file; do not estimate', file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(reading, ensure_ascii=False))
