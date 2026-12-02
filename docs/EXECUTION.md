@@ -60,7 +60,23 @@ verify receipt另外必须提供至少一个 `--check /evidence/check/result.jso
 
 reuse提供 `--reuse-check <当前适用性核验文件>`；所需组件仍须对应源。degraded、失败、unknown不能满足必需阶段。receipt输出路径不可重用，以便保留返工历史。
 
-阶段成本：全路径阶段每次 `stage-complete` 都带 `--cost <json文件>`，其中的 `last_request` 是上下文读数：最近一次请求的上下文大小。读数只有两种形状：`{"tokens": 非负整数, "basis": "来源、会话或回合范围、是否含缓存输入"}`，或读不到时写 `{"basis": "unavailable"}`，不估数；台账原样保存。缺 `--cost` 或缺 `last_request` 的完成被拒绝。其余字段 `basis` 必填（说明计量来源），`tokens`/`duration_ms` 可选、取非负数。成本存入阶段 `costs`，与完成时间戳一起保留历史；回执落成另记 `at` 时间戳，下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。ZCode 上的读法见 [ZCODE.md](ZCODE.md#上下文读数)。
+阶段成本：全路径阶段每次 `stage-complete` 都带 `--cost <json文件>`，其中的 `last_request` 是上下文读数：最近一次请求的上下文大小。读数只有两种形状：`{"tokens": 非负整数, "basis": "来源、会话或回合范围、是否含缓存输入"}`，或读不到时写 `{"basis": "unavailable"}`，不估数；台账原样保存。缺 `--cost` 或缺 `last_request` 的完成被拒绝。其余字段 `basis` 必填（说明计量来源），`tokens`/`duration_ms` 可选、取非负数。成本存入阶段 `costs`，与完成时间戳一起保留历史；回执落成另记 `at` 时间戳，下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。
+
+成本文件是一个完整的对象：顶层 `basis` 与 `last_request` 都要有；上面两种读数形状只是 `last_request` 这一个字段的值，单独拿它当整个文件会被拒绝。两种情形各一例，数字为合成值。读到的：
+
+```json
+{"basis": "宿主 rollout 记录里最近一次请求的上下文大小，含缓存输入",
+ "last_request": {"tokens": 2000, "basis": "rollout 末次 main_turn 请求的 inputTokens，含缓存输入，会话 sess_11111111-1111-4111-8111-000000000001"}}
+```
+
+读不到的：
+
+```json
+{"basis": "宿主记录已被轮转，本次请求读不到",
+ "last_request": {"basis": "unavailable"}}
+```
+
+ZCode 上由 `python3 scripts/zcode_reading.py --json` 直接生成这两种文件（读不到时顶层 `basis` 也是 `unavailable`），见 [上下文读数](ZCODE.md#上下文读数)。
 
 close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、`child_total`，形状相同，读不到同样写 unavailable：`last_request` 的末值反映末次请求大小，`main_total` 对任务覆盖的逐请求用量求和。子上下文返回时先保存该回合用量和原始记录指针，再发送继续消息，防止宿主覆盖 transcript。
 
@@ -104,7 +120,13 @@ acceptance 只登记观测及当前完整树，不授予完成；缺项可先登
 
 收口直接展示每项条件、行为、目标版本/实例/环境、观察、证据及剩余动作。 通过数从对应日志提取，归属以 `run` 的 `tree_before` / `tree_after` 为准。两者均与交付树一致时才列为终树检查。多票批量下每票的 run 检查以其自身 worktree 的 `tree_before` / `tree_after` 归属，评审树＝检查树＝该票提交树，票间无需 stash 互让。文件数从最终评审快照对应的 base→tree Git 差异重算，采用相同重命名口径。树身份只能证明对应的本地代码；部署版本、真实服务实例和样本范围由原始证据及 reviewer 核对。只要求本地修复时 target 使用约定本地实例；生产发布状态单列。原请求要求生产故障消失时保留该条件，未复验不能以本地测试替代。
 
-评审材料按 [评审输入](../ADAPTERS.md#评审输入) 提供相关原始证据。登记各就绪评审轴的组件加载后，运行 `review-input <task.json> --stage standards|spec-review`，把返回的 JSON 连同实际验收报告、日志与快照交给 reviewer。由 reviewer 输出 JSON，含原样的 `reviewed` 对象、该独立上下文的 `reviewer_id`、`verdict` 和非空 `assessment`，说明所核验的原始证据及结论。归档原始输出，`stage-receipt --review <reviewer.json>` 用其绑定当前验收、条件及树。相同代码树上的验收变化由原 reviewer 核对增量并出新报告。原 reviewer 无法继续时，另请独立 reviewer 对完整材料重审，在报告中写 `"scope": "full"` 和具体 `replacement_reason`。保留初评及增量原文。复审止于第一个干净轮，规则见 [评审输入](../ADAPTERS.md#评审输入)；修复必要项之后的复审保持全量，WORKFLOW §5.7 仍然适用。两轴评审阶段（`standards`、`spec-review`）的通过轮最多 3 轮，数字在 `scripts/workflow_rules.json` 的 `max_review_rounds`，台账按 `completions` 计通过轮；达到上限后再完成即被拒绝，阶段记 `BLOCKED`，任务记 `BLOCKED`；失败轮沿用 `max_attempts`。恢复用 `stage-resume`，理由必须引用 owner 的指令——这是规则，台账只记录、不验证；恢复后通过轮重新计数，每个阶段只允许恢复一次。事实核验（`fact-review`）的回执以被核验的文档为输入，输入改了才重跑。从早期版本接续时，缺独立报告绑定的两轴回执需补做复核。结构与 hash 校验不证明观察真实或结论足够，检查日志全绿也不能独自证明全部原始目标达成。
+评审材料按 [评审输入](../ADAPTERS.md#评审输入) 提供相关原始证据。登记各就绪评审轴的组件加载后，运行 `review-input <task.json> --stage standards|spec-review`，把返回的 JSON 连同实际验收报告、日志与快照交给 reviewer。由 reviewer 输出 JSON，含原样的 `reviewed` 对象、该独立上下文的 `reviewer_id`、`verdict` 和非空 `assessment`，说明所核验的原始证据及结论。归档原始输出，`stage-receipt --review <reviewer.json>` 用其绑定当前验收、条件及树。相同代码树上的验收变化：原 reviewer 的上下文仍在时，由它核对增量并出新报告；按 [评审输入](../ADAPTERS.md#评审输入) 每轮用新上下文的规则由新的子上下文重审时，走 `"scope": "full"` 加 `replacement_reason` 的路径——另请独立 reviewer 对完整材料重审，在报告中写明这个范围和具体的替代理由。原 reviewer 无法继续时走同一条路径。保留初评及增量原文。复审止于第一个干净轮，规则见 [评审输入](../ADAPTERS.md#评审输入)；修复必要项之后的复审保持全量，WORKFLOW §5.7 仍然适用。两轴评审阶段（`standards`、`spec-review`）的通过轮最多 3 轮，数字在 `scripts/workflow_rules.json` 的 `max_review_rounds`，台账按 `completions` 计通过轮；失败轮沿用 `max_attempts`。通过轮触顶（记满 `max_review_rounds`）后：
+
+- **再完成**：阶段尚未通过时，阶段记 `blocked`、任务记 `BLOCKED`，阶段上另记 `blocked_by: review_round_cap`。阶段已经通过时只拒绝，阶段与任务的状态、`attempts`、回执和 `completions` 都不变：重放同一回执不是新的评审轮。
+- **恢复**：触顶受阻凭 owner 的指令用 `stage-resume`，`--reason` 引用该指令，`--proof` 放指令原文落盘的文件或指向它的指针。这是规则，台账只记录、不验证；每个阶段只允许恢复一次。
+- **恢复后的计数**：旧的通过轮记录从 `completions` 挪进 `completion_history`，与 `attempt_history` 里的旧失败记录一样留在台账上，通过轮从零计数。因失败轮耗尽而受阻的评审阶段按[建立计划](#建立计划)的 `stage-resume` 凭具体修复恢复，通过轮保持原计数；计数仍不少于 `max_review_rounds` 时，下一次完成照常触顶。
+
+事实核验（`fact-review`）的回执以被核验的文档为输入，输入改了才重跑。从早期版本接续时，缺独立报告绑定的两轴回执需补做复核。结构与 hash 校验不证明观察真实或结论足够，检查日志全绿也不能独自证明全部原始目标达成。
 
 ## 副作用对账
 
