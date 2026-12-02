@@ -1,0 +1,328 @@
+"""Context reading through the public CLI, with synthetic host records under a temporary root."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/zcode_reading.py'
+sys.dont_write_bytecode = True  # Importing the scripts must not leave files behind either.
+spec = importlib.util.spec_from_file_location('zcode_reading', SCRIPT)
+reading = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(reading)
+spec = importlib.util.spec_from_file_location('zcode_reading_install', SCRIPT.with_name('install.py'))
+installer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installer)
+
+
+class ReadingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def cli(self, *args, env=None):
+        return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], cwd=self.root,
+                              capture_output=True, text=True, env=env)
+
+    def rollout(self, session, records, tail=''):
+        path = self.root / 'cli' / 'rollout' / ('model-io-' + session + '.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps(record) + '\n' for record in records) + tail)
+        return path
+
+    def process_table_env(self, *rows):
+        """Environment whose ps answers from the given (pid, ppid, args) rows and nothing else."""
+        table = self.root / 'ps-table'
+        table.write_text(''.join('%s %s %s\n' % row for row in rows))
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / 'ps').write_text(FAKE_PS)
+        (bin_dir / 'ps').chmod(0o755)
+        return dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ.get('PATH', ''),
+                    READING_TEST_PS_TABLE=str(table))
+
+    def transcript(self, parent, records, tail=''):
+        path = self.root / 'cli' / 'agents' / parent / ('agent_' + AGENT) / 'transcript.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps(record) + '\n' for record in records) + tail)
+        return path
+
+    def test_help_states_read_only_and_zcode_only(self):
+        result = self.cli('--help')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r'[Rr]ead-only')
+        self.assertIn('ZCode', result.stdout)
+
+    def test_main_session_takes_the_last_main_turn_and_skips_the_title_request(self):
+        path = self.rollout(MAIN, [main_record(90000, '2026-12-02T10:00:00.000Z', messages=9),
+                                   main_record(114361, '2026-12-02T10:05:00.000Z', messages=14),
+                                   main_record(318, '2026-12-02T10:05:03.000Z', query='session_title', messages=1)])
+        result = self.cli('--root', self.root, '--session', MAIN, '--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual(reading['last_request']['tokens'], 114361)
+        self.assertEqual(reading['completed_at'], '2026-12-02T10:05:00.000Z')
+        self.assertEqual(reading['message_count'], 14)
+        self.assertEqual(reading['session'], MAIN)
+        self.assertEqual(reading['kind'], 'main')
+        self.assertEqual(reading['source'], str(path))
+        self.assertEqual(reading['last_request']['basis'],
+                         'ZCode model-io last main_turn response.usage.inputTokens, session ' + MAIN
+                         + ', completed 2026-12-02T10:05:00.000Z')
+
+    def test_truncated_last_line_is_skipped_for_the_complete_record_before_it(self):
+        cut = json.dumps(main_record(60000, '2026-12-02T10:09:00.000Z'))[:40]
+        self.rollout(MAIN, [main_record(50000, '2026-12-02T10:01:00.000Z'),
+                            main_record(77777, '2026-12-02T10:02:00.000Z')], tail=cut)
+        result = self.cli('--root', self.root, '--session', MAIN, '--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual(reading['last_request']['tokens'], 77777)
+        self.assertEqual(reading['completed_at'], '2026-12-02T10:02:00.000Z')
+
+    def test_missing_rollout_file_reports_unavailable(self):
+        (self.root / 'cli' / 'rollout').mkdir(parents=True)
+        result = self.cli('--root', self.root, '--session', MAIN, '--json')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual(reading['last_request'], {'basis': 'unavailable'})
+        self.assertIn('model-io-' + MAIN + '.jsonl', reading['reason'])
+        self.assertEqual(set(reading), {'last_request', 'reason'})
+
+    def test_unusable_rollout_content_reports_unavailable(self):
+        title_only = [main_record(318, '2026-12-02T10:00:00.000Z', query='session_title', messages=1)]
+        text_tokens = main_record(900, '2026-12-02T10:00:00.000Z')
+        text_tokens['response']['usage']['inputTokens'] = '900'
+        negative = main_record(-5, '2026-12-02T10:00:00.000Z')
+        cases = (('empty file', [], '', 'empty'), ('blank lines only', [], '\n\n', 'main_turn'),
+                 ('title request only', title_only, '', 'main_turn'), ('tokens are text', [text_tokens], '', 'main_turn'),
+                 ('tokens are negative', [negative], '', 'main_turn'))
+        for label, records, tail, reason in cases:
+            with self.subTest(label):
+                path = self.rollout(MAIN, records, tail=tail)
+                result = self.cli('--root', self.root, '--session', MAIN, '--json')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                reading = json.loads(result.stdout)
+                self.assertEqual(reading['last_request'], {'basis': 'unavailable'})
+                self.assertEqual(set(reading), {'last_request', 'reason'})
+                self.assertIn(reason, reading['reason'])
+                self.assertIn(path.name, reading['reason'])
+
+    def test_text_output_names_the_reading_or_the_unavailable_reason(self):
+        self.rollout(MAIN, [main_record(114361, '2026-12-02T10:05:00.000Z')])
+        result = self.cli('--root', self.root, '--session', MAIN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(len(result.stdout.splitlines()), 1, result.stdout)
+        for part in ('114361', MAIN, '2026-12-02T10:05:00.000Z'):
+            self.assertIn(part, result.stdout)
+
+        result = self.cli('--root', self.root, '--session', MAIN + '0')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('not found', result.stderr)
+        self.assertIn('{"last_request": {"basis": "unavailable"}}', result.stderr)
+        self.assertIn('--cost', result.stderr)
+
+    def test_session_id_is_read_from_process_arguments(self):
+        parent = '/Users/u/.zcode/cli/exec/bash-startup/' + MAIN + '/'
+        child = '/tmp/bash-startup/' + CHILD + '/'
+        for args, expected in (("/bin/bash -c . '/x/snap.sh' . '" + parent + "embedded-search-startup-1.sh'",
+                                MAIN),
+                               ("bash " + child + "embedded-search-startup-2.sh", CHILD),
+                               ('/bin/bash -c python3 scripts/zcode_reading.py', None),
+                               ('bash-startup/sess_short/embedded-search-startup-1.sh', None),
+                               ('zcode-cli', None)):
+            with self.subTest(args[:40]):
+                self.assertEqual(reading.session_in_args(args), expected)
+
+    def test_unidentified_session_exits_two_and_asks_for_the_session_argument(self):
+        result = self.cli('--root', self.root, env=self.process_table_env())
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('--session', result.stderr)
+
+    def test_session_is_found_by_walking_up_at_most_six_processes(self):
+        startup = '/x/bash-startup/%s/embedded-search-startup-1.sh'
+        pids = [os.getpid()] + list(range(700001, 700007))
+        self.rollout(MAIN, [main_record(4321, '2026-12-02T11:00:00.000Z')])
+        self.transcript(PARENT, [agent_record('model_complete', 8765, '2026-12-02T11:00:00.000Z')])
+        for level, found, tokens in ((1, MAIN, 4321), (6, CHILD, 8765), (7, None, None)):
+            with self.subTest(level):
+                # Level 1 is the parent of the script; every later level is the ppid of the one before.
+                rows = [(pids[i - 1], pids[i] if i < 7 else 1, 'process %d' % i) for i in range(1, 8)]
+                rows[level - 1] = (pids[level - 1], rows[level - 1][1], 'bash ' + startup % found)
+                result = self.cli('--root', self.root, '--json', env=self.process_table_env(*rows))
+                if found is None:
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn('--session', result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((json.loads(result.stdout)['session'], json.loads(result.stdout)['last_request']['tokens']),
+                                     (found, tokens))
+
+    def test_subagent_takes_the_last_model_complete_and_ignores_turn_and_network_totals(self):
+        path = self.transcript(PARENT, [
+            agent_record('model_complete', 23456, '2026-12-02T12:00:00.000Z'),
+            agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z'),
+            agent_record('model_network_status', 45678, '2026-12-02T12:01:05.000Z'),
+            agent_record('turn_complete', 999999, '2026-12-02T12:01:06.000Z', modelRequestCount=7)])
+        result = self.cli('--root', self.root, '--session', CHILD, '--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual(reading['last_request']['tokens'], 45678)
+        self.assertEqual(reading['completed_at'], '2026-12-02T12:01:00.000Z')
+        self.assertIsNone(reading['message_count'])
+        self.assertEqual(reading['kind'], 'subagent')
+        self.assertEqual(reading['session'], CHILD)
+        self.assertEqual(reading['source'], str(path))
+        self.assertEqual(reading['last_request']['basis'],
+                         'ZCode subagent transcript last model_complete payload.usage.inputTokens, agent agent_'
+                         + AGENT + ', completed 2026-12-02T12:01:00.000Z')
+
+    def test_subagent_transcript_is_searched_by_agent_id_and_the_newest_one_is_used(self):
+        older = self.transcript('sess_11111111-1111-1111-1111-111111111111', [agent_record('model_complete', 111, '2026-12-02T12:00:00.000Z')])
+        newer = self.transcript(PARENT, [agent_record('model_complete', 222, '2026-12-02T12:00:00.000Z')])
+        os.utime(older, (1796000000, 1796000000))
+        os.utime(newer, (1796000001, 1796000001))
+        result = self.cli('--root', self.root, '--session', CHILD, '--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual(reading['last_request']['tokens'], 222)
+        self.assertEqual(reading['source'], str(newer))
+
+    def test_missing_subagent_transcript_reports_unavailable(self):
+        self.transcript(PARENT, [agent_record('model_complete', 222, '2026-12-02T12:00:00.000Z')]).rename(
+            self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT) / 'other.jsonl')
+        result = self.cli('--root', self.root, '--session', CHILD, '--json')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual(reading['last_request'], {'basis': 'unavailable'})
+        self.assertIn('agent_' + AGENT, reading['reason'])
+        result = self.cli('--root', self.root, '--session', CHILD)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('{"last_request": {"basis": "unavailable"}}', result.stderr)
+
+    def test_default_root_is_the_zcode_directory_under_home(self):
+        (self.root / 'home' / '.zcode' / 'cli' / 'rollout').mkdir(parents=True)
+        (self.root / 'home' / '.zcode' / 'cli' / 'rollout' / ('model-io-' + MAIN + '.jsonl')).write_text(
+            json.dumps(main_record(114361, '2026-12-02T10:05:00.000Z')) + '\n')
+        result = self.cli('--session', MAIN, '--json', env=dict(os.environ, HOME=str(self.root / 'home')))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['last_request']['tokens'], 114361)
+
+    def test_long_records_are_read_across_block_edges_and_optional_fields_may_be_absent(self):
+        padding = {'request': {'messages': ['x' * 1500000]}}
+        big_title = {**main_record(318, '2026-12-02T10:06:00.000Z', query='session_title', messages=1), **padding}
+        stripped = main_record(77777, '2026-12-02T10:02:00.000Z')
+        del stripped['request']
+        undated = main_record(77777, '2026-12-02T10:02:00.000Z')
+        del undated['completedAt']
+        cases = (('last record crosses blocks', [main_record(50000, '2026-12-02T10:01:00.000Z'),
+                                                 {**stripped, **padding}], '2026-12-02T10:02:00.000Z', None),
+                 ('first record only, then a long title request', [stripped, big_title], '2026-12-02T10:02:00.000Z', None),
+                 ('record without a completion time', [undated], None, 14))
+        for label, records, completed, messages in cases:
+            with self.subTest(label):
+                self.rollout(MAIN, records)
+                result = self.cli('--root', self.root, '--session', MAIN, '--json')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reading = json.loads(result.stdout)
+                self.assertEqual(reading['last_request']['tokens'], 77777)
+                self.assertEqual(reading['completed_at'], completed)
+                self.assertEqual(reading['message_count'], messages)
+                self.assertTrue(reading['last_request']['basis'].endswith('completed ' + (completed or 'unknown')))
+
+    def test_json_output_carries_the_documented_keys_and_no_derived_numbers(self):
+        self.rollout(MAIN, [main_record(114361, '2026-12-02T10:05:00.000Z')])
+        self.transcript(PARENT, [agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z')])
+        for session, count in ((MAIN, 14), (CHILD, None)):
+            with self.subTest(session):
+                result = self.cli('--root', self.root, '--session', session, '--json')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reading = json.loads(result.stdout)
+                self.assertEqual(set(reading), {'last_request', 'session', 'kind', 'source', 'completed_at', 'message_count'})
+                self.assertEqual(set(reading['last_request']), {'tokens', 'basis'})
+                self.assertIs(type(reading['last_request']['tokens']), int)
+                self.assertIs(type(reading['last_request']['basis']), str)
+                self.assertEqual(reading['message_count'], count)
+                for other in (114361 + 321, 102656, 11705, 45678 + 321):  # Totals and cache fields are not reported.
+                    self.assertNotIn(str(other), result.stdout)
+
+    def test_running_the_command_leaves_the_records_untouched(self):
+        self.rollout(MAIN, [main_record(114361, '2026-12-02T10:05:00.000Z')])
+        self.transcript(PARENT, [agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z')])
+        (self.root / 'cli' / 'rollout' / ('model-io-' + MAIN + '0.jsonl')).write_text('')
+        (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT) / 'transcript.jsonl.bak').write_text('x')
+        env = self.process_table_env((os.getpid(), 1, '/bin/bash /x/bash-startup/' + MAIN + '/startup-1.sh'))
+        before = snapshot(self.root / 'cli')
+        runs = [self.cli('--root', self.root, '--session', session, '--json') for session in (MAIN, CHILD, MAIN + '0')]
+        runs.append(self.cli('--root', self.root, '--json', env=env))
+        runs.append(self.cli('--root', self.root, env=self.process_table_env()))
+        self.assertEqual([run.returncode for run in runs], [0, 0, 1, 0, 2], [run.stderr for run in runs])
+        self.assertEqual(snapshot(self.root / 'cli'), before)
+        self.assertEqual(sorted(p.name for p in (self.root / 'cli').iterdir()), ['agents', 'rollout'])
+
+    def test_installed_copy_reads_without_the_source_tree(self):
+        dest = self.root / 'installed'
+        installer.install(SCRIPT.parents[1], dest)
+        self.rollout(MAIN, [main_record(114361, '2026-12-02T10:05:00.000Z')])
+        command = [sys.executable, str(dest / 'scripts/zcode_reading.py')]
+        helped = subprocess.run(command + ['--help'], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(helped.returncode, 0, helped.stderr)
+        result = subprocess.run(command + ['--root', str(self.root), '--session', MAIN, '--json'],
+                                cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['last_request']['tokens'], 114361)
+
+
+FAKE_PS = """#!/bin/sh
+# Stand-in for ps: "pid ppid args" lines, one per process, come from $READING_TEST_PS_TABLE.
+[ "$1" = "-o" ] && [ "$3" = "-p" ] || exit 2
+found=1
+while read -r table_pid table_ppid table_args; do
+  [ "$table_pid" = "$4" ] || continue
+  found=0
+  case "$2" in args=) printf '%s\\n' "$table_args" ;; ppid=) printf ' %s\\n' "$table_ppid" ;; esac
+  break
+done < "$READING_TEST_PS_TABLE"
+exit $found
+"""
+
+
+def snapshot(directory):
+    """Name, type, content and modification time of everything below a directory."""
+    return {str(path.relative_to(directory)): ('dir' if path.is_dir() else path.read_bytes(), path.stat().st_mtime_ns)
+            for path in directory.rglob('*')}
+
+
+def usage(tokens):
+    return {'inputTokens': tokens, 'outputTokens': 321, 'totalTokens': tokens + 321,
+            'cacheReadTokens': 102656, 'cacheWriteTokens': 11705}
+
+
+def main_record(tokens, completed, query='main_turn', messages=14):
+    return {'attempt': 0, 'completedAt': completed, 'durationMs': 1873,
+            'model': {'role': 'main' if query == 'main_turn' else 'lite'}, 'querySource': query,
+            'request': {'messageCount': messages}, 'requestId': 'req-1', 'response': {'usage': usage(tokens)},
+            'sessionId': MAIN, 'startedAt': completed, 'traceId': 'trace-1', 'turnId': 'turn-1', 'type': 'model_io'}
+
+
+def agent_record(kind, tokens, at, **usage_extra):
+    return {'id': 'entry-1', 'payload': {'usage': dict(usage(tokens), **usage_extra)}, 'sequenceNumber': 0,
+            'sessionId': CHILD, 'timestamp': at, 'traceId': 'trace-1', 'turnId': 'turn-1', 'type': kind}
+
+
+MAIN = 'sess_11111111-1111-4111-8111-000000000001'
+CHILD = 'sess_subagent_agent_22222222-2222-4222-8222-000000000002'
+AGENT = CHILD[len('sess_subagent_agent_'):]
+PARENT = 'sess_3f2a9c41-7b5e-4d8a-9c21-0e5f6a7b8c9d'
+
+
+if __name__ == '__main__':
+    unittest.main()
