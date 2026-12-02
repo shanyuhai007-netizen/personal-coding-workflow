@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import test_workflow as contract
+
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/zcode_reading.py'
 sys.dont_write_bytecode = True  # Importing the scripts must not leave files behind either.
 spec = importlib.util.spec_from_file_location('zcode_reading', SCRIPT)
@@ -371,6 +373,57 @@ MAIN = 'sess_11111111-1111-4111-8111-000000000001'
 CHILD = 'sess_subagent_agent_22222222-2222-4222-8222-000000000002'
 AGENT = CHILD[len('sess_subagent_agent_'):]
 PARENT = 'sess_3f2a9c41-7b5e-4d8a-9c21-0e5f6a7b8c9d'
+
+
+class ReadingCostFileTests(unittest.TestCase):
+    """The --json output as the --cost file of a stage completion; the workflow helpers are the contract's."""
+    setUp = contract.WorkflowTests.setUp
+    git = contract.WorkflowTests.git
+    cli = contract.WorkflowTests.cli
+    plan = contract.WorkflowTests.plan
+    state = contract.WorkflowTests.state
+    stage = contract.WorkflowTests.stage
+    complete = contract.WorkflowTests.complete
+    make_receipt = contract.WorkflowTests.make_receipt
+    rollout = ReadingTests.rollout
+
+    def reading_output(self, name, session):
+        """The --json output of one reading run redirected into a file, as the usage note writes it."""
+        path = self.root / name
+        with path.open('w') as out:
+            result = subprocess.run([sys.executable, str(SCRIPT), '--root', str(self.root), '--session', session, '--json'],
+                                    cwd=self.root, stdout=out, stderr=subprocess.PIPE, text=True)
+        return path, result
+
+    def test_reading_output_is_accepted_as_the_cost_file_as_is(self):
+        self.rollout(MAIN, [main_record(2000, '2026-12-02T10:05:00.000Z', messages=9)])
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        cost, result = self.reading_output('cost-reading.json', MAIN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        completed = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt, '--cost', cost)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        # Stored as declared, with the reading's own basis; the keys that only serve a check are not kept.
+        reading = json.loads(cost.read_text())
+        recorded = self.stage('preflight')['costs'][-1]
+        self.assertEqual(set(recorded), {'at', 'basis', 'last_request'})
+        self.assertEqual((recorded['basis'], recorded['last_request']), (reading['basis'], reading['last_request']))
+        self.assertEqual((recorded['last_request']['tokens'], recorded['basis']), (2000, reading['last_request']['basis']))
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+
+    def test_unavailable_output_is_accepted_as_the_cost_file_as_is(self):
+        self.assertEqual(self.plan().returncode, 0)
+        self.assertEqual(self.complete('preflight').returncode, 0)
+        receipt = self.make_receipt('document')
+        cost, result = self.reading_output('cost-unavailable.json', MAIN)  # No record under this root.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        completed = self.cli('stage-complete', self.record, '--stage', 'document', '--receipt', receipt, '--cost', cost)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        # Both bases are unavailable and the reason stays out of the ledger.
+        recorded = self.stage('document')['costs'][-1]
+        self.assertEqual(set(recorded), {'at', 'basis', 'last_request'})
+        self.assertEqual((recorded['basis'], recorded['last_request']), ('unavailable', {'basis': 'unavailable'}))
+        self.assertEqual(self.stage('document')['status'], 'passed')
 
 
 if __name__ == '__main__':
