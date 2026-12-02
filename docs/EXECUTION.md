@@ -104,7 +104,7 @@ acceptance 只登记观测及当前完整树，不授予完成；缺项可先登
 
 收口直接展示每项条件、行为、目标版本/实例/环境、观察、证据及剩余动作。 通过数从对应日志提取，归属以 `run` 的 `tree_before` / `tree_after` 为准。两者均与交付树一致时才列为终树检查。多票批量下每票的 run 检查以其自身 worktree 的 `tree_before` / `tree_after` 归属，评审树＝检查树＝该票提交树，票间无需 stash 互让。文件数从最终评审快照对应的 base→tree Git 差异重算，采用相同重命名口径。树身份只能证明对应的本地代码；部署版本、真实服务实例和样本范围由原始证据及 reviewer 核对。只要求本地修复时 target 使用约定本地实例；生产发布状态单列。原请求要求生产故障消失时保留该条件，未复验不能以本地测试替代。
 
-评审材料按 [评审输入](../ADAPTERS.md#评审输入) 提供相关原始证据。登记各就绪评审轴的组件加载后，运行 `review-input <task.json> --stage standards|spec-review`，把返回的 JSON 连同实际验收报告、日志与快照交给 reviewer。由 reviewer 输出 JSON，含原样的 `reviewed` 对象、该独立上下文的 `reviewer_id`、`verdict` 和非空 `assessment`，说明所核验的原始证据及结论。归档原始输出，`stage-receipt --review <reviewer.json>` 用其绑定当前验收、条件及树。相同代码树上的验收变化由原 reviewer 核对增量并出新报告。原 reviewer 无法继续时，另请独立 reviewer 对完整材料重审，在报告中写 `"scope": "full"` 和具体 `replacement_reason`。保留初评及增量原文。从早期版本接续时，缺独立报告绑定的两轴回执需补做复核。结构与 hash 校验不证明观察真实或结论足够，检查日志全绿也不能独自证明全部原始目标达成。
+评审材料按 [评审输入](../ADAPTERS.md#评审输入) 提供相关原始证据。登记各就绪评审轴的组件加载后，运行 `review-input <task.json> --stage standards|spec-review`，把返回的 JSON 连同实际验收报告、日志与快照交给 reviewer。由 reviewer 输出 JSON，含原样的 `reviewed` 对象、该独立上下文的 `reviewer_id`、`verdict` 和非空 `assessment`，说明所核验的原始证据及结论。归档原始输出，`stage-receipt --review <reviewer.json>` 用其绑定当前验收、条件及树。相同代码树上的验收变化由原 reviewer 核对增量并出新报告。原 reviewer 无法继续时，另请独立 reviewer 对完整材料重审，在报告中写 `"scope": "full"` 和具体 `replacement_reason`。保留初评及增量原文。复审止于第一个干净轮，规则见 [评审输入](../ADAPTERS.md#评审输入)；修复必要项之后的复审保持全量，WORKFLOW §5.7 仍然适用。两轴评审阶段（`standards`、`spec-review`）的通过轮最多 3 轮，数字在 `scripts/workflow_rules.json` 的 `max_review_rounds`，台账按 `completions` 计通过轮；达到上限后再完成即被拒绝，阶段记 `BLOCKED`，任务记 `BLOCKED`；失败轮沿用 `max_attempts`。恢复用 `stage-resume`，理由必须引用 owner 的指令——这是规则，台账只记录、不验证；恢复后通过轮重新计数，每个阶段只允许恢复一次。事实核验（`fact-review`）的回执以被核验的文档为输入，输入改了才重跑。从早期版本接续时，缺独立报告绑定的两轴回执需补做复核。结构与 hash 校验不证明观察真实或结论足够，检查日志全绿也不能独自证明全部原始目标达成。
 
 ## 副作用对账
 
@@ -114,7 +114,7 @@ acceptance 只登记观测及当前完整树，不授予完成；缺项可先登
 
 [ZCode 受管交付命令](ZCODE.md#配置与验证) 先完成 finish 与交付读取，再执行已授权动作。宿主已在执行前保存原始命令事件；确认实际结果后凭证补录。若结果不明，检查提交对象或远端实际状态，仍无法确认时登记 unknown 后暂停重试。该路径以宿主的执行前记录衔接事后对账，避免预先登记 unknown 触发同一个交付闸门。
 
-收口时，把交付声明中延期的工作逐条交给 `finish --follow-ups <json>`。每项填 `id`、`summary`，追踪位置填实际工单 URL 或含项目身份的工单号 `ticket`，也可填已 applied 且凭据可核验的 `operation_id`。缺落点时 finish 单列未跟踪项，本地验收状态仍按原条件判定。超出授权时先留本地记录，外部动作按授权推进。
+收口时，把交付声明中延期的工作逐条交给 `finish --follow-ups <json>`。每项填 `id`、`summary`，追踪位置填实际工单 URL 或含项目身份的工单号 `ticket`，也可填已 applied 且凭据可核验的 `operation_id`。评审的建议项也经 `finish --follow-ups` 登记为后续事项，归档评审的路径写进 `summary`；`follow_ups` 只有 `id`、`summary`、`ticket`、`operation_id` 四个字段。建议项不触发复审，见 [评审输入](../ADAPTERS.md#评审输入)；登记建议项是文档规则，台账暂不强制。缺落点时 finish 单列未跟踪项，本地验收状态仍按原条件判定。超出授权时先留本地记录，外部动作按授权推进。
 
 工具不保护恶意改写记录，也不证明所有自然语言技能要求。新增特殊义务需项目契约和适用规则共同复核，规则覆盖之外的硬条件仍保持未满足。
 
