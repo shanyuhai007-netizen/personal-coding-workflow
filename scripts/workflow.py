@@ -778,7 +778,7 @@ def resume_stage(args):
         task = load(path)
         stage = stage_by_id(task, args.stage)
         if stage['status'] != 'blocked':
-            raise ValueError('Only a budget-exhausted stage can be explicitly resumed')
+            raise ValueError('Only a blocked stage can be explicitly resumed: attempts exhausted, or the review round cap reached')
         if stage.get('resume_cycles', 0) >= 1:
             raise ValueError('The single bounded resume cycle was exhausted; create a reviewed new task for a new attempt')
         proof = ev.artifact(args.proof)

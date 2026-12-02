@@ -1131,6 +1131,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(self.stage('preflight')['completions']), 4)
         self.assertNotIn('completion_history', self.stage('preflight'))
 
+    def test_resume_names_both_ways_a_stage_gets_blocked(self):
+        # A stage is blocked by spent attempts or by the review round cap; the refusal names both.
+        self.assertEqual(self.plan().returncode, 0)
+        refused = self.cli('stage-resume', self.record, '--stage', 'preflight', '--reason', 'Nothing to resume',
+                           '--proof', self.root / 'nothing.md')
+        self.assertNotEqual(refused.returncode, 0)
+        for part in ('Only a blocked stage', 'attempts', 'review round cap'):
+            self.assertIn(part, refused.stderr)
+
     def test_help_text_states_the_mandatory_reading_and_the_owner_cited_resume_reason(self):
         complete = ' '.join(self.cli('stage-complete', '--help').stdout.split())
         self.assertIn('last_request', complete)
