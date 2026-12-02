@@ -44,7 +44,7 @@ python3 scripts/evidence.py next /evidence/task.json --json
 ```sh
 python3 scripts/evidence.py component-event /evidence/task.json --stage implement --obligation tdd --mode read --source /skills/tdd/SKILL.md --proof /evidence/red-green.md --status success
 python3 scripts/evidence.py stage-receipt /evidence/task.json --stage implement --obligation tdd --mode read --verification pass --source /skills/tdd/SKILL.md --input /project/cli.py --event /evidence/tdd-event.json --artifact /evidence/red-green.md --adaptation pc-0.3 --out /evidence/implement-1.json
-python3 scripts/evidence.py stage-complete /evidence/task.json --stage implement --receipt /evidence/implement-1.json
+python3 scripts/evidence.py stage-complete /evidence/task.json --stage implement --receipt /evidence/implement-1.json --cost /evidence/implement-1-cost.json
 ```
 
 每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。
@@ -60,9 +60,9 @@ verify receipt另外必须提供至少一个 `--check /evidence/check/result.jso
 
 reuse提供 `--reuse-check <当前适用性核验文件>`；所需组件仍须对应源。degraded、失败、unknown不能满足必需阶段。receipt输出路径不可重用，以便保留返工历史。
 
-阶段成本：`stage-complete --cost <json文件>` 可附调用者声明的该阶段成本——`tokens`/`duration_ms` 非负数、`basis` 必填（说明计量来源，如宿主 subagent 计量或会话读数），存入阶段 `costs` 并与完成时间戳一起保留历史；回执落成另记 `at` 时间戳。两者使下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。
+阶段成本：全路径阶段每次 `stage-complete` 都带 `--cost <json文件>`，其中的 `last_request` 是上下文读数：最近一次请求的上下文大小。读数只有两种形状：`{"tokens": 非负整数, "basis": "来源、会话或回合范围、是否含缓存输入"}`，或读不到时写 `{"basis": "unavailable"}`，不估数；台账原样保存。缺 `--cost` 或缺 `last_request` 的完成被拒绝。其余字段 `basis` 必填（说明计量来源），`tokens`/`duration_ms` 可选、取非负数。成本存入阶段 `costs`，与完成时间戳一起保留历史；回执落成另记 `at` 时间戳，下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。ZCode 上的读法见 [ZCODE.md](ZCODE.md#上下文读数)。
 
-close 阶段按来源分别记录 `last_request`、`main_total`、`child_total`，每项采用 `{"tokens": 数量, "basis": "来源、会话或回合范围、是否含缓存输入"}`。末值反映末次请求大小，主会话累计对任务覆盖的逐请求用量求和。子上下文返回时先保存该回合用量和原始记录指针，再发送继续消息，防止宿主覆盖 transcript。缺数据的口径在收口写 unavailable；已有 `tokens` 仍可用于单阶段计量，混合总数不能补齐缺项。
+close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、`child_total`，形状相同，读不到同样写 unavailable：`last_request` 的末值反映末次请求大小，`main_total` 对任务覆盖的逐请求用量求和。子上下文返回时先保存该回合用量和原始记录指针，再发送继续消息，防止宿主覆盖 transcript。
 
 ## 修订、收口和副作用
 

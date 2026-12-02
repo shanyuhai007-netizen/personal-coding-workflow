@@ -218,6 +218,9 @@ class WorkflowInstallTests(unittest.TestCase):
         # green stages must still leave the unobserved original condition unmet.
         proof = self.root / 'stage-proof.md'
         proof.write_text('Synthetic stage fixture; repository check is in check/output.log.\n')
+        cost = self.root / 'stage-cost.json'
+        cost.write_text(json.dumps({'basis': 'synthetic fixture measurement',
+                                    'last_request': {'tokens': 200, 'basis': 'synthetic last request'}}))
         for stage in ('preflight', 'document', 'verify', 'close'):
             event = self.root / (stage + '-event.json')
             event.write_text(json.dumps({
@@ -231,7 +234,7 @@ class WorkflowInstallTests(unittest.TestCase):
             if stage == 'verify':
                 args += ['--check', check / 'result.json']
             cli(*args)
-            cli('stage-complete', record, '--stage', stage, '--receipt', receipt)
+            cli('stage-complete', record, '--stage', stage, '--receipt', receipt, '--cost', cost)
         refused = cli('finish', record, expected=2)
         self.assertIn('replay: unverified', refused.stderr)
         self.assertNotIn('preflight:', refused.stderr)

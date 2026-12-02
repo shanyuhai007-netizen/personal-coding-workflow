@@ -92,6 +92,7 @@ def set_dependencies(stages, rules):
 def plan(args):
     source = read(args.facts)
     rules = read(RULES)
+    review_round_limit(rules)
     facts = source['facts']
     if set(facts) - set(rules['facts']) - {'intent'}:
         raise ValueError('Unknown facts; revise the rule source explicitly')
@@ -227,6 +228,24 @@ def verify_identity(task, value):
 
 
 REVIEW_AXES = ('standards', 'spec-review')
+
+
+def review_round_limit(rules=None):
+    """Passing rounds a review stage may record; the rule source carries the number, never a default."""
+    limit = (rules if rules is not None else read(RULES)).get('max_review_rounds')
+    if type(limit) is not int or limit < 1:
+        raise ValueError('Rule source needs max_review_rounds as a positive integer: '
+                         'the passing rounds allowed per review stage')
+    return limit
+
+
+def review_cap_reason(stage, limit):
+    """Why this completion would exceed the passing-round cap; None while the stage stays within it."""
+    if stage['id'] not in REVIEW_AXES or len(stage.get('completions', [])) < limit:
+        return None
+    return ('Review round cap reached for ' + stage['id'] + ': ' + str(len(stage['completions'])) +
+            ' passing rounds, the most allowed (max_review_rounds ' + str(limit) + '); '
+            'resume only on the owner instruction, cited in stage-resume --reason')
 
 
 def review_input(task, stage):
@@ -444,6 +463,37 @@ def view(task):
     return '\n'.join(lines)
 
 
+def verify_reading(metric, key):
+    """One context reading is measured tokens with their own basis, or exactly unavailable."""
+    if metric == {'basis': 'unavailable'}:
+        return
+    if (not isinstance(metric, dict) or metric.get('basis') == 'unavailable'
+            or type(metric.get('tokens')) is not int or metric['tokens'] < 0
+            or not isinstance(metric.get('basis'), str) or not metric['basis'].strip()):
+        raise ValueError('Cost ' + key + ' needs {"tokens": <non-negative integer>, "basis": <non-empty string>} '
+                         'or exactly {"basis": "unavailable"}')
+
+
+def declared_cost(path):
+    unread = ('Stage completion needs --cost carrying last_request, the context size of the latest request; '
+              'pass {"basis": "unavailable"} when it cannot be read')
+    if not path:
+        raise ValueError(unread)
+    cost = read(path)
+    if not isinstance(cost, dict) or not str(cost.get('basis', '')).strip():
+        raise ValueError('Cost declaration needs a non-empty basis describing its measurement source')
+    if 'last_request' not in cost:
+        raise ValueError(unread)
+    for key in ('tokens', 'duration_ms'):
+        if key in cost and (type(cost[key]) not in (int, float) or cost[key] < 0):
+            raise ValueError('Cost ' + key + ' must be a non-negative number')
+    for key in ('last_request', 'main_total', 'child_total'):
+        if key in cost:
+            verify_reading(cost[key], key)
+    keys = ('tokens', 'duration_ms', 'basis', 'note', 'last_request', 'main_total', 'child_total')
+    return {key: cost[key] for key in keys if key in cost}
+
+
 def operate(args):
     with locked(args.record) as path:
         task = load(path)
@@ -478,23 +528,14 @@ def operate(args):
             raise ValueError('Operation outcome unknown; reconcile before retry or completion')
         if stage['attempts'] >= task['max_attempts']:
             raise ValueError('Stage budget exhausted; preserve evidence and resolve blocker')
-        cost = None
-        if getattr(args, 'cost', None):
-            cost = read(args.cost)
-            if not isinstance(cost, dict) or not str(cost.get('basis', '')).strip():
-                raise ValueError('Cost declaration needs a non-empty basis describing its measurement source')
-            for key in ('tokens', 'duration_ms'):
-                if key in cost and (type(cost[key]) not in (int, float) or cost[key] < 0):
-                    raise ValueError('Cost ' + key + ' must be a non-negative number')
-            for key in ('last_request', 'main_total', 'child_total'):
-                if key in cost:
-                    metric = cost[key]
-                    if (not isinstance(metric, dict) or type(metric.get('tokens')) is not int
-                            or metric['tokens'] < 0 or not isinstance(metric.get('basis'), str)
-                            or not metric['basis'].strip()):
-                        raise ValueError('Cost ' + key + ' needs non-negative integer tokens and its own basis')
-            keys = ('tokens', 'duration_ms', 'basis', 'note', 'last_request', 'main_total', 'child_total')
-            cost = {key: cost[key] for key in keys if key in cost}
+        capped = review_cap_reason(stage, review_round_limit())
+        if capped:
+            stage.update(status='blocked', last_error=capped)
+            stage.setdefault('attempt_history', []).append({'error': capped, 'at': time.time()})
+            task['status'] = 'BLOCKED'
+            save(path, task)
+            raise ValueError(capped)
+        cost = declared_cost(args.cost)
         deps = [s for s in task['stages'] if s['id'] in stage['depends_on']]
         if any(s['status'] != 'passed' for s in deps):
             save(path, task)
@@ -516,8 +557,7 @@ def operate(args):
                                         for key in ('tree', 'acceptance', 'acceptance_revision')}
                 stage['last_review']['reviewer_id'] = reviewed['reviewer_id']
             stage.setdefault('completions', []).append({'at': time.time()})
-            if cost is not None:
-                stage.setdefault('costs', []).append({'at': time.time(), **cost})
+            stage.setdefault('costs', []).append({'at': time.time(), **cost})
             # One completion can recover dependencies; cascade revalidation immediately.
             refresh(task)
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -732,6 +772,8 @@ def follow_up_status(task, item):
 
 
 def resume_stage(args):
+    if not args.reason.strip():
+        raise ValueError('Stage resume needs a reason: the fix, or the owner instruction when the review round cap blocked the stage')
     with locked(args.record) as path:
         task = load(path)
         stage = stage_by_id(task, args.stage)
@@ -742,6 +784,10 @@ def resume_stage(args):
         proof = ev.artifact(args.proof)
         stage.setdefault('attempt_history', []).append({'resume_reason': args.reason,
                                                         'recovery_proof': proof, 'at': time.time()})
+        if stage['id'] in REVIEW_AXES:
+            # A resumed review starts a fresh round count; the rounds behind it stay on record.
+            stage['completion_history'] = stage.get('completion_history', []) + stage.get('completions', [])
+            stage['completions'] = []
         stage.update(status='needs_verification', attempts=0,
                      resume_cycles=stage.get('resume_cycles', 0) + 1, last_error='')
         task['status'] = 'IN_PROGRESS'
@@ -798,10 +844,13 @@ def add_parsers(sub):
     p = sub.add_parser('acceptance', help='Capture observations against original conditions; never grants completion')
     p.add_argument('record')
     p.add_argument('--report', required=True)
-    p = sub.add_parser('stage-resume', help='Begin a new bounded attempt cycle after a concrete fix')
+    p = sub.add_parser('stage-resume', help='Begin a new bounded attempt cycle after a concrete fix, or on the owner '
+                                             'instruction after the review round cap; the reason is recorded, not verified')
     p.add_argument('record')
     p.add_argument('--stage', required=True)
-    p.add_argument('--reason', required=True)
+    p.add_argument('--reason', required=True,
+                   help='The fix that unblocks the stage; after the review round cap, the owner instruction '
+                        '(recorded, not verified)')
     p.add_argument('--proof', required=True)
     p = sub.add_parser('component-event', help='Record a declared read/reuse event; native requires the host adapter')
     p.add_argument('record')
@@ -834,7 +883,9 @@ def add_parsers(sub):
         if name == 'stage-complete':
             p.add_argument('--stage', required=True)
             p.add_argument('--receipt', action='append', required=True)
-            p.add_argument('--cost', help='Optional declared cost JSON: {tokens?, duration_ms?, basis}')
+            p.add_argument('--cost', help='Required cost JSON: {basis, last_request, main_total?, child_total?, tokens?, '
+                                          'duration_ms?}; a reading is {"tokens": n, "basis": "..."} '
+                                          'or {"basis": "unavailable"}')
     p = sub.add_parser('receipt-refile', help='Rebind a file-bound receipt to current hashes after a semantics-neutral change')
     p.add_argument('record')
     for name in ('receipt', 'stage', 'reason', 'out'):

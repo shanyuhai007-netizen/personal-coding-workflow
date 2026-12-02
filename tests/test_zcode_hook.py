@@ -68,7 +68,8 @@ class HookTests(unittest.TestCase):
                           '--event', self.state()['events'][-1], '--artifact', proof,
                           '--adaptation', 'Synthetic ZCode Read payload adapter', '--out', receipt)
         self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', receipt)
+        result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', receipt,
+                          '--cost', self.cost)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.hook('PreToolUse', tool_name='Bash', tool_input={'command': 'git commit -m fixture'}).returncode, 2)
 

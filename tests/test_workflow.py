@@ -10,6 +10,9 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/evidence.py'
+# Cost files are read-only and not hash-bound, so every completion can share one reading.
+COST = {'basis': 'synthetic fixture measurement',
+        'last_request': {'tokens': 200, 'basis': 'synthetic last request'}}
 
 
 class WorkflowTests(unittest.TestCase):
@@ -32,6 +35,8 @@ class WorkflowTests(unittest.TestCase):
         self.record = self.root / 'task.json'
         self.contract = self.root / 'acceptance.md'
         self.contract.write_text('Local fixture behavior must be checked.\n')
+        self.cost = self.root / 'cost-default.json'
+        self.cost.write_text(json.dumps(COST))
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.repo), *args]).decode().strip()
@@ -241,7 +246,8 @@ class WorkflowTests(unittest.TestCase):
         if stage in ('standards', 'spec-review', 'close') and not self.state().get('acceptance'):
             self.assertEqual(self.accept().returncode, 0)
         path = self.make_receipt(stage, obligation, **options)
-        return self.cli('stage-complete', self.record, '--stage', stage, '--receipt', path)
+        return self.cli('stage-complete', self.record, '--stage', stage, '--receipt', path,
+                        '--cost', self.cost)
 
     def accept(self, rows=None):
         raw = self.root / 'observation.txt'
@@ -258,7 +264,7 @@ class WorkflowTests(unittest.TestCase):
         for stage in ('preflight', 'document', 'verify', 'close'):
             receipt = self.make_receipt(stage)
             self.assertEqual(self.cli('stage-complete', self.record, '--stage', stage,
-                                     '--receipt', receipt).returncode, 0)
+                                     '--receipt', receipt, '--cost', self.cost).returncode, 0)
         # Every stage and captured check passed, but the original required behavior is unverified.
         result = self.cli('finish', self.record)
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -323,7 +329,7 @@ class WorkflowTests(unittest.TestCase):
         legacy['input_identity'].pop('acceptance')
         legacy['input_identity'].pop('conditions')
         path.write_text(json.dumps(legacy))
-        result = self.cli('stage-complete', self.record, '--stage', 'standards', '--receipt', path)
+        result = self.cli('stage-complete', self.record, '--stage', 'standards', '--receipt', path, '--cost', self.cost)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('acceptance identity', result.stderr)
 
@@ -334,7 +340,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.accept().returncode, 0)
         self.assertIn('Load and record code-review', self.cli('review-input', self.record, '--stage', 'standards').stderr)
         old = self.make_receipt('standards', 'code-review', reviewer='reviewer-a')
-        self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'standards', '--receipt', old).returncode, 0)
+        self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'standards', '--receipt', old,
+                                  '--cost', self.cost).returncode, 0)
         row = self.state()['acceptance']['observations'][0]
         row['observation'] = 'Returned a reformatted fixture result'
         row['evidence'] = [row['evidence'][0]['path']]
@@ -549,7 +556,7 @@ class WorkflowTests(unittest.TestCase):
         value = json.loads(path.read_text())
         value['task_id'] = 'other-task'
         path.write_text(json.dumps(value))
-        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', path)
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', path, '--cost', self.cost)
         self.assertIn('identity mismatch', result.stderr)
         self.assertIn('Degraded', self.complete('preflight', mode='degraded').stderr)
         self.assertEqual(self.complete('preflight').returncode, 0)
@@ -660,7 +667,7 @@ class WorkflowTests(unittest.TestCase):
         other.write_text('Unrelated source with valid hash\n')
         value['sources'] = [{'path': str(other), 'sha256': hashlib.sha256(other.read_bytes()).hexdigest()}]
         path.write_text(json.dumps(value))
-        result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', path)
+        result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', path, '--cost', self.cost)
         self.assertIn('canonical source identity', result.stderr)
 
     def test_unregistered_success_event_cannot_satisfy_component_obligation(self):
@@ -673,7 +680,7 @@ class WorkflowTests(unittest.TestCase):
         spoof.write_bytes(original.read_bytes())
         value['observed_event_ref'] = {'path': str(spoof), 'sha256': hashlib.sha256(spoof.read_bytes()).hexdigest()}
         receipt.write_text(json.dumps(value))
-        result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', receipt)
+        result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', receipt, '--cost', self.cost)
         self.assertIn('not registered to this task', result.stderr)
 
     def test_completed_existing_implementation_skips_work_and_binds_preflight_tree(self):
@@ -747,7 +754,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNone(json.loads(out.read_text())['observed_event_ref'])
         self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'preflight',
-                                  '--receipt', out).returncode, 0)
+                                  '--receipt', out, '--cost', self.cost).returncode, 0)
 
     def test_component_receipts_auto_match_the_latest_registered_event(self):
         self.assertEqual(self.plan(behavior_change=True).returncode, 0)
@@ -770,7 +777,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(event['component'], 'tdd')
         self.assertEqual(event['stage_id'], 'implement')
         self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'implement',
-                                  '--receipt', out).returncode, 0)
+                                  '--receipt', out, '--cost', self.cost).returncode, 0)
         missing = self.cli('stage-receipt', self.record, '--stage', 'verify', '--obligation', 'tdd',
                            '--mode', 'read', '--verification', 'pass', '--adaptation', 'synthetic pc contract',
                            '--source', source, '--artifact', proof, '--input', self.repo / 'app.txt',
@@ -801,7 +808,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(origin, str((self.repo / 'app.txt').resolve()))
         self.assertEqual(Path(snapshot['path']).parent.name, 'preflight-pinned.inputs')
         self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'preflight',
-                                  '--receipt', out).returncode, 0)
+                                  '--receipt', out, '--cost', self.cost).returncode, 0)
         # The task's own planned edit no longer demotes the early receipt.
         (self.repo / 'app.txt').write_text('intended task modification\n')
         self.assertEqual(self.cli('next', self.record, '--json').returncode, 0)
@@ -833,10 +840,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('research', {s['id'] for s in self.state()['stages']})
         preflight = self.preflight_receipt('preflight-live', inputs=[self.repo / 'app.txt'])
         self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'preflight',
-                                  '--receipt', preflight).returncode, 0)
+                                  '--receipt', preflight, '--cost', self.cost).returncode, 0)
         research = self.make_receipt('research', 'research')
         self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'research',
-                                  '--receipt', research).returncode, 0)
+                                  '--receipt', research, '--cost', self.cost).returncode, 0)
         # A semantics-neutral edit invalidates preflight (live input) and cascades to research.
         (self.repo / 'app.txt').write_text('reflowed fixture\n')
         self.assertEqual(self.cli('next', self.record, '--json').returncode, 0)
@@ -854,7 +861,7 @@ class WorkflowTests(unittest.TestCase):
         for key in ('task_id', 'stage_id', 'obligation_id', 'mode', 'verification', 'adaptation',
                     'sources', 'artifacts', 'at'):
             self.assertEqual(new_receipt[key], old_receipt[key])
-        completed = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', refiled)
+        completed = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', refiled, '--cost', self.cost)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         # The dependent stage revalidated mechanically; no manual receipt replay needed.
         statuses = {s['id']: s for s in self.state()['stages']}
@@ -895,7 +902,7 @@ class WorkflowTests(unittest.TestCase):
         # Preflight binds only app.txt, so a goal-only revision leaves its hashes intact.
         preflight = self.preflight_receipt('preflight-goal', inputs=[self.repo / 'app.txt'])
         self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'preflight',
-                                  '--receipt', preflight).returncode, 0)
+                                  '--receipt', preflight, '--cost', self.cost).returncode, 0)
         path = self.root / 'facts.json'
         facts = json.loads(path.read_text())
         facts['goal'] = 'Revised goal with the same facts'
@@ -914,7 +921,7 @@ class WorkflowTests(unittest.TestCase):
                                   '--stage', 'preflight', '--reason', 'goal wording only',
                                   '--out', refiled).returncode, 0)
         self.assertEqual(self.cli('stage-complete', self.record, '--stage', 'preflight',
-                                  '--receipt', refiled).returncode, 0)
+                                  '--receipt', refiled, '--cost', self.cost).returncode, 0)
         self.assertNotIn('recheck_required', self.state()['stages'][0])
 
     def test_stage_complete_records_declared_costs_and_rejects_malformed_ones(self):
@@ -938,19 +945,201 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(stage['costs'][-1][key], metric)
         self.assertIn('at', stage['costs'][-1])
         self.assertTrue(stage['completions'])
-        for bad in ({'tokens': -5, 'basis': 'x'}, {'tokens': 5}, {'tokens': 'many', 'basis': 'x'},
-                    {'main_total': {'tokens': 10}, 'basis': 'root basis only'}):
+        # Each shape carries a valid reading, so the check it was written for is the one that rejects it.
+        for bad, error in (({'tokens': -5, 'basis': 'x'}, 'tokens must be a non-negative number'),
+                           ({'tokens': 5}, 'non-empty basis'),
+                           ({'tokens': 'many', 'basis': 'x'}, 'tokens must be a non-negative number'),
+                           ({'main_total': {'tokens': 10}, 'basis': 'root basis only'}, 'Cost main_total')):
             with self.subTest(bad=bad):
                 path = self.root / ('bad-cost-' + str(len(list(self.root.glob('bad-cost-*.json')))) + '.json')
-                path.write_text(json.dumps(bad))
+                path.write_text(json.dumps({**bad, 'last_request': usage['last_request']}))
                 document = self.make_receipt('document')
                 failed = self.cli('stage-complete', self.record, '--stage', 'document',
                                   '--receipt', document, '--cost', path)
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertIn('Cost', failed.stderr)
+                self.assertIn(error, failed.stderr)
                 stage = {s['id']: s for s in self.state()['stages']}['document']
                 self.assertFalse(stage.get('costs'))
                 self.assertEqual(stage['attempts'], 0)
+
+    def test_stage_complete_without_cost_is_rejected_and_leaves_the_record_untouched(self):
+        # Every completion carries a context reading; the refusal names what to pass instead.
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        before = self.state()
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('last_request', result.stderr)
+        self.assertIn('"basis": "unavailable"', result.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_stage_complete_cost_without_last_request_is_rejected(self):
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        cost = self.root / 'no-reading.json'
+        cost.write_text(json.dumps({'tokens': 1200, 'basis': 'synthetic fixture measurement'}))
+        before = self.state()
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt, '--cost', cost)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('last_request', result.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_unavailable_readings_are_accepted_and_stored_as_declared(self):
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        unavailable = {'basis': 'unavailable'}
+        cost = self.root / 'unavailable-cost.json'
+        cost.write_text(json.dumps({'basis': 'synthetic fixture measurement', 'last_request': unavailable,
+                                    'main_total': unavailable, 'child_total': unavailable}))
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt, '--cost', cost)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stage = self.state()['stages'][0]
+        self.assertEqual(stage['status'], 'passed')
+        for key in ('last_request', 'main_total', 'child_total'):
+            self.assertEqual(stage['costs'][-1][key], unavailable)
+
+    def test_reading_cannot_carry_tokens_and_unavailable_together(self):
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        cost = self.root / 'mixed-reading.json'
+        before = self.state()
+        for key in ('last_request', 'main_total', 'child_total'):
+            with self.subTest(key=key):
+                cost.write_text(json.dumps({**COST, key: {'tokens': 3, 'basis': 'unavailable'}}))
+                result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                                  '--cost', cost)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Cost ' + key, result.stderr)
+                self.assertEqual(self.state(), before)
+
+    def test_rule_source_needs_a_positive_integer_max_review_rounds(self):
+        # The cap carries no built-in default: a rule source without the number is refused up front.
+        for limit in (None, 0, '3'):
+            with self.subTest(limit=limit):
+                self.record = self.root / ('cap-rule-' + str(limit) + '.json')
+                def break_limit(rules):
+                    rules.pop('max_review_rounds', None)
+                    if limit is not None:
+                        rules['max_review_rounds'] = limit
+                self.script = self.copied_scripts(break_limit)
+                result = self.plan()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('max_review_rounds', result.stderr)
+                self.assertFalse(self.record.exists())
+
+    def review_task(self):
+        """Intent-review plan with preflight passed and the first observation recorded."""
+        self.rounds = 0
+        self.assertEqual(self.plan(intent='review').returncode, 0)
+        self.assertEqual(self.complete('preflight').returncode, 0)
+        self.assertEqual(self.accept().returncode, 0)
+
+    def reobserve(self):
+        """Record a fresh observation; it sends a passed review axis back to needs_verification."""
+        self.rounds += 1
+        row = self.state()['acceptance']['observations'][0]
+        row['observation'] = 'Fixture result observed before review round %d' % self.rounds
+        row['evidence'] = [row['evidence'][0]['path']]
+        self.assertEqual(self.accept([row]).returncode, 0)
+
+    def stage(self, stage_id):
+        return {s['id']: s for s in self.state()['stages']}[stage_id]
+
+    def review_round(self):
+        """Review a fresh observation on the Standards axis; the result is the completion's."""
+        self.reobserve()
+        return self.complete('standards', 'code-review', reviewer='reviewer-a')
+
+    def three_review_rounds(self):
+        """Standards with three passing rounds: the most the rule source allows."""
+        self.review_task()
+        for _ in range(3):
+            self.assertEqual(self.review_round().returncode, 0)
+
+    def test_review_stage_blocks_at_the_passing_round_cap(self):
+        self.three_review_rounds()
+        passed = self.stage('standards')
+        refused = self.review_round()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(len(passed['completions']), 3)
+        for word in ('3', 'standards', 'owner'):
+            self.assertIn(word, refused.stderr)
+        stage = self.stage('standards')
+        # The refusal sits before receipts are checked and before an attempt is spent.
+        for key in ('attempts', 'receipts', 'completions'):
+            self.assertEqual(stage.get(key), passed.get(key))
+        self.assertEqual(stage['status'], 'blocked')
+        self.assertEqual(stage['last_error'], stage['attempt_history'][-1]['error'])
+        self.assertIn('owner', stage['last_error'])
+        self.assertEqual(self.state()['status'], 'BLOCKED')
+        self.assertEqual(json.loads(self.cli('next', self.record, '--json').stdout)['id'], 'spec-review')
+        self.assertTrue(self.table_row(self.cli('next', self.record), 'standards').rstrip().endswith('受阻 |'))
+        finish = self.cli('finish', self.record)
+        self.assertNotEqual(finish.returncode, 0)
+        self.assertIn('stage standards is blocked', finish.stderr)
+
+    def test_capped_review_stage_resumes_once_with_a_fresh_round_count(self):
+        self.three_review_rounds()
+        self.assertNotEqual(self.review_round().returncode, 0)
+        self.assertEqual(self.stage('standards')['status'], 'blocked')
+        instruction = self.root / 'owner-instruction.md'
+        instruction.write_text('Owner instructed one more Standards round after the cap.\n')
+        blank = self.cli('stage-resume', self.record, '--stage', 'standards', '--reason', '  ',
+                         '--proof', instruction)
+        self.assertNotEqual(blank.returncode, 0)
+        self.assertIn('reason', blank.stderr)
+        self.assertEqual(self.stage('standards')['status'], 'blocked')
+        resumed = self.cli('stage-resume', self.record, '--stage', 'standards',
+                           '--reason', 'Owner instructed one more Standards round', '--proof', instruction)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        # The three capped rounds stay on record; the new count starts empty and costs are untouched.
+        stage = self.stage('standards')
+        self.assertEqual(len(stage['completion_history']), 3)
+        self.assertEqual(stage['completions'], [])
+        self.assertEqual(len(stage['costs']), 3)
+        self.assertEqual(stage['attempt_history'][-1]['resume_reason'], 'Owner instructed one more Standards round')
+        self.assertEqual(self.state()['status'], 'IN_PROGRESS')
+        # The fourth completion overall is the first of the new count: three pass, then the cap bites again.
+        for _ in range(3):
+            self.assertEqual(self.review_round().returncode, 0)
+        self.assertNotEqual(self.review_round().returncode, 0)
+        second = self.cli('stage-resume', self.record, '--stage', 'standards',
+                          '--reason', 'Owner instructed a second time', '--proof', instruction)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn('single bounded resume cycle', second.stderr)
+        self.assertEqual(self.stage('standards')['status'], 'blocked')
+
+    def test_stages_outside_the_review_axes_keep_completing_past_the_cap(self):
+        self.assertEqual(self.plan().returncode, 0)
+        facts = self.root / 'facts.json'
+        for _ in range(4):
+            # A changed input sends a passed preflight back; nothing caps how often that repeats.
+            facts.write_text(facts.read_text() + '\n')
+            self.assertEqual(self.complete('preflight').returncode, 0)
+        self.assertEqual(len(self.stage('preflight')['completions']), 4)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+        # Resuming a stage outside the review axes leaves its rounds where they are.
+        for _ in range(3):
+            self.assertNotEqual(self.complete('preflight', verification='unknown').returncode, 0)
+        self.assertEqual(self.stage('preflight')['status'], 'blocked')
+        recovery = self.root / 'recovery.md'
+        recovery.write_text('Fixture input repaired.\n')
+        resumed = self.cli('stage-resume', self.record, '--stage', 'preflight', '--reason', 'Fixture input repaired',
+                           '--proof', recovery)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(self.stage('preflight')['completions']), 4)
+        self.assertNotIn('completion_history', self.stage('preflight'))
+
+    def test_help_text_states_the_mandatory_reading_and_the_owner_cited_resume_reason(self):
+        complete = ' '.join(self.cli('stage-complete', '--help').stdout.split())
+        self.assertIn('last_request', complete)
+        self.assertNotIn('Optional', complete)
+        resume = ' '.join(self.cli('stage-resume', '--help').stdout.split())
+        reason = resume.split('options:')[1].split('--reason REASON')[1].split('--proof')[0]
+        self.assertIn('owner', reason)
+        self.assertIn('not verified', reason)
+
 
     def assert_interrogate_optional_wiring(self, stage):
         """Production-rule verify slot: interrogate is the sole component and it is optional."""
@@ -990,16 +1179,22 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual({s['id']: s for s in self.state()['stages']}['verify']['status'], 'passed')
 
 
-    def optional_scripts(self, stage_id='research', required=('research', 'diagnosing-bugs'), optional=('grilling',)):
-        """Copied rule set declaring optional components on a stage; production rule bytes stay untouched."""
-        scripts = Path(tempfile.mkdtemp(prefix='optional-rules-', dir=self.root)) / 'scripts'
+    def copied_scripts(self, edit):
+        """Copied scripts whose rule set `edit` changes in place; production rule bytes stay untouched."""
+        scripts = Path(tempfile.mkdtemp(prefix='copied-rules-', dir=self.root)) / 'scripts'
         shutil.copytree(SCRIPT.parent, scripts, ignore=shutil.ignore_patterns('__pycache__'))
         rules = json.loads((scripts / 'workflow_rules.json').read_text())
-        stage = next(s for s in rules['stages'] if s['id'] == stage_id)
-        stage['components'] = list(required) + list(optional)
-        stage['optional_components'] = list(optional)
+        edit(rules)
         (scripts / 'workflow_rules.json').write_text(json.dumps(rules, ensure_ascii=False, indent=2) + '\n')
         return scripts / 'evidence.py'
+
+    def optional_scripts(self, stage_id='research', required=('research', 'diagnosing-bugs'), optional=('grilling',)):
+        """Copied rule set declaring optional components on a stage; production rule bytes stay untouched."""
+        def declare_optional(rules):
+            stage = next(s for s in rules['stages'] if s['id'] == stage_id)
+            stage['components'] = list(required) + list(optional)
+            stage['optional_components'] = list(optional)
+        return self.copied_scripts(declare_optional)
 
     def plan_optional_research(self):
         self.script = self.optional_scripts()
@@ -1015,7 +1210,7 @@ class WorkflowTests(unittest.TestCase):
         self.plan_optional_research()
         result = self.cli('stage-complete', self.record, '--stage', 'research',
                           '--receipt', self.make_receipt('research', 'research'),
-                          '--receipt', self.make_receipt('research', 'diagnosing-bugs'))
+                          '--receipt', self.make_receipt('research', 'diagnosing-bugs'), '--cost', self.cost)
         self.assertEqual(result.returncode, 0, result.stderr)
         research = {s['id']: s for s in self.state()['stages']}['research']
         self.assertEqual(research['status'], 'passed')
@@ -1025,7 +1220,7 @@ class WorkflowTests(unittest.TestCase):
         result = self.cli('stage-complete', self.record, '--stage', 'research',
                           '--receipt', self.make_receipt('research', 'research'),
                           '--receipt', self.make_receipt('research', 'diagnosing-bugs'),
-                          '--receipt', self.make_receipt('research', 'grilling'))
+                          '--receipt', self.make_receipt('research', 'grilling'), '--cost', self.cost)
         self.assertEqual(result.returncode, 0, result.stderr)
         research = {s['id']: s for s in self.state()['stages']}['research']
         self.assertEqual(research['status'], 'passed')
@@ -1037,7 +1232,7 @@ class WorkflowTests(unittest.TestCase):
                 present = [o for o in ('research', 'diagnosing-bugs') if o != missing]
                 result = self.cli('stage-complete', self.record, '--stage', 'research',
                                   '--receipt', self.make_receipt('research', present[0]),
-                                  '--receipt', self.make_receipt('research', 'grilling'))
+                                  '--receipt', self.make_receipt('research', 'grilling'), '--cost', self.cost)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('obligation set mismatch', result.stderr)
                 research = {s['id']: s for s in self.state()['stages']}['research']
@@ -1052,7 +1247,7 @@ class WorkflowTests(unittest.TestCase):
         result = self.cli('stage-complete', self.record, '--stage', 'research',
                           '--receipt', self.make_receipt('research', 'research'),
                           '--receipt', self.make_receipt('research', 'diagnosing-bugs'),
-                          '--receipt', stranger)
+                          '--receipt', stranger, '--cost', self.cost)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Unexpected obligation', result.stderr)
 
@@ -1062,7 +1257,7 @@ class WorkflowTests(unittest.TestCase):
                           '--receipt', self.make_receipt('research', 'research'),
                           '--receipt', self.make_receipt('research', 'diagnosing-bugs'),
                           '--receipt', self.make_receipt('research', 'grilling'),
-                          '--receipt', self.make_receipt('research', 'grilling'))
+                          '--receipt', self.make_receipt('research', 'grilling'), '--cost', self.cost)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('obligation set mismatch', result.stderr)
 
@@ -1072,7 +1267,7 @@ class WorkflowTests(unittest.TestCase):
         result = self.cli('stage-complete', self.record, '--stage', 'research',
                           '--receipt', self.make_receipt('research', 'research'),
                           '--receipt', self.make_receipt('research', 'diagnosing-bugs'),
-                          '--receipt', self.make_receipt('research', 'grilling', mode='degraded'))
+                          '--receipt', self.make_receipt('research', 'grilling', mode='degraded'), '--cost', self.cost)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Degraded', result.stderr)
         research = {s['id']: s for s in self.state()['stages']}['research']
@@ -1085,7 +1280,7 @@ class WorkflowTests(unittest.TestCase):
         result = self.cli('stage-complete', self.record, '--stage', 'research',
                           '--receipt', self.make_receipt('research', 'research'),
                           '--receipt', self.make_receipt('research', 'diagnosing-bugs'),
-                          '--receipt', grilling)
+                          '--receipt', grilling, '--cost', self.cost)
         self.assertEqual(result.returncode, 0, result.stderr)
         facts = self.root / 'facts.json'
         facts.write_text(facts.read_text() + '\n')
@@ -1120,7 +1315,7 @@ class WorkflowTests(unittest.TestCase):
         event = json.loads(Path(json.loads(optional.read_text())['observed_event_ref']['path']).read_text())
         self.assertEqual((event['component'], event['stage_id']), ('interrogate', 'verify'))
         result = self.cli('stage-complete', self.record, '--stage', 'verify',
-                          '--receipt', output, '--receipt', optional)
+                          '--receipt', output, '--receipt', optional, '--cost', self.cost)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.complete('close').returncode, 0)
         self.assertEqual(self.cli('finish', self.record).returncode, 0)
@@ -1135,14 +1330,14 @@ class WorkflowTests(unittest.TestCase):
         output = self.make_receipt('verify', 'output')
         degraded = self.make_receipt('verify', 'interrogate', mode='degraded')
         result = self.cli('stage-complete', self.record, '--stage', 'verify',
-                          '--receipt', output, '--receipt', degraded)
+                          '--receipt', output, '--receipt', degraded, '--cost', self.cost)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Degraded', result.stderr)
         verify = {s['id']: s for s in self.state()['stages']}['verify']
         self.assertNotEqual(verify['status'], 'passed')
         self.assertNotEqual(self.cli('finish', self.record).returncode, 0)
         # Skipping the optional component is the valid path: required coverage alone passes.
-        passed = self.cli('stage-complete', self.record, '--stage', 'verify', '--receipt', output)
+        passed = self.cli('stage-complete', self.record, '--stage', 'verify', '--receipt', output, '--cost', self.cost)
         self.assertEqual(passed.returncode, 0, passed.stderr)
         self.assertEqual(self.complete('close').returncode, 0)
         self.assertEqual(self.cli('finish', self.record).returncode, 0)
@@ -1158,7 +1353,7 @@ class WorkflowTests(unittest.TestCase):
         value['adaptation'] = ''
         broken.write_text(json.dumps(value))
         result = self.cli('stage-complete', self.record, '--stage', 'verify',
-                          '--receipt', output, '--receipt', broken)
+                          '--receipt', output, '--receipt', broken, '--cost', self.cost)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('adaptation is required', result.stderr)
         finish = self.cli('finish', self.record)

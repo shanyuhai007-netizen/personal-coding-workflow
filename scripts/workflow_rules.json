@@ -23,6 +23,7 @@
     "research",
     "question"
   ],
+  "max_review_rounds": 3,
   "stages": [
     {
       "id": "preflight",
