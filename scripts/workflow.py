@@ -228,6 +228,7 @@ def verify_identity(task, value):
 
 
 REVIEW_AXES = ('standards', 'spec-review')
+REVIEW_ROUND_CAP = 'review_round_cap'  # blocked_by value of a review stage the cap stopped.
 
 
 def review_round_limit(rules=None):
@@ -533,7 +534,7 @@ def operate(args):
             raise ValueError(capped + '; the stage has already passed, so this completion records no new round')
         if capped:
             capped += '; resume only on the owner instruction, cited in stage-resume --reason'
-            stage.update(status='blocked', last_error=capped)
+            stage.update(status='blocked', last_error=capped, blocked_by=REVIEW_ROUND_CAP)
             stage.setdefault('attempt_history', []).append({'error': capped, 'at': time.time()})
             task['status'] = 'BLOCKED'
             save(path, task)
@@ -787,8 +788,9 @@ def resume_stage(args):
         proof = ev.artifact(args.proof)
         stage.setdefault('attempt_history', []).append({'resume_reason': args.reason,
                                                         'recovery_proof': proof, 'at': time.time()})
-        if stage['id'] in REVIEW_AXES:
-            # A resumed review starts a fresh round count; the rounds behind it stay on record.
+        if stage.pop('blocked_by', None) == REVIEW_ROUND_CAP:
+            # Only the resume after the cap restarts the round count, on the owner instruction; the rounds
+            # behind it stay on record. A fix after spent attempts keeps the count, so the cap still holds.
             stage['completion_history'] = stage.get('completion_history', []) + stage.get('completions', [])
             stage['completions'] = []
         stage.update(status='needs_verification', attempts=0,

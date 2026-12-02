@@ -1072,6 +1072,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(stage['status'], 'blocked')
         self.assertEqual(stage['last_error'], stage['attempt_history'][-1]['error'])
         self.assertIn('owner', stage['last_error'])
+        # The stage carries why it is blocked: only this resume restarts the round count.
+        self.assertEqual(stage['blocked_by'], 'review_round_cap')
         self.assertEqual(self.state()['status'], 'BLOCKED')
         self.assertEqual(json.loads(self.cli('next', self.record, '--json').stdout)['id'], 'spec-review')
         self.assertTrue(self.table_row(self.cli('next', self.record), 'standards').rstrip().endswith('受阻 |'))
@@ -1096,6 +1098,7 @@ class WorkflowTests(unittest.TestCase):
         self.three_review_rounds()
         self.assertNotEqual(self.review_round().returncode, 0)
         self.assertEqual(self.stage('standards')['status'], 'blocked')
+        self.assertEqual(self.stage('standards')['blocked_by'], 'review_round_cap')
         instruction = self.root / 'owner-instruction.md'
         instruction.write_text('Owner instructed one more Standards round after the cap.\n')
         blank = self.cli('stage-resume', self.record, '--stage', 'standards', '--reason', '  ',
@@ -1106,10 +1109,11 @@ class WorkflowTests(unittest.TestCase):
         resumed = self.cli('stage-resume', self.record, '--stage', 'standards',
                            '--reason', 'Owner instructed one more Standards round', '--proof', instruction)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
-        # The three capped rounds stay on record; the new count starts empty and costs are untouched.
+        # The three capped rounds stay on record; the new count starts empty, cleared of the marker, costs untouched.
         stage = self.stage('standards')
         self.assertEqual(len(stage['completion_history']), 3)
         self.assertEqual(stage['completions'], [])
+        self.assertNotIn('blocked_by', stage)
         self.assertEqual(len(stage['costs']), 3)
         self.assertEqual(stage['attempt_history'][-1]['resume_reason'], 'Owner instructed one more Standards round')
         self.assertEqual(self.state()['status'], 'IN_PROGRESS')
@@ -1122,6 +1126,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(second.returncode, 0)
         self.assertIn('single bounded resume cycle', second.stderr)
         self.assertEqual(self.stage('standards')['status'], 'blocked')
+
+    def test_review_stage_blocked_by_spent_attempts_resumes_without_a_fresh_round_count(self):
+        # Two passing rounds, then a reviewer that keeps failing: spent attempts block the stage, not the cap.
+        self.review_task()
+        for _ in range(2):
+            self.assertEqual(self.review_round().returncode, 0)
+        for _ in range(3):
+            self.assertNotEqual(self.complete('standards', 'code-review').returncode, 0)
+        stage = self.stage('standards')
+        self.assertEqual((stage['status'], stage['attempts'], len(stage['completions'])), ('blocked', 3, 2))
+        self.assertNotIn('blocked_by', stage)
+        fix = self.root / 'reviewer-fix.md'
+        fix.write_text('Fixture reviewer dispatch repaired.\n')
+        resumed = self.cli('stage-resume', self.record, '--stage', 'standards', '--reason', 'Reviewer dispatch repaired',
+                           '--proof', fix)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        # Only the owner instruction after the cap restarts the count; a fix keeps the two rounds on record.
+        stage = self.stage('standards')
+        self.assertEqual(len(stage['completions']), 2)
+        for key in ('completion_history', 'blocked_by'):
+            self.assertNotIn(key, stage)
+        # The count carries on: the third round passes, the fourth meets the cap.
+        self.assertEqual(self.review_round().returncode, 0)
+        self.assertNotEqual(self.review_round().returncode, 0)
+        stage = self.stage('standards')
+        self.assertEqual((len(stage['completions']), stage['status']), (3, 'blocked'))
+        self.assertEqual(stage['blocked_by'], 'review_round_cap')
 
     def test_stages_outside_the_review_axes_keep_completing_past_the_cap(self):
         self.assertEqual(self.plan().returncode, 0)
@@ -1142,7 +1173,8 @@ class WorkflowTests(unittest.TestCase):
                            '--proof', recovery)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual(len(self.stage('preflight')['completions']), 4)
-        self.assertNotIn('completion_history', self.stage('preflight'))
+        for key in ('completion_history', 'blocked_by'):
+            self.assertNotIn(key, self.stage('preflight'))
 
     def test_resume_names_both_ways_a_stage_gets_blocked(self):
         # A stage is blocked by spent attempts or by the review round cap; the refusal names both.
