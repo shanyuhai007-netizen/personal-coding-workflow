@@ -11,10 +11,7 @@ import unittest
 import test_workflow as contract
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/zcode_reading.py'
-sys.dont_write_bytecode = True  # Importing the scripts must not leave files behind either.
-spec = importlib.util.spec_from_file_location('zcode_reading', SCRIPT)
-reading = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(reading)
+sys.dont_write_bytecode = True  # Importing install.py must not leave files behind either.
 spec = importlib.util.spec_from_file_location('zcode_reading_install', SCRIPT.with_name('install.py'))
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
@@ -140,16 +137,26 @@ class ReadingTests(unittest.TestCase):
         self.assertIn('do not estimate', result.stderr)
 
     def test_session_id_is_read_from_process_arguments(self):
+        # The parent of the script is the first process asked; the stand-in ps lends it each argument line.
         parent = '/Users/u/.zcode/cli/exec/bash-startup/' + MAIN + '/'
         child = '/tmp/bash-startup/' + CHILD + '/'
-        for args, expected in (("/bin/bash -c . '/x/snap.sh' . '" + parent + "embedded-search-startup-1.sh'",
-                                MAIN),
-                               ("bash " + child + "embedded-search-startup-2.sh", CHILD),
-                               ('/bin/bash -c python3 scripts/zcode_reading.py', None),
-                               ('bash-startup/sess_short/embedded-search-startup-1.sh', None),
-                               ('zcode-cli', None)):
+        self.rollout(MAIN, [main_record(4321, '2026-12-02T10:05:00.000Z')])
+        self.rollout(CHILD, [child_record(8765, '2026-12-02T10:05:00.000Z', 7)])
+        for args, found, tokens in (("/bin/bash -c . '/x/snap.sh' . '" + parent + "embedded-search-startup-1.sh'",
+                                     MAIN, 4321),
+                                    ("bash " + child + "embedded-search-startup-2.sh", CHILD, 8765),
+                                    ('/bin/bash -c python3 scripts/zcode_reading.py', None, None),
+                                    ('bash-startup/sess_short/embedded-search-startup-1.sh', None, None),
+                                    ('zcode-cli', None, None)):
             with self.subTest(args[:40]):
-                self.assertEqual(reading.session_in_args(args), expected)
+                result = self.cli('--root', self.root, '--json', env=self.process_table_env((os.getpid(), 1, args)))
+                if found is None:
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn('--session', result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    reading = json.loads(result.stdout)
+                    self.assertEqual((reading['session'], reading['last_request']['tokens']), (found, tokens))
 
     def test_unidentified_session_exits_two_and_asks_for_the_session_argument(self):
         result = self.cli('--root', self.root, env=self.process_table_env())
