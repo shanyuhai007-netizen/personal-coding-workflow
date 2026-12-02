@@ -20,6 +20,8 @@ LEVELS = 6  # Processes checked upwards from the parent, inclusive.
 # sess_<uuid> for a main session, sess_subagent_agent_<uuid> for one of its subagents.
 SESSION = re.compile(r'bash-startup/(sess(?:_subagent_agent)?_[0-9a-f-]{36})/')
 SUBAGENT = 'sess_subagent_agent_'
+# inputTokens adds the cached input to the uncached input (2026-12-02); the basis says so.
+CACHED = ' including cached input'
 
 
 def session_in_args(args):
@@ -128,7 +130,7 @@ def read(root, session):
     rollout = root / 'cli' / 'rollout' / ('model-io-' + session + '.jsonl')
     if not session.startswith(SUBAGENT):
         path, kind, select, record = rollout, 'main', MAIN_TURN, 'main_turn record with response.usage.inputTokens'
-        basis = 'ZCode model-io last main_turn response.usage.inputTokens, session ' + session
+        basis = 'ZCode model-io last main_turn response.usage.inputTokens' + CACHED + ', session ' + session
         missing = 'rollout file not found: ' + str(rollout)
     else:
         # A subagent's transcript is written once it has ended (ZCode 3.8.1, 2026-12-02); while it runs, its own
@@ -137,11 +139,12 @@ def read(root, session):
         path = transcript(root, agent)
         if path is not None:
             select, record = subagent_request, 'model_complete record with payload.usage.inputTokens'
-            basis = 'ZCode subagent transcript last model_complete payload.usage.inputTokens, agent agent_' + agent
+            basis = ('ZCode subagent transcript last model_complete payload.usage.inputTokens' + CACHED
+                     + ', agent agent_' + agent)
             missing = 'transcript not found: ' + str(path)
         else:
             path, select, record = rollout, SUBAGENT_TURN, 'subagent record with response.usage.inputTokens'
-            basis = 'ZCode model-io last subagent response.usage.inputTokens, session ' + session
+            basis = 'ZCode model-io last subagent response.usage.inputTokens' + CACHED + ', session ' + session
             missing = ('no transcript.jsonl of agent_' + agent + ' under ' + str(root / 'cli' / 'agents')
                        + ' and rollout file not found: ' + str(rollout))
     if not path.is_file():

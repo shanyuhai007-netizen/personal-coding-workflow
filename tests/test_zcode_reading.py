@@ -81,7 +81,9 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['session'], MAIN)
         self.assertEqual(reading['kind'], 'main')
         self.assertEqual(reading['source'], str(path))
-        basis = 'ZCode model-io last main_turn response.usage.inputTokens, session ' + MAIN + ', completed 2026-12-02T10:05:00.000Z'
+        # inputTokens adds the cached input; the basis says so, as the cost-file shape requires.
+        basis = ('ZCode model-io last main_turn response.usage.inputTokens including cached input, session ' + MAIN
+                 + ', completed 2026-12-02T10:05:00.000Z')
         self.assertEqual(reading['last_request']['basis'], basis)
         self.assertEqual(reading['basis'], basis)  # The object is a --cost file as is.
 
@@ -195,7 +197,7 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['session'], CHILD)
         self.assertEqual(reading['source'], str(path))
         self.assertEqual(reading['last_request']['basis'],
-                         'ZCode subagent transcript last model_complete payload.usage.inputTokens, agent agent_'
+                         'ZCode subagent transcript last model_complete payload.usage.inputTokens including cached input, agent agent_'
                          + AGENT + ', completed 2026-12-02T12:01:00.000Z')
 
     def test_subagent_transcript_is_searched_by_agent_id_and_the_newest_one_is_used(self):
@@ -225,8 +227,8 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['session'], CHILD)
         self.assertEqual(reading['kind'], 'subagent')
         self.assertEqual(reading['source'], str(path))
-        self.assertEqual(reading['basis'], 'ZCode model-io last subagent response.usage.inputTokens, session ' + CHILD
-                         + ', completed 2026-12-02T15:40:24.718Z')
+        self.assertEqual(reading['basis'], 'ZCode model-io last subagent response.usage.inputTokens including cached input, session '
+                         + CHILD + ', completed 2026-12-02T15:40:24.718Z')
 
     def test_subagent_without_transcript_or_rollout_record_reports_unavailable(self):
         (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT)).mkdir(parents=True)

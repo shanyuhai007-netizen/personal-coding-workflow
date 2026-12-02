@@ -44,12 +44,12 @@ Stop最多继续3次；达到上限宿主可能正常退出，但任务仍未完
 `python3 scripts/zcode_reading.py [--session <id>] [--root <dir>] [--json]` 读当前会话最近一次请求的上下文大小，结果供 `stage-complete --cost` 的 `last_request` 使用；何时必须带读数见[执行说明](EXECUTION.md#记录执行与阶段出口)的阶段成本一段。命令只读，不属于hook，不需要启用hooks；除读到的那个数以外不输出推算的数字。
 
 - **会话**：`--session` 优先。缺省时从父进程起向上最多查6层进程参数，取Bash启动脚本路径里 `bash-startup/<会话id>/` 中的id。识别不到时退出码2，改用 `--session` 传入。
-- **主会话**（`sess_<uuid>`）：读 `<root>/cli/rollout/model-io-<id>.jsonl` 的最后一条 `querySource` 为 `main_turn` 且 `response.usage.inputTokens` 为非负整数的记录。`inputTokens` 是命中与未命中缓存的输入之和，即该次请求的上下文大小。
+- **主会话**（`sess_<uuid>`）：读 `<root>/cli/rollout/model-io-<id>.jsonl` 的最后一条 `querySource` 为 `main_turn` 且 `response.usage.inputTokens` 为非负整数的记录。`inputTokens` 是命中与未命中缓存的输入之和（2026-12-02 实测：未命中 11705 + 命中 102656 = 114361），即该次请求的上下文大小。
 - **子上下文**（`sess_subagent_agent_<uuid>`）：transcript优先，没有transcript时退回读它自己的rollout文件；两种来源的 `kind` 都是 `subagent`，`basis` 写明来源。
   - 有transcript时：在 `<root>/cli/agents/*/agent_<uuid>/transcript.jsonl` 中取mtime最新的文件，读最后一条 `type` 为 `model_complete` 的记录的 `payload.usage.inputTokens`。同文件的 `turn_complete.payload.usage` 是整轮累加，`model_network_status.payload.usage` 重复上一条读数，两者都不取。
   - 没有transcript时：读 `<root>/cli/rollout/model-io-<id>.jsonl` 最后一条 `querySource` 为 `subagent` 且 `response.usage.inputTokens` 为非负整数的记录。退回的原因（2026-12-02观察）：transcript在子上下文结束后才写出，运行中的子上下文目录里只有 `metadata.json`，而子上下文报读数时（`stage-complete`）还在运行；它自己的rollout文件运行中就在写。
 - **`--root`**：保存 `cli/rollout` 与 `cli/agents` 的目录，缺省 `~/.zcode`。逐行解析；解析不了的行（例如写到一半的末行）跳过，继续向前找完整记录。
-- **读到**：退出码0。`--json` 输出的对象本身就是一个合法的 `--cost` 文件：顶层 `basis` 与 `last_request` 的 `basis` 相同，写明读数来自transcript还是rollout。其余键供核对，`stage-complete` 不保留：`session`、`kind`、`source`、`completed_at`、`message_count`（该次请求的消息数，rollout记录才有，读transcript时为null）。不带 `--json` 输出一行文本，含tokens、会话与 `completed_at`。
+- **读到**：退出码0。`--json` 输出的对象本身就是一个合法的 `--cost` 文件：顶层 `basis` 与 `last_request` 的 `basis` 相同，写明读数来自transcript还是rollout，并写明含命中缓存的输入（`inputTokens` 的口径见上，与[执行说明](EXECUTION.md#记录执行与阶段出口)对读数 `basis` 的要求一致）。其余键供核对，`stage-complete` 不保留：`session`、`kind`、`source`、`completed_at`、`message_count`（该次请求的消息数，rollout记录才有，读transcript时为null）。不带 `--json` 输出一行文本，含tokens、会话与 `completed_at`。
 - **读不到**（文件不存在、为空、没有合格记录）：退出码1。`--json` 输出 `{"basis": "unavailable", "last_request": {"basis": "unavailable"}, "reason": "…"}`，同样直接当 `--cost` 文件用。不带 `--json` 时文本输出原因，并提示加 `--json` 生成 `--cost` 文件，不估数。识别不到会话（退出码2）时带 `--json` 也输出上述对象。
 
 用法：读数写进仓外的证据目录，同一个文件交给 `stage-complete`。
