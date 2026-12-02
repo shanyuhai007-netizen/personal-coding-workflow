@@ -240,12 +240,11 @@ def review_round_limit(rules=None):
 
 
 def review_cap_reason(stage, limit):
-    """Why this completion would exceed the passing-round cap; None while the stage stays within it."""
+    """The passing-round cap this completion would exceed; None while the stage stays within it."""
     if stage['id'] not in REVIEW_AXES or len(stage.get('completions', [])) < limit:
         return None
     return ('Review round cap reached for ' + stage['id'] + ': ' + str(len(stage['completions'])) +
-            ' passing rounds, the most allowed (max_review_rounds ' + str(limit) + '); '
-            'resume only on the owner instruction, cited in stage-resume --reason')
+            ' passing rounds, the most allowed (max_review_rounds ' + str(limit) + ')')
 
 
 def review_input(task, stage):
@@ -529,7 +528,11 @@ def operate(args):
         if stage['attempts'] >= task['max_attempts']:
             raise ValueError('Stage budget exhausted; preserve evidence and resolve blocker')
         capped = review_cap_reason(stage, review_round_limit())
+        if capped and stage['status'] == 'passed':
+            # The stage passed on this tree: a replayed completion is not a new review round and changes nothing.
+            raise ValueError(capped + '; the stage has already passed, so this completion records no new round')
         if capped:
+            capped += '; resume only on the owner instruction, cited in stage-resume --reason'
             stage.update(status='blocked', last_error=capped)
             stage.setdefault('attempt_history', []).append({'error': capped, 'at': time.time()})
             task['status'] = 'BLOCKED'

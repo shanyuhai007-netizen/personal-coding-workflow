@@ -1079,6 +1079,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(finish.returncode, 0)
         self.assertIn('stage standards is blocked', finish.stderr)
 
+    def test_replayed_completion_on_a_passed_capped_review_stage_changes_nothing(self):
+        # A review round reviews one fixed tree; replaying its receipt is not another round, so nothing is recorded.
+        self.three_review_rounds()
+        before = self.state()
+        self.assertEqual((self.stage('standards')['status'], len(self.stage('standards')['completions'])), ('passed', 3))
+        replay = self.cli('stage-complete', self.record, '--stage', 'standards',
+                          '--receipt', self.stage('standards')['receipts'][-1], '--cost', self.cost)
+        self.assertNotEqual(replay.returncode, 0)
+        for part in ('Review round cap reached for standards', 'already passed', 'no new round'):
+            self.assertIn(part, replay.stderr)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.state()['status'], 'IN_PROGRESS')
+
     def test_capped_review_stage_resumes_once_with_a_fresh_round_count(self):
         self.three_review_rounds()
         self.assertNotEqual(self.review_round().returncode, 0)
