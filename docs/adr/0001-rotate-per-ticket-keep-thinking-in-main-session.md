@@ -28,4 +28,4 @@ iteration-5 的用量记录显示，token 约等于「上下文 × 请求次数�
 
 - 一手推理线被小交接取代。对质量的影响目前没有证据。
 - 读数依赖宿主内部格式；格式变了命令要跟着改。
-- 与上游 `PHASE-BOUNDARIES.md` 的差异：上游把 `/compact` 当默认动作，本仓只在思考阶段兜底；上游在票之间 `/clear`，本仓用常驻的主会话编排子上下文，与上游 `implement-spec` 同构。
+- 与上游 `PHASE-BOUNDARIES.md` 的差异：上游把 /compact 当默认动作，本仓只在思考阶段兜底；上游在票之间 /clear，本仓用常驻的主会话编排子上下文，与上游 `implement-spec` 同构。
