@@ -181,14 +181,14 @@ class ReadingTests(unittest.TestCase):
                     self.assertEqual((json.loads(result.stdout)['session'], json.loads(result.stdout)['last_request']['tokens']),
                                      (found, tokens))
 
-    def test_subagent_takes_the_last_model_complete_and_ignores_turn_and_network_totals(self):
+    def test_child_takes_the_last_model_complete_and_ignores_turn_and_network_totals(self):
         path = self.transcript(PARENT, [
             agent_record('model_complete', 23456, '2026-12-02T12:00:00.000Z'),
             agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z'),
             agent_record('model_network_status', 45678, '2026-12-02T12:01:05.000Z'),
             agent_record('turn_complete', 999999, '2026-12-02T12:01:06.000Z', modelRequestCount=7)])
         # Both records exist: the transcript is the source and the model-io file is not consulted.
-        self.rollout(CHILD, [subagent_record(144620, '2026-12-02T12:01:00.000Z', 10)])
+        self.rollout(CHILD, [child_record(144620, '2026-12-02T12:01:00.000Z', 10)])
         result = self.cli('--root', self.root, '--session', CHILD, '--json')
         self.assertEqual(result.returncode, 0, result.stderr)
         reading = json.loads(result.stdout)
@@ -202,7 +202,7 @@ class ReadingTests(unittest.TestCase):
                          'ZCode subagent transcript last model_complete payload.usage.inputTokens including cached input, agent agent_'
                          + AGENT + ', completed 2026-12-02T12:01:00.000Z')
 
-    def test_subagent_transcript_is_searched_by_agent_id_and_the_newest_one_is_used(self):
+    def test_child_transcript_is_searched_by_agent_id_and_the_newest_one_is_used(self):
         older = self.transcript('sess_11111111-1111-1111-1111-111111111111', [agent_record('model_complete', 111, '2026-12-02T12:00:00.000Z')])
         newer = self.transcript(PARENT, [agent_record('model_complete', 222, '2026-12-02T12:00:00.000Z')])
         os.utime(older, (1796000000, 1796000000))
@@ -213,12 +213,12 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['last_request']['tokens'], 222)
         self.assertEqual(reading['source'], str(newer))
 
-    def test_subagent_without_transcript_falls_back_to_its_own_rollout_file(self):
-        # While it is running, a subagent's directory holds metadata.json only (ZCode 3.8.1, 2026-12-02).
+    def test_child_without_transcript_falls_back_to_its_own_rollout_file(self):
+        # While it is running, a child's directory holds metadata.json only (ZCode 3.8.1, 2026-12-02).
         (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT)).mkdir(parents=True)
         (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT) / 'metadata.json').write_text('{}')
-        path = self.rollout(CHILD, [subagent_record(16000, '2026-12-02T15:40:16.026Z', 7),
-                                    subagent_record(144620, '2026-12-02T15:40:24.718Z', 10),
+        path = self.rollout(CHILD, [child_record(16000, '2026-12-02T15:40:16.026Z', 7),
+                                    child_record(144620, '2026-12-02T15:40:24.718Z', 10),
                                     main_record(318, '2026-12-02T15:40:25.000Z', query='session_title', messages=1)])
         result = self.cli('--root', self.root, '--session', CHILD, '--json')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -232,14 +232,14 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['basis'], 'ZCode model-io last subagent response.usage.inputTokens including cached input, session '
                          + CHILD + ', completed 2026-12-02T15:40:24.718Z')
 
-    def test_subagent_without_transcript_or_rollout_record_reports_unavailable(self):
+    def test_child_without_transcript_or_rollout_record_reports_unavailable(self):
         (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT)).mkdir(parents=True)
         title_only = [main_record(318, '2026-12-02T15:40:25.000Z', query='session_title', messages=1)]
         file = 'model-io-' + CHILD + '.jsonl'
         # Both files are named: the model-io file name alone already contains the agent id.
         cases = (('no model-io file either', None, ('transcript.jsonl', 'agent_' + AGENT, file)),
                  ('empty model-io file', [], ('empty', file)),
-                 ('no subagent request in it', title_only, ('subagent record', file)))
+                 ('no child request in it', title_only, ('subagent record', file)))
         for label, records, parts in cases:
             with self.subTest(label):
                 (self.root / 'cli' / 'rollout' / file).unlink(missing_ok=True)
@@ -364,15 +364,16 @@ def agent_record(kind, tokens, at, **usage_extra):
             'sessionId': CHILD, 'timestamp': at, 'traceId': 'trace-1', 'turnId': 'turn-1', 'type': kind}
 
 
-def subagent_record(tokens, completed, messages):
+def child_record(tokens, completed, messages):
     """One request of the child as its own model-io file holds it."""
     return {**main_record(tokens, completed, query='subagent', messages=messages), 'sessionId': CHILD}
 
 
+# Fixed synthetic session ids in the host's formats: sess_<uuid> and sess_subagent_agent_<uuid>.
 MAIN = 'sess_11111111-1111-4111-8111-000000000001'
 CHILD = 'sess_subagent_agent_22222222-2222-4222-8222-000000000002'
 AGENT = CHILD[len('sess_subagent_agent_'):]
-PARENT = 'sess_3f2a9c41-7b5e-4d8a-9c21-0e5f6a7b8c9d'
+PARENT = 'sess_33333333-3333-4333-8333-000000000003'
 
 
 class ReadingCostFileTests(unittest.TestCase):
