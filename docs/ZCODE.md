@@ -38,3 +38,21 @@ Stop最多继续3次；达到上限宿主可能正常退出，但任务仍未完
 事件日志包含原始工具载荷与响应，可能有私有内容；保存在仓外，按项目规则处理，不随产品发布。同记录的新session只能在SessionStart以startup/resume事件接续，并将旧session加入绑定历史；其他事件不能抢占绑定。多个并发session会竞争同一记录，最近启动者会接管，故一个task_id应只用于单一活动session。
 
 验证需分开报告：CLI确定性守卫、离线载荷重放、真实宿主自动触发。使用模拟provider及路径隔离的bundled CLI试验，只证明该宿主hook运行路径，不能外推桌面真实模型或其他客户端。必要试点未通过前保持候选，不更新全局安装副本。
+
+## 上下文读数
+
+`python3 scripts/zcode_reading.py [--session <id>] [--root <dir>] [--json]` 读当前会话最近一次请求的上下文大小，结果供 `stage-complete --cost` 的 `last_request` 使用；何时必须带读数见[执行说明](EXECUTION.md#记录执行与阶段出口)的阶段成本一段。命令只读，不属于hook，不需要启用hooks；除读到的那个数以外不输出推算的数字。
+
+- **会话**：`--session` 优先。缺省时从父进程起向上最多查6层进程参数，取Bash启动脚本路径里 `bash-startup/<会话id>/` 中的id。识别不到时退出码2，改用 `--session` 传入。
+- **主会话**（`sess_<uuid>`）：读 `<root>/cli/rollout/model-io-<id>.jsonl` 的最后一条 `querySource` 为 `main_turn` 且 `response.usage.inputTokens` 为非负整数的记录。`inputTokens` 是命中与未命中缓存的输入之和，即该次请求的上下文大小。
+- **子上下文**（`sess_subagent_agent_<uuid>`）：在 `<root>/cli/agents/*/agent_<uuid>/transcript.jsonl` 中取mtime最新的文件，读最后一条 `type` 为 `model_complete` 的记录的 `payload.usage.inputTokens`。同文件的 `turn_complete.payload.usage` 是整轮累加，`model_network_status.payload.usage` 重复上一条读数，两者都不取。
+- **`--root`**：保存 `cli/rollout` 与 `cli/agents` 的目录，缺省 `~/.zcode`。逐行解析；解析不了的行（例如写到一半的末行）跳过，继续向前找完整记录。
+- **读到**：退出码0。`--json` 输出一个对象：`last_request`（`tokens`、`basis`，可原样放进 `--cost` 文件）、`session`、`kind`、`source`、`completed_at`、`message_count`。不带 `--json` 输出一行文本，含tokens、会话与 `completed_at`。
+- **读不到**（文件不存在、为空、没有合格记录）：退出码1。`--json` 输出 `{"last_request": {"basis": "unavailable"}, "reason": "…"}`；文本输出原因，并提示在 `--cost` 文件里写 `{"last_request": {"basis": "unavailable"}}`。
+
+限制：
+
+- ZCode专用。宿主记录的格式没有文档约定；以上路径和字段是2026-12-02在ZCode 3.8.1上核对的，格式变了命令要跟着改。
+- rollout目录只留最近3个文件，单文件上限64 MiB，只保证读到最近一次请求。多个会话并行时，本会话的文件可能已被删掉，下次请求才重新出现（2026-12-02观察：四个会话并行期间，主会话的rollout文件不在目录里）。此时读不到。
+- 会话识别依赖Bash启动参数里的会话目录，这是未文档化的宿主细节。
+- 子上下文的transcript可能尚未写出（2026-12-02观察：运行中的子上下文目录里只有 `metadata.json`，已结束的才有transcript）。运行中的子上下文读自己的transcript得到unavailable。
