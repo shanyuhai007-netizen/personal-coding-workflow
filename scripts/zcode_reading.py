@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Callable, NamedTuple, Optional
 
 sys.dont_write_bytecode = True
 
@@ -22,6 +23,23 @@ SESSION = re.compile(r'bash-startup/(sess(?:_subagent_agent)?_[0-9a-f-]{36})/')
 SUBAGENT = 'sess_subagent_agent_'
 # inputTokens adds the cached input to the uncached input (2026-12-02); the basis says so.
 CACHED = ' including cached input'
+
+
+class Request(NamedTuple):
+    """What one host record says about one request; messages is None where the record carries no such count."""
+    tokens: int
+    completed: Optional[str]
+    messages: Optional[int]
+
+
+class Source(NamedTuple):
+    """The file a reading is taken from, and how the reading taken there is described."""
+    path: Path
+    kind: str
+    select: Callable  # Gives the Request of one parsed record, or None for any other record.
+    record: str  # What select looks for; named when the file holds none of it.
+    basis: str
+    missing: str  # The error raised when the file is not there.
 
 
 def session_in_args(args):
@@ -52,30 +70,30 @@ def current_session():
     return None
 
 
-def input_tokens(usage):
-    tokens = usage.get('inputTokens') if isinstance(usage, dict) else None
-    return tokens if type(tokens) is int and tokens >= 0 else None
+def nonnegative_int(value):
+    return value if type(value) is int and value >= 0 else None
 
 
 def text(value):
     return value if isinstance(value, str) else None
 
 
-def count(value):
-    return value if type(value) is int and value >= 0 else None
+def input_tokens(part):
+    """inputTokens in the usage that a response or a payload carries; None for any other shape."""
+    usage = part.get('usage') if isinstance(part, dict) else None
+    return nonnegative_int(usage.get('inputTokens') if isinstance(usage, dict) else None)
 
 
 def model_io_request(record, query):
-    """Tokens, completion time and message count of a model_io record of one query source; None for any other record."""
+    """What one model_io record of one query source says about its request; None for any other record."""
     if not isinstance(record, dict) or record.get('querySource') != query:
         return None
-    response = record.get('response')
-    tokens = input_tokens(response.get('usage') if isinstance(response, dict) else None)
+    tokens = input_tokens(record.get('response'))
     if tokens is None:
         return None
     request = record.get('request')
-    messages = request.get('messageCount') if isinstance(request, dict) else None
-    return tokens, text(record.get('completedAt')), count(messages)
+    return Request(tokens, text(record.get('completedAt')),
+                   nonnegative_int(request.get('messageCount') if isinstance(request, dict) else None))
 
 
 MAIN_TURN = partial(model_io_request, query='main_turn')
@@ -83,12 +101,11 @@ SUBAGENT_TURN = partial(model_io_request, query='subagent')
 
 
 def subagent_request(record):
-    """Tokens and completion time of a model_complete record; None for any other record."""
+    """What one model_complete record says about its request; None for any other record."""
     if not isinstance(record, dict) or record.get('type') != 'model_complete':
         return None
-    payload = record.get('payload')
-    tokens = input_tokens(payload.get('usage') if isinstance(payload, dict) else None)
-    return None if tokens is None else (tokens, text(record.get('timestamp')), None)
+    tokens = input_tokens(record.get('payload'))
+    return None if tokens is None else Request(tokens, text(record.get('timestamp')), None)
 
 
 def transcript(root, agent):
@@ -99,7 +116,8 @@ def transcript(root, agent):
     return max(found, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
-def complete(line, select):
+def selected(line, select):
+    """What select takes from one parsed line; None for a line that is not complete JSON."""
     try:
         record = json.loads(line)
     except ValueError:  # Half-written line: JSONDecodeError, or UnicodeDecodeError on a cut character.
@@ -118,47 +136,50 @@ def last_value(path, select):
             lines = (stream.read(end - start) + pending).split(b'\n')
             pending = lines[0]  # May be cut at the block edge; the block before it completes it.
             for line in reversed(lines[1:]):
-                value = complete(line, select)
+                value = selected(line, select)
                 if value is not None:
                     return value
             end = start
-        return complete(pending, select)
+        return selected(pending, select)
 
 
-def read(root, session):
-    """Reading of the latest request of one session; the ValueError says why nothing could be read."""
+def source(root, session):
+    """The file the reading of one session is taken from, the record looked for in it, and the basis."""
     rollout = root / 'cli' / 'rollout' / ('model-io-' + session + '.jsonl')
     if not session.startswith(SUBAGENT):
-        path, kind, select, record = rollout, 'main', MAIN_TURN, 'main_turn record with response.usage.inputTokens'
-        basis = 'ZCode model-io last main_turn response.usage.inputTokens' + CACHED + ', session ' + session
-        missing = 'rollout file not found: ' + str(rollout)
-    else:
-        # A subagent's transcript is written once it has ended (ZCode 3.8.1, 2026-12-02); while it runs, its own
-        # model-io file is the record being written.
-        agent, kind = session[len(SUBAGENT):], 'subagent'
-        path = transcript(root, agent)
-        if path is not None:
-            select, record = subagent_request, 'model_complete record with payload.usage.inputTokens'
-            basis = ('ZCode subagent transcript last model_complete payload.usage.inputTokens' + CACHED
-                     + ', agent agent_' + agent)
-            missing = 'transcript not found: ' + str(path)
-        else:
-            path, select, record = rollout, SUBAGENT_TURN, 'subagent record with response.usage.inputTokens'
-            basis = 'ZCode model-io last subagent response.usage.inputTokens' + CACHED + ', session ' + session
-            missing = ('no transcript.jsonl of agent_' + agent + ' under ' + str(root / 'cli' / 'agents')
-                       + ' and rollout file not found: ' + str(rollout))
-    if not path.is_file():
-        raise ValueError(missing)
-    if not path.stat().st_size:
-        raise ValueError('record file is empty: ' + str(path))
-    found = last_value(path, select)
+        return Source(path=rollout, kind='main', select=MAIN_TURN, record='main_turn record with response.usage.inputTokens',
+                      basis='ZCode model-io last main_turn response.usage.inputTokens' + CACHED + ', session ' + session,
+                      missing='rollout file not found: ' + str(rollout))
+    # A subagent's transcript is written once it has ended (ZCode 3.8.1, 2026-12-02); while it runs, its own
+    # model-io file is the record being written.
+    agent = session[len(SUBAGENT):]
+    path = transcript(root, agent)
+    if path is not None:
+        return Source(path=path, kind='subagent', select=subagent_request,
+                      record='model_complete record with payload.usage.inputTokens',
+                      basis='ZCode subagent transcript last model_complete payload.usage.inputTokens' + CACHED
+                      + ', agent agent_' + agent,
+                      missing='transcript not found: ' + str(path))
+    return Source(path=rollout, kind='subagent', select=SUBAGENT_TURN, record='subagent record with response.usage.inputTokens',
+                  basis='ZCode model-io last subagent response.usage.inputTokens' + CACHED + ', session ' + session,
+                  missing='no transcript.jsonl of agent_' + agent + ' under ' + str(root / 'cli' / 'agents')
+                  + ' and rollout file not found: ' + str(rollout))
+
+
+def session_reading(root, session):
+    """Reading of the latest request of one session; the ValueError says why nothing could be read."""
+    where = source(root, session)
+    if not where.path.is_file():
+        raise ValueError(where.missing)
+    if not where.path.stat().st_size:
+        raise ValueError('record file is empty: ' + str(where.path))
+    found = last_value(where.path, where.select)
     if found is None:
-        raise ValueError('no ' + record + ' in ' + str(path))
-    tokens, completed, messages = found
-    basis += ', completed ' + (completed or 'unknown')
-    return {'basis': basis, 'last_request': {'tokens': tokens, 'basis': basis},
-            'session': session, 'kind': kind, 'source': str(path), 'completed_at': completed,
-            'message_count': messages}
+        raise ValueError('no ' + where.record + ' in ' + str(where.path))
+    basis = where.basis + ', completed ' + (found.completed or 'unknown')
+    return {'basis': basis, 'last_request': {'tokens': found.tokens, 'basis': basis},
+            'session': session, 'kind': where.kind, 'source': str(where.path),
+            'completed_at': found.completed, 'message_count': found.messages}
 
 
 def unavailable(reason):
@@ -175,27 +196,30 @@ def main():
                         help='Print one JSON object instead of a line of text; it serves as the stage-complete --cost file as is')
     args = parser.parse_args()
     session = args.session or current_session()
+    reading, problem, code = None, None, 0
     if not session:
-        reason = 'Cannot tell which session this is; pass the id with --session'
-        if args.json:
-            print(json.dumps(unavailable(reason), ensure_ascii=False))
-        print(reason, file=sys.stderr)
-        return 2
-    try:
-        reading = read(Path(args.root).expanduser(), session)
-    except (OSError, ValueError) as exc:
-        if args.json:
-            print(json.dumps(unavailable(str(exc)), ensure_ascii=False))
-        else:
-            print('unavailable: ' + str(exc), file=sys.stderr)
-            print('add --json and write the output into the stage-complete --cost file; do not estimate', file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps(reading, ensure_ascii=False))
+        problem, code = 'Cannot tell which session this is; pass the id with --session', 2
     else:
-        print('tokens=' + str(reading['last_request']['tokens']) + ' session=' + reading['session']
-              + ' kind=' + reading['kind'] + ' completed_at=' + (reading['completed_at'] or 'unknown'))
-    return 0
+        try:
+            reading = session_reading(Path(args.root).expanduser(), session)
+        except (OSError, ValueError) as exc:
+            problem, code = str(exc), 1
+    if problem is None:
+        if args.json:
+            print(json.dumps(reading, ensure_ascii=False))
+        else:
+            print('tokens=' + str(reading['last_request']['tokens']) + ' session=' + reading['session']
+                  + ' kind=' + reading['kind'] + ' completed_at=' + (reading['completed_at'] or 'unknown'))
+        return 0
+    # With --json every failure prints the unavailable --cost file on stdout; only the text output differs.
+    if args.json:
+        print(json.dumps(unavailable(problem), ensure_ascii=False))
+    if code == 2:  # An unidentified session also says why on stderr, with or without --json.
+        print(problem, file=sys.stderr)
+    elif not args.json:
+        print('unavailable: ' + problem, file=sys.stderr)
+        print('add --json and write the output into the stage-complete --cost file; do not estimate', file=sys.stderr)
+    return code
 
 
 if __name__ == '__main__':
