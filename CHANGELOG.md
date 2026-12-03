@@ -1,5 +1,24 @@
 # 版本记录
 
+## 0.5.1 — 2026-12-03
+
+- 更正 0.5.0 条目的两处陈述，0.5.0 条目原文不动。两处的事实由主会话一手核实，本条写前重跑了核对命令，计数相同。①0.5.0 写「项目同级没有 `.personal-coding-evidence/` 目录」，不实。`~/Documents/doc/project/.personal-coding-evidence/` 存在，里面有 3 个条目（`2026-11-18`、`2026-11-21-execution-line`、`2026-11-22-issue-closeout`），其中 1 份带 `rules_hash` 的台账：`2026-11-21-execution-line/task.json`，状态 VERIFIED，规则 hash 前缀 `7b6f05f8d3bd`，早于 0.4.28（`82bb1f7` 引入，到 0.4.28 的 `ce1a979` 才换成 `bbeb945ba0be`）。另两个条目没有这样的台账：`2026-11-18/task.json` 是没有 `rules_hash` 的旧形状，`2026-11-22-issue-closeout` 没有 task.json。0.5.0「真实台账没有在途」的结论不变，多出来的这一份是 VERIFIED。②0.5.0 写「`complete()` 的默认夹具覆盖 75 处，直接调用 27 处逐一补」，口径不完整。0.4.28（`fb0627a`）的测试里 `stage-complete` 共 104 处调用：75 处经 `complete()`（`tests/test_workflow.py` 72 处，`tests/test_zcode_hook.py` 3 处，后者以别名复用同一个 helper），29 处直接调用（`tests/test_workflow.py` 27、`tests/test_zcode_hook.py` 1、`tests/test_install.py` 1）。改后：`complete()` 里那一行 `stage-complete` 带默认夹具 `self.cost`，覆盖前 75 处；直接调用里 27 处补带 `--cost`（25、1、1），另 2 处原本就带（都在 `test_stage_complete_records_declared_costs_and_rejects_malformed_ones` 里）。既有调用改后全部带 `--cost`，这一点不变。
+- 第二轮两轴评审。第一轮绑在 `45757ee`，之后又进了 11 个提交（8 个文件，+289/−108），不在它的覆盖内，所以在最终树 `fcae90a` 上全量复审（`fb0627a...fcae90a`），Standards 轴与 Spec 轴各一个新的子上下文。两轴的结论都是 `verdict: pass`，必要项为零；按 ADR-0002（`docs/adr/0002`）这是第一个干净轮，评审到此为止。建议项共 13 条（Standards 轴 8 条、Spec 轴 5 条）：Spec 轴的 F3 在下一条披露，F4 就是上面的更正②，其余 11 条记入后面的后续事项。本次实施不走台账，两轮评审都没有登记回执。
+- 披露 0.5.0 条目没有写出来的两处文档改动，都是第二轮 Spec 轴评审 (b) 指出的。①close 阶段的 `main_total`、`child_total`：0.4.28 写「close 阶段按来源分别记录 `last_request`、`main_total`、`child_total`」，0.5.0 改成「在 `last_request` 之外另按来源记录可选的 `main_total`、`child_total`」（`docs/EXECUTION.md` 阶段成本一段，提交 `9342fa1`）。交接文件第 4 项对成本一节只要求「全路径阶段 `stage-complete` 必须带 `last_request`，读不到写 unavailable」，没有要求放宽这两个字段。判断（Spec 轴）：与代码一致，成本校验只强制 `last_request`，这两个字段出现时才校验形状；属未要求的放宽。②`docs/EXECUTION.md` 评审一段：0.4.28 只在「原 reviewer 无法继续」时要求另请独立 reviewer 对完整材料重审，并写 `scope: full` 与 `replacement_reason`；0.5.0 加上「按评审输入每轮用新上下文的规则由新的子上下文重审时」走同一路径（提交 `b50c4a5`）。交接文件第 3 项只写了补「每轮用新上下文」。判断（Spec 轴）：这是「每轮用新上下文」的连带改写，成立，但 0.5.0 条目未披露。
+- 后续事项（本版未做）：按 ADR-0002，建议项不在收到它的任务里修，留到后续任务修复，因此不触发复审。第二轮评审的 13 条建议项里，本版没有处理的 11 条如下，按评审员口径，行号以 `fcae90a` 为准：先是通过轮上限的两条，再是 Standards 轴的 8 条，最后是 F5。
+  - F1 `scripts/workflow.py:531-534`、`docs/EXECUTION.md:125`「重放同一回执不是新的评审轮」。事实：只在触顶时成立。未触顶时重放同一回执，`completions` 每次 +1（评审员实跑 1 轮记成 3），之后的真实复审提前触顶。判断：违背 GLOSSARY「评审轮：对一个固定的交付树完成一次独立评审并登记回执」。
+  - F2 `scripts/workflow.py:536`、`docs/EXECUTION.md:127`。事实：凭修复恢复过的阶段再触顶，报错仍写 resume only on the owner instruction，而 `stage-resume` 已被单次周期拒绝（评审员实跑）；ADR-0002 第 14 行「恢复要有 owner 的指令，台账记下理由」在这个顺序下无法登记。判断：符合「只恢复一次」，提示与文档应点明。
+  - Standards 1 GLOSSARY：改名止于测试。`scripts/zcode_reading.py` 的 `SUBAGENT`、`SUBAGENT_TURN`、`subagent_request`、`kind='subagent'` 与 basis 文案仍是避免用词，`docs/ZCODE.md` 照引；同一概念成了三个名字（子上下文 / `child` / `subagent`）。宿主字面量须保留，本仓自取的名字可改为 `child`。
+  - Standards 2 Duplicated Code：`scripts/workflow.py:535-541` 与 `:567-576` 同形（status、last_error、attempt_history、任务状态、save、raise），差异只是不增 `attempts`、多一个 `blocked_by`。
+  - Standards 3 Mysterious Name：`scripts/zcode_reading.py` 的 `Source.record`（`:40`）是描述而非记录；`selected`（`:119`）实为解析后选取；`MAIN_TURN`、`SUBAGENT_TURN`（`:99-100`）两个 callable 用了常量名。
+  - Standards 4 位置元组加 `None` 占位只剩两处：`main()`（`scripts/zcode_reading.py:199-222`）和测试表（`tests/test_zcode_reading.py:145-150,277-280`）。
+  - Standards 5 Repeated Switches：`scripts/workflow.py:419` 仍写字面量 `('standards', 'spec-review')`，与 `:245,558` 新用的 `REVIEW_AXES` 并存。
+  - Standards 6 断言偏弱：`tests/test_workflow.py:1066` 的 `assertIn('3', …)` 近乎恒真；`:1193` 靠拆 argparse help 文本取值，脆。
+  - Standards 7 合成夹具：id 已合成，数字仍是本机实测拆分（`tests/test_zcode_reading.py:357-359` 的 11705/102656，即 `docs/ZCODE.md:47` 公布的那次读数）。不泄露身份，不构成 session evidence，建议取整。
+  - Standards 8 既有边角：`scripts/workflow.py:483` 顶层 `basis` 经 `str()` 放行 `null`，而 `:470-472` 要求 str；可与 0.5.0 后续事项②（顶层 `tokens: NaN`）并记。
+  - F5 `docs/ZCODE.md:52-53`「`stage-complete` 不保留：`session`、`kind`…」漏了读不到时的 `reason`（实跑确认被丢弃）。
+- 本版只改 `CHANGELOG.md` 与 `VERSION`，无行为变化，不动 `workflow_rules.json`、无规则 hash 变化、无新测试；124 项既有测试全绿。安装副本内容变化，递增补丁版重装三份。
+
 ## 0.5.0 — 2026-12-03
 
 - 会话结构按 ADR-0001（`docs/adr/0001`）落地。起因是 iteration-5 的用量记录：两个全路径任务各花掉 1.92 亿和 1.65 亿 token，主会话在第 24 到 29 次请求越过 15 万，此后花掉 98% 以上的输入；证据在本地评测工作区，不入库。`docs/CONTEXT.md` 按新结构重写（分工、按票换新、小交接、换新阈值、上下文读数、压缩、落盘与回传），改掉三处旧口径：「继续：零成本零损失」改为主会话常驻、只留决定和指针，做事的上下文按票换新；「不得主动触发压缩」改为压缩只在两处兜底（思考阶段的主会话接近换新阈值；宿主没有新 agent 可用）；「委派不省总 token」连同「委派的成本」一节删去。配套：`WORKFLOW.md` §7 去掉与 CONTEXT.md 重复的括号，只留链接；`docs/EXECUTION.md` 拆票段加「票按装进一个新窗口定大小」，成本段改为全路径阶段 `stage-complete` 必带 `last_request` 并补完整的成本文件示例。判断项：`ADAPTERS.md` implement / implement-spec 行的「已批票多于一张」门槛与「阈值待成本记录校准」不在交接文件的清单里，但与 ADR-0001「改代码走实施子上下文」直接矛盾，一并对齐。ADR-0001 的成本目标（降到原来的两到四成）是建模值，本版未实测。
