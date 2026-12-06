@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 import time
 
@@ -260,6 +261,28 @@ def review_input(task, stage):
             'tree': task['acceptance']['tree'], 'acceptance': digest(task['acceptance']),
             'acceptance_revision': len(task.get('acceptance_history', [])),
             'conditions': digest(task['conditions'])}
+
+
+def dispatch_round(stage, reviewed, void_reason):
+    """Bookkeep one review-round dispatch on the stage; returns (stderr notes, record changed?)."""
+    rounds = stage.setdefault('review_rounds', [])
+    identity = {key: reviewed[key] for key in ('tree', 'acceptance', 'acceptance_revision', 'conditions')}
+    latest = rounds[-1] if rounds else None
+    if void_reason is not None:
+        if not void_reason.strip():
+            raise ValueError('--void-reason needs the reason text')
+        if latest is None or latest.get('outcome'):
+            raise ValueError('No result-less review round to void on ' + stage['id'])
+        latest['outcome'] = {'status': 'voided', 'reason': void_reason, 'at': time.time()}
+    elif latest is not None and not latest.get('outcome'):
+        if all(latest.get(key) == identity[key] for key in identity):
+            return (['review round ' + str(len(rounds)) + ' on ' + stage['id'] +
+                     ' already dispatched; awaiting its result'], False)
+        raise ValueError('Review round ' + str(len(rounds)) + ' on ' + stage['id'] + ' has no result yet; '
+                         'register its receipt with stage-complete (passed or failed), '
+                         'or re-dispatch with --void-reason documenting why that round is void')
+    rounds.append({'at': time.time(), **identity, 'outcome': None})
+    return (['review round ' + str(len(rounds)) + ' dispatched on ' + stage['id']], True)
 
 
 def verify_review(task, stage, receipt, parent):
@@ -884,6 +907,9 @@ def add_parsers(sub):
     p = sub.add_parser('review-input', help='Print the current tree and acceptance identity for an independent reviewer')
     p.add_argument('record')
     p.add_argument('--stage', required=True, choices=REVIEW_AXES)
+    p.add_argument('--void-reason',
+                   help='Void the dispatched round still awaiting its result, recording this reason, '
+                        'before dispatching a new round')
     p = sub.add_parser('plan', help='Compile evidenced task facts into cumulative obligations')
     p.add_argument('--facts', required=True)
     p.add_argument('--record', required=True)
@@ -925,13 +951,19 @@ def add_parsers(sub):
 
 def dispatch(args):
     if args.command == 'review-input':
-        task = load(args.record)
-        refresh(task)
-        stage = stage_by_id(task, args.stage)
-        reviewed = review_input(task, stage)
-        for obligation in stage['required_obligations']:
-            check_component_load(task, stage, obligation, Path(args.record).resolve().parent)
-        print(json.dumps(reviewed, ensure_ascii=False, indent=2))
+        with locked(args.record) as path:
+            task = load(path)
+            refresh(task)
+            stage = stage_by_id(task, args.stage)
+            reviewed = review_input(task, stage)
+            for obligation in stage['required_obligations']:
+                check_component_load(task, stage, obligation, path.parent)
+            notes, changed = dispatch_round(stage, reviewed, getattr(args, 'void_reason', None))
+            if changed:
+                save(path, task)
+            print(json.dumps(reviewed, ensure_ascii=False, indent=2))
+            for note in notes:
+                print(note, file=sys.stderr)
         return 0
     if args.command == 'acceptance':
         return acceptance(args)

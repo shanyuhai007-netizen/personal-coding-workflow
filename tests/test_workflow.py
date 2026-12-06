@@ -1328,6 +1328,42 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('owner', reason)
         self.assertIn('not verified', reason)
 
+    def dispatch(self, stage='standards', **options):
+        """Dispatch review input on one axis; the dispatch itself is the behavior under test."""
+        obligation = self.stage(stage)['required_obligations'][0]
+        source = self.root / (obligation + '.md')
+        proof = self.root / 'proof.md'
+        proof.write_text('Synthetic successful execution and verification trace.\n')
+        loaded = self.cli('component-event', self.record, '--stage', stage, '--obligation', obligation,
+                          '--mode', 'read', '--source', source, '--proof', proof,
+                          '--status', 'success')
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        args = ['review-input', self.record, '--stage', stage]
+        for key, value in options.items():
+            args += ['--' + key.replace('_', '-'), value]
+        return self.cli(*args)
+
+
+    def round_records(self, stage='standards'):
+        return self.stage(stage).get('review_rounds')
+
+    def test_review_input_dispatch_appends_one_round_and_prints_the_same_object(self):
+        # Dispatching is bookkept on the stage; the printed object stays exactly the review identity.
+        self.review_task()
+        first = self.dispatch()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        identity = json.loads(first.stdout)
+        self.assertEqual(set(identity), {'task_id', 'stage_id', 'tree', 'acceptance',
+                                         'acceptance_revision', 'conditions'})
+        rounds = self.round_records()
+        self.assertEqual(len(rounds), 1)
+        recorded = {key: rounds[0][key] for key in ('tree', 'acceptance', 'acceptance_revision', 'conditions')}
+        self.assertEqual(recorded, {key: identity[key] for key in recorded})
+        self.assertIsNone(rounds[0]['outcome'])
+        self.assertIn('at', rounds[0])
+        # Only the two review axes carry dispatch records.
+        self.assertNotIn('review_rounds', self.stage('preflight'))
+        self.assertNotIn('review_rounds', self.stage('spec-review'))
 
     def assert_interrogate_optional_wiring(self, stage):
         """Production-rule verify slot: interrogate is the sole component and it is optional."""
