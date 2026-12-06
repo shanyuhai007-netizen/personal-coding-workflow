@@ -1170,8 +1170,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(stage['costs']), 3)
         self.assertEqual(stage['attempt_history'][-1]['resume_reason'], 'Owner instructed one more Standards round')
         self.assertEqual(self.state()['status'], 'IN_PROGRESS')
-        # The fourth completion overall is the first of the new count: three pass, then the cap bites again.
-        for _ in range(3):
+        # The cap refusal left the fourth round dispatched without a result; the fresh count
+        # starts by voiding that orphan on the owner instruction, then three pass again.
+        self.reobserve()
+        orphan = self.dispatch(void_reason='Cap refused the round; owner instructed a fresh count')
+        self.assertEqual(orphan.returncode, 0, orphan.stderr)
+        settled = self.complete('standards', 'code-review', reviewer='reviewer-a')
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        for _ in range(2):
             self.assertEqual(self.review_round().returncode, 0)
         self.assertNotEqual(self.review_round().returncode, 0)
         second = self.cli('stage-resume', self.record, '--stage', 'standards',
@@ -1249,7 +1255,13 @@ class WorkflowTests(unittest.TestCase):
         first = self.cli('stage-resume', self.record, '--stage', 'standards',
                          '--reason', 'Owner instructed one more Standards round', '--proof', instruction)
         self.assertEqual(first.returncode, 0, first.stderr)
-        for _ in range(3):
+        # The cap refusal left its round dispatched without a result; void it on the owner instruction.
+        self.reobserve()
+        orphan = self.dispatch(void_reason='Cap refused the round; owner instructed a fresh count')
+        self.assertEqual(orphan.returncode, 0, orphan.stderr)
+        settled = self.complete('standards', 'code-review', reviewer='reviewer-a')
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        for _ in range(2):
             self.assertEqual(self.review_round().returncode, 0)
         self.assertNotEqual(self.review_round().returncode, 0)
         second = self.cli('stage-resume', self.record, '--stage', 'standards',
