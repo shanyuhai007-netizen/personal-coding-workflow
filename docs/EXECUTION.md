@@ -47,7 +47,7 @@ python3 scripts/evidence.py stage-receipt /evidence/task.json --stage implement 
 python3 scripts/evidence.py stage-complete /evidence/task.json --stage implement --receipt /evidence/implement-1.json --cost /evidence/implement-1-cost.json
 ```
 
-每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。
+每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。命令输出直接重定向落盘（`>> 日志 2>&1`），退出码单独回显进日志，不经 tee 转手。
 
 早期组件回执（diagnose/web/react 等）按当时相关文件绑定，预期修改不应设计成回折，两条低成本路径：
 
@@ -109,7 +109,7 @@ python3 scripts/evidence.py finish /evidence/task.json
 ]
 ```
 
-观测引用的关键数字（测试计数、比例、中位数等交付物会转述的量）用 `numbers` 声明做机械重算：每项绑定封存源文件（通常是 [run工具](TOOLS.md#可靠检查) 的 output.log；路径相对报告解析，保存 hash）、提取正则（Python `re`，有捕获组时取第一组）与重算方式——`count`/`sum`/`mean`/`median`/`min`/`max` 对提取值计算，`ratio` 用 `numerator`+`denominator` 两个计数模式相除（可选 `scale`，如百分比 ×100）。两级判据防误报：`exact`（默认）按声明位数四舍五入后必须与重算值一致；`approx` 必须给出非负 `tolerance` 且重算值落在容差内。重算失败的观测降级为 `unknown`（对应条件回到未验），不新增硬阶段；源文件事后变化由 hash 校验拦截。声明由调用者撰写，工具只保证「该数字可从该封存样本重算」，单位、分桶与口径仍是评审义务。
+观测引用的关键数字（测试计数、比例、中位数等交付物会转述的量）用 `numbers` 声明做机械重算：每项绑定封存源文件（通常是 [run工具](TOOLS.md#可靠检查) 的 output.log；路径相对报告解析，保存 hash）、提取正则（Python `re`，有捕获组时取第一组）与重算方式——`count`/`sum`/`mean`/`median`/`min`/`max` 对提取值计算，`ratio` 用 `numerator`+`denominator` 两个计数模式相除（可选 `scale`，如百分比 ×100）。两级判据防误报：`exact`（默认）按声明位数四舍五入后必须与重算值一致；`approx` 必须给出非负 `tolerance` 且重算值落在容差内。重算失败的观测降级为 `unknown`（对应条件回到未验），不新增硬阶段；源文件事后变化由 hash 校验拦截。声明由调用者撰写，工具只保证「该数字可从该封存样本重算」，单位、分桶与口径仍是评审义务。evidence 与 numbers 的 source 只引稳定文件（回执、封存日志、事件文件）；不引用随后续登记重写的活文件（如台账本身），否则验收一登记就过期。
 
 ```sh
 python3 scripts/evidence.py acceptance /evidence/task.json --report /evidence/observations-1.json
@@ -120,11 +120,13 @@ acceptance 只登记观测及当前完整树，不授予完成；缺项可先登
 
 收口直接展示每项条件、行为、目标版本/实例/环境、观察、证据及剩余动作。 通过数从对应日志提取，归属以 `run` 的 `tree_before` / `tree_after` 为准。两者均与交付树一致时才列为终树检查。多票批量下每票的 run 检查以其自身 worktree 的 `tree_before` / `tree_after` 归属，评审树＝检查树＝该票提交树，票间无需 stash 互让。文件数从最终评审快照对应的 base→tree Git 差异重算，采用相同重命名口径。树身份只能证明对应的本地代码；部署版本、真实服务实例和样本范围由原始证据及 reviewer 核对。只要求本地修复时 target 使用约定本地实例；生产发布状态单列。原请求要求生产故障消失时保留该条件，未复验不能以本地测试替代。
 
-评审材料按 [评审输入](../ADAPTERS.md#评审输入) 提供相关原始证据。登记各就绪评审轴的组件加载后，运行 `review-input <task.json> --stage standards|spec-review`，把返回的 JSON 连同实际验收报告、日志与快照交给 reviewer。派发即留痕：每次派发在该阶段的 `review_rounds` 里追加一条记录（评审身份与时间，结果先为空），stdout 仍只打印那个 JSON 对象，轮次信息打到 stderr。上一轮还没有结果时不发下一轮的输入：身份相同则照常打印对象并提示在等结果，身份不同则拒绝，先登记上一轮的结果或作废它。每个评审轮三种结果：`stage-complete` 成功登记为 `passed`；报告绑定当前输入、`reviewer_id` 一致而 verdict 为 fail 的完成登记为 `failed`；`review-input --void-reason <理由>` 把没有结果的评审轮标为作废并记下理由和时间，再派发新的一轮。reviewer 报告的 `findings` 每条 `severity` 取 `blocking`（必要项）或 `suggestion`（建议项），两种条数随结果一起登记；verdict 为 pass 的报告不能有必要项，这一条由台账检查。必要项的判定标准在 [评审输入](../ADAPTERS.md#评审输入)。reviewer 输出 JSON，含原样的 `reviewed` 对象、该独立上下文的 `reviewer_id`、`verdict` 和非空 `assessment`，说明所核验的原始证据及结论。归档原始输出，`stage-receipt --review <reviewer.json>` 用其绑定当前验收、条件及树。相同代码树上的验收变化：只有交付树不变、仅验收文字更正时，原 reviewer 的上下文仍在，才由它核对增量并出新报告；其余情形按 [评审输入](../ADAPTERS.md#评审输入) 每轮用新上下文的规则，由新的子上下文走 `"scope": "full"` 加 `replacement_reason` 的路径重审——另请独立 reviewer 对完整材料重审，在报告中写明这个范围和具体的替代理由。原 reviewer 无法继续时走同一条路径。保留初评及增量原文。复审止于第一个干净轮，规则见 [评审输入](../ADAPTERS.md#评审输入)；必要项的修复由修复票完成，规则见 [分工](CONTEXT.md#分工)，修复必要项之后的复审保持全量，WORKFLOW §5.7 仍然适用。两轴评审阶段（`standards`、`spec-review`）的通过轮最多 3 轮，数字在 `scripts/workflow_rules.json` 的 `max_review_rounds`，台账按 `completions` 计通过轮；失败轮沿用 `max_attempts`。通过轮触顶（记满 `max_review_rounds`）后：
+评审材料按 [评审输入](../ADAPTERS.md#评审输入) 提供相关原始证据。登记各就绪评审轴的组件加载后，运行 `review-input <task.json> --stage standards|spec-review`，把返回的 JSON 连同实际验收报告、日志与快照交给 reviewer。派发即留痕：每次派发在该阶段的 `review_rounds` 里追加一条记录（评审身份与时间，结果先为空），stdout 仍只打印那个 JSON 对象，轮次信息打到 stderr。上一轮还没有结果时不发下一轮的输入：身份相同则照常打印对象并提示在等结果，身份不同则拒绝，先登记上一轮的结果或作废它。每个评审轮三种结果：`stage-complete` 成功登记为 `passed`；报告绑定当前输入、`reviewer_id` 一致而 verdict 为 fail 的完成登记为 `failed`；`review-input --void-reason <理由>` 把没有结果的评审轮标为作废并记下理由和时间，再派发新的一轮。reviewer 报告的 `findings` 每条 `severity` 取 `blocking`（必要项）或 `suggestion`（建议项），两种条数随结果一起登记；verdict 为 pass 的报告不能有必要项，这一条由台账检查。必要项的判定标准在 [评审输入](../ADAPTERS.md#评审输入)。两轴评审的派发以登记在案且全部 pass 的验收为前提；交付树或验收登记变化会使已通过的评审回到待验证，复审绑定新树与最新验收。reviewer 输出 JSON，含原样的 `reviewed` 对象、该独立上下文的 `reviewer_id`、`verdict` 和非空 `assessment`，说明所核验的原始证据及结论。归档原始输出，`stage-receipt --review <reviewer.json>` 用其绑定当前验收、条件及树。相同代码树上的验收变化：只有交付树不变、仅验收文字更正时，原 reviewer 的上下文仍在，才由它核对增量并出新报告；其余情形按 [评审输入](../ADAPTERS.md#评审输入) 每轮用新上下文的规则，由新的子上下文走 `"scope": "full"` 加 `replacement_reason` 的路径重审——另请独立 reviewer 对完整材料重审，在报告中写明这个范围和具体的替代理由。原 reviewer 无法继续时走同一条路径。保留初评及增量原文。复审止于第一个干净轮，规则见 [评审输入](../ADAPTERS.md#评审输入)；必要项的修复由修复票完成，规则见 [分工](CONTEXT.md#分工)，修复必要项之后的复审保持全量，WORKFLOW §5.7 仍然适用。两轴评审阶段（`standards`、`spec-review`）的通过轮最多 3 轮，数字在 `scripts/workflow_rules.json` 的 `max_review_rounds`，台账按 `completions` 计通过轮；失败轮沿用 `max_attempts`。通过轮触顶（记满 `max_review_rounds`）后：
 
 - **再完成**：阶段尚未通过时，阶段记 `blocked`、任务记 `BLOCKED`，阶段上另记 `blocked_by: review_round_cap`。阶段已经通过时：重放该阶段现有回执（本次提交的回执路径集合与阶段现有回执相同）任何时候都直接拒绝，不记轮、不改状态、不消耗 `attempts`，台账记录逐字节不变——重放同一回执不是新的评审轮；触顶后即使交新回执也只拒绝，阶段与任务的状态、`attempts`、回执和 `completions` 都不变。
 - **恢复**：触顶受阻凭 owner 的指令用 `stage-resume`，`--reason` 引用该指令，`--proof` 放指令原文落盘的文件或指向它的指针。这是规则，台账只记录、不验证；两种恢复分开计数：因失败轮耗尽而受阻的恢复每个阶段只允许一次，触顶后的恢复不设次数、每次都要 owner 的指令。
 - **恢复后的计数**：旧的通过轮记录从 `completions` 挪进 `completion_history`，与 `attempt_history` 里的旧失败记录一样留在台账上，通过轮从零计数。因失败轮耗尽而受阻的评审阶段按[建立计划](#建立计划)的 `stage-resume` 凭具体修复恢复，通过轮保持原计数；计数仍不少于 `max_review_rounds` 时，下一次完成照常触顶。
+
+发版类任务的推荐顺序：版本记录主体（评审结果行留待补记）→ 重装本地副本 → 验收登记 → 两轴评审 → 干净轮后补记评审结果（属同版内容变化，按安装纪律递增版本并重装）→ 验收与评审在新树上复审收口。补记引起的复审是树级失效的后果，不是重开建议项循环。
 
 事实核验（`fact-review`）的回执以被核验的文档为输入，输入改了才重跑；每轮由新的子上下文执行，规则见 [按票换新](CONTEXT.md#按票换新)。从早期版本接续时，缺独立报告绑定的两轴回执需补做复核。结构与 hash 校验不证明观察真实或结论足够，检查日志全绿也不能独自证明全部原始目标达成。
 
