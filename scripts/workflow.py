@@ -529,8 +529,14 @@ def operate(args):
         if stage['attempts'] >= task['max_attempts']:
             raise ValueError('Stage budget exhausted; preserve evidence and resolve blocker')
         capped = review_cap_reason(stage, review_round_limit())
+        if (stage['id'] in REVIEW_AXES and stage['status'] == 'passed' and stage.get('receipts')
+                and {str(Path(p).resolve()) for p in args.receipt} == set(stage['receipts'])):
+            # A review round reviews one fixed tree: the receipt set already on a passed review stage is
+            # that round replayed, whatever the round count, so this completion records no new round.
+            raise ValueError((capped + '; ' if capped else '') + 'the stage ' + stage['id'] +
+                             ' has already passed with this receipt; a replayed completion records no new round')
         if capped and stage['status'] == 'passed':
-            # The stage passed on this tree: a replayed completion is not a new review round and changes nothing.
+            # The stage passed on this tree: a fresh completion at the cap is not a new review round either.
             raise ValueError(capped + '; the stage has already passed, so this completion records no new round')
         if capped:
             capped += '; resume only on the owner instruction, cited in stage-resume --reason'
@@ -783,18 +789,23 @@ def resume_stage(args):
         stage = stage_by_id(task, args.stage)
         if stage['status'] != 'blocked':
             raise ValueError('Only a blocked stage can be explicitly resumed: attempts exhausted, or the review round cap reached')
-        if stage.get('resume_cycles', 0) >= 1:
-            raise ValueError('The single bounded resume cycle was exhausted; create a reviewed new task for a new attempt')
+        cap_resume = stage.get('blocked_by') == REVIEW_ROUND_CAP
+        if not cap_resume and stage.get('resume_cycles', 0) >= 1:
+            raise ValueError('The single bounded resume cycle was exhausted; resume after the review round cap '
+                             'needs the owner instruction, otherwise create a reviewed new task for a new attempt')
         proof = ev.artifact(args.proof)
         stage.setdefault('attempt_history', []).append({'resume_reason': args.reason,
                                                         'recovery_proof': proof, 'at': time.time()})
         if stage.pop('blocked_by', None) == REVIEW_ROUND_CAP:
             # Only the resume after the cap restarts the round count, on the owner instruction; the rounds
             # behind it stay on record. A fix after spent attempts keeps the count, so the cap still holds.
+            # Cap resumes are unbounded — each cites the owner instruction — while resume_cycles
+            # counts only the single fix resume a stage may spend after its attempts were exhausted.
             stage['completion_history'] = stage.get('completion_history', []) + stage.get('completions', [])
             stage['completions'] = []
-        stage.update(status='needs_verification', attempts=0,
-                     resume_cycles=stage.get('resume_cycles', 0) + 1, last_error='')
+        else:
+            stage['resume_cycles'] = stage.get('resume_cycles', 0) + 1
+        stage.update(status='needs_verification', attempts=0, last_error='')
         task['status'] = 'IN_PROGRESS'
         save(path, task)
     print('Stage resumed with a new bounded attempt cycle; prior failures are preserved')

@@ -122,8 +122,8 @@ acceptance 只登记观测及当前完整树，不授予完成；缺项可先登
 
 评审材料按 [评审输入](../ADAPTERS.md#评审输入) 提供相关原始证据。登记各就绪评审轴的组件加载后，运行 `review-input <task.json> --stage standards|spec-review`，把返回的 JSON 连同实际验收报告、日志与快照交给 reviewer。由 reviewer 输出 JSON，含原样的 `reviewed` 对象、该独立上下文的 `reviewer_id`、`verdict` 和非空 `assessment`，说明所核验的原始证据及结论。归档原始输出，`stage-receipt --review <reviewer.json>` 用其绑定当前验收、条件及树。相同代码树上的验收变化：原 reviewer 的上下文仍在时，由它核对增量并出新报告；按 [评审输入](../ADAPTERS.md#评审输入) 每轮用新上下文的规则由新的子上下文重审时，走 `"scope": "full"` 加 `replacement_reason` 的路径——另请独立 reviewer 对完整材料重审，在报告中写明这个范围和具体的替代理由。原 reviewer 无法继续时走同一条路径。保留初评及增量原文。复审止于第一个干净轮，规则见 [评审输入](../ADAPTERS.md#评审输入)；修复必要项之后的复审保持全量，WORKFLOW §5.7 仍然适用。两轴评审阶段（`standards`、`spec-review`）的通过轮最多 3 轮，数字在 `scripts/workflow_rules.json` 的 `max_review_rounds`，台账按 `completions` 计通过轮；失败轮沿用 `max_attempts`。通过轮触顶（记满 `max_review_rounds`）后：
 
-- **再完成**：阶段尚未通过时，阶段记 `blocked`、任务记 `BLOCKED`，阶段上另记 `blocked_by: review_round_cap`。阶段已经通过时只拒绝，阶段与任务的状态、`attempts`、回执和 `completions` 都不变：重放同一回执不是新的评审轮。
-- **恢复**：触顶受阻凭 owner 的指令用 `stage-resume`，`--reason` 引用该指令，`--proof` 放指令原文落盘的文件或指向它的指针。这是规则，台账只记录、不验证；每个阶段只允许恢复一次。
+- **再完成**：阶段尚未通过时，阶段记 `blocked`、任务记 `BLOCKED`，阶段上另记 `blocked_by: review_round_cap`。阶段已经通过时：重放该阶段现有回执（本次提交的回执路径集合与阶段现有回执相同）任何时候都直接拒绝，不记轮、不改状态、不消耗 `attempts`，台账记录逐字节不变——重放同一回执不是新的评审轮；触顶后即使交新回执也只拒绝，阶段与任务的状态、`attempts`、回执和 `completions` 都不变。
+- **恢复**：触顶受阻凭 owner 的指令用 `stage-resume`，`--reason` 引用该指令，`--proof` 放指令原文落盘的文件或指向它的指针。这是规则，台账只记录、不验证；两种恢复分开计数：因失败轮耗尽而受阻的恢复每个阶段只允许一次，触顶后的恢复不设次数、每次都要 owner 的指令。
 - **恢复后的计数**：旧的通过轮记录从 `completions` 挪进 `completion_history`，与 `attempt_history` 里的旧失败记录一样留在台账上，通过轮从零计数。因失败轮耗尽而受阻的评审阶段按[建立计划](#建立计划)的 `stage-resume` 凭具体修复恢复，通过轮保持原计数；计数仍不少于 `max_review_rounds` 时，下一次完成照常触顶。
 
 事实核验（`fact-review`）的回执以被核验的文档为输入，输入改了才重跑。从早期版本接续时，缺独立报告绑定的两轴回执需补做复核。结构与 hash 校验不证明观察真实或结论足够，检查日志全绿也不能独自证明全部原始目标达成。
