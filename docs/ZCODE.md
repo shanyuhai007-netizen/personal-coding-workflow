@@ -59,6 +59,8 @@ python3 scripts/zcode_reading.py --json > <仓外证据目录>/cost-<阶段>.jso
 python3 scripts/evidence.py stage-complete <task.json> --stage <阶段> --receipt <回执> --cost <同一个文件>
 ```
 
+子上下文的用法：报结前在自己的上下文里运行 `python3 scripts/zcode_reading.py --json > <仓外证据目录>/cost-<票>.json`（读法见上，`last_request` 就是该子上下文的读数）；主会话登记该阶段完成时把每个子上下文的文件交给 `stage-complete --child-cost`，语义见[执行说明](EXECUTION.md#记录执行与阶段出口)的阶段成本一段。
+
 限制：
 
 - ZCode专用。宿主记录的格式没有文档约定；以上路径和字段是2026-12-02在ZCode 3.8.1上核对的，格式变了命令要跟着改。

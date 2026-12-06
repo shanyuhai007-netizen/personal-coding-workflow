@@ -589,6 +589,17 @@ def declared_cost(path):
     return {key: cost[key] for key in keys if key in cost}
 
 
+def child_peak_cost(paths):
+    """Highest last_request reading across child-context cost files, shaped like one reading."""
+    readings = [declared_cost(path)['last_request'] for path in paths]
+    readable = [r for r in readings if 'tokens' in r]
+    if not readable:
+        return {'basis': 'unavailable'}
+    peak = max(readable, key=lambda reading: reading['tokens'])
+    return {'tokens': peak['tokens'],
+            'basis': 'max of ' + str(len(readable)) + ' child readings; ' + peak['basis']}
+
+
 def operate(args):
     with locked(args.record) as path:
         task = load(path)
@@ -641,6 +652,7 @@ def operate(args):
             save(path, task)
             raise ValueError(capped)
         cost = declared_cost(args.cost)
+        peak = child_peak_cost(args.child_cost) if args.child_cost else None
         deps = [s for s in task['stages'] if s['id'] in stage['depends_on']]
         if any(s['status'] != 'passed' for s in deps):
             save(path, task)
@@ -666,7 +678,9 @@ def operate(args):
                 completion.update(counts)
                 settle_round(stage, 'passed', counts)
             stage.setdefault('completions', []).append(completion)
-            stage.setdefault('costs', []).append({'at': time.time(), **cost})
+            # child_peak is recorded only for stages that dispatched child contexts with a reading.
+            stage.setdefault('costs', []).append({'at': time.time(), **cost,
+                                                  **({'child_peak': peak} if peak is not None else {})})
             # One completion can recover dependencies; cascade revalidation immediately.
             refresh(task)
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1007,6 +1021,9 @@ def add_parsers(sub):
             p.add_argument('--cost', help='Required cost JSON: {basis, last_request, main_total?, child_total?, tokens?, '
                                           'duration_ms?}; a reading is {"tokens": n, "basis": "..."} '
                                           'or {"basis": "unavailable"}')
+            p.add_argument('--child-cost', action='append',
+                           help='Repeatable cost JSON, one file per child context; the ledger records '
+                                'the highest last_request reading as child_peak, unavailable when none read')
     p = sub.add_parser('receipt-refile', help='Rebind a file-bound receipt to current hashes after a semantics-neutral change')
     p.add_argument('record')
     for name in ('receipt', 'stage', 'reason', 'out'):

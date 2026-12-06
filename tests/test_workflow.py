@@ -1013,6 +1013,78 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn('Cost ' + key, result.stderr)
                 self.assertEqual(self.state(), before)
 
+    def test_stage_complete_records_child_peak_of_declared_child_costs(self):
+        # Each --child-cost file is a child context's own cost file; the ledger keeps the highest reading.
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        first = self.root / 'child-cost-first.json'
+        first.write_text(json.dumps({'basis': 'child transcript reading',
+                                     'last_request': {'tokens': 400, 'basis': 'transcript inputTokens'}}))
+        second = self.root / 'child-cost-second.json'
+        second.write_text(json.dumps({'basis': 'child rollout reading',
+                                      'last_request': {'tokens': 900, 'basis': 'rollout inputTokens including cached input'}}))
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                          '--cost', self.cost, '--child-cost', first, '--child-cost', second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry = self.state()['stages'][0]['costs'][-1]
+        self.assertEqual(entry['last_request'], COST['last_request'])
+        self.assertEqual(entry['child_peak']['tokens'], 900)
+        self.assertIn('2', entry['child_peak']['basis'])
+        self.assertIn('rollout inputTokens including cached input', entry['child_peak']['basis'])
+
+    def test_stage_complete_child_costs_all_unavailable_record_unavailable_child_peak(self):
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        unavailable = {'basis': 'unavailable', 'last_request': {'basis': 'unavailable'},
+                       'reason': 'rollout file gone'}
+        first = self.root / 'child-cost-gone.json'
+        first.write_text(json.dumps(unavailable))
+        second = self.root / 'child-cost-empty.json'
+        second.write_text(json.dumps({'basis': 'unavailable', 'last_request': {'basis': 'unavailable'},
+                                      'reason': 'no qualifying record'}))
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                          '--cost', self.cost, '--child-cost', first, '--child-cost', second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry = self.state()['stages'][0]['costs'][-1]
+        self.assertEqual(entry['child_peak'], {'basis': 'unavailable'})
+
+    def test_stage_complete_child_cost_without_last_request_is_rejected_and_keeps_the_ledger(self):
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        child = self.root / 'child-no-reading.json'
+        child.write_text(json.dumps({'tokens': 1200, 'basis': 'synthetic child measurement'}))
+        before = self.state()
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                          '--cost', self.cost, '--child-cost', child)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('last_request', result.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_stage_complete_without_child_cost_records_no_child_peak(self):
+        # --child-cost is optional: a stage that dispatched no child contexts carries no child_peak.
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                          '--cost', self.cost)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry = self.state()['stages'][0]['costs'][-1]
+        self.assertEqual(entry['last_request'], COST['last_request'])
+        self.assertNotIn('child_peak', entry)
+
+    def test_stage_complete_child_cost_does_not_excuse_missing_cost(self):
+        # --child-cost records child readings only; the completing session still passes --cost.
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        child = self.root / 'child-cost-only.json'
+        child.write_text(json.dumps({'basis': 'child rollout reading',
+                                     'last_request': {'tokens': 400, 'basis': 'rollout inputTokens'}}))
+        before = self.state()
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                          '--child-cost', child)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('last_request', result.stderr)
+        self.assertEqual(self.state(), before)
+
     def test_rule_source_needs_a_positive_integer_max_review_rounds(self):
         # The cap carries no built-in default: a rule source without the number is refused up front.
         for limit in (None, 0, '3'):

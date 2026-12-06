@@ -78,7 +78,7 @@ reuse提供 `--reuse-check <当前适用性核验文件>`；所需组件仍须�
 
 ZCode 上由 `python3 scripts/zcode_reading.py --json` 直接生成这两种文件（读不到时顶层 `basis` 也是 `unavailable`），见 [上下文读数](ZCODE.md#上下文读数)。
 
-close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、`child_total`，形状相同，读不到同样写 unavailable：`last_request` 的末值反映末次请求大小，`main_total` 对任务覆盖的逐请求用量求和。子上下文返回时先保存该回合用量和原始记录指针，再发送继续消息，防止宿主覆盖 transcript。
+close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、`child_total`，形状相同，读不到同样写 unavailable：`last_request` 的末值反映末次请求大小，`main_total` 对任务覆盖的逐请求用量求和。子上下文返回时先保存该回合用量和原始记录指针，再发送继续消息，防止宿主覆盖 transcript。派出子上下文的全路径阶段，`stage-complete` 另带 `--child-cost <json文件>`（可重复），每个子上下文一份它自己的成本文件；台账取其中 `last_request` 读数的最大值，记为本阶段 `costs` 最新一条的 `child_peak`，形状同 `last_request`，全部读不到时写 unavailable，不估数。
 
 ## 修订、收口和副作用
 
