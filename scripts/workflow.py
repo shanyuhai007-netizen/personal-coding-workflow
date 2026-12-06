@@ -285,6 +285,33 @@ def dispatch_round(stage, reviewed, void_reason):
     return (['review round ' + str(len(rounds)) + ' dispatched on ' + stage['id']], True)
 
 
+class ReviewRoundFailed(ValueError):
+    """A report bound to the current inputs whose matching reviewer returned a failing verdict."""
+
+    def __init__(self, message, counts):
+        super().__init__(message)
+        self.counts = counts
+
+
+def findings_counts(report):
+    """Blocking (necessary) and suggestion finding counts; empty when findings are missing or not a list."""
+    findings = report.get('findings') if isinstance(report, dict) else None
+    if not isinstance(findings, list):
+        return {}
+    return {'blocking': sum(1 for item in findings
+                            if isinstance(item, dict) and item.get('severity') == 'blocking'),
+            'suggestion': sum(1 for item in findings
+                              if isinstance(item, dict) and item.get('severity') == 'suggestion')}
+
+
+def settle_round(stage, status, counts):
+    """Write the outcome onto the stage's latest dispatched round; legacy stages without rounds stay as they are."""
+    rounds = stage.get('review_rounds')
+    if not rounds or rounds[-1].get('outcome'):
+        return
+    rounds[-1]['outcome'] = {'status': status, **counts, 'at': time.time()}
+
+
 def verify_review(task, stage, receipt, parent):
     if not receipt.get('review'):
         raise ValueError('Independent reviewer report required; pass --review with the reviewer output')
@@ -298,9 +325,17 @@ def verify_review(task, stage, receipt, parent):
             or any(receipt['input_identity'].get(key) != current[key]
                    for key in ('tree', 'acceptance', 'acceptance_revision', 'conditions'))):
         raise ValueError('Reviewer report does not bind current review inputs; request an independent recheck')
-    if (report.get('reviewer_id') != receipt['reviewer_id'] or report.get('verdict') != 'pass'
+    if report.get('reviewer_id') != receipt['reviewer_id']:
+        raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
+    counts = findings_counts(report)
+    if report.get('verdict') == 'fail':
+        raise ReviewRoundFailed('Reviewer report carries a failing verdict; the round registers as failed', counts)
+    if (report.get('verdict') != 'pass'
             or not isinstance(report.get('assessment'), str) or not report['assessment'].strip()):
         raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
+    if counts.get('blocking'):
+        raise ValueError('Report claims a passing verdict with ' + str(counts['blocking']) +
+                         ' blocking findings still open; necessary findings must be cleared before the verdict is pass')
     prior = stage.get('last_review', {})
     if (prior.get('tree') == report['reviewed']['tree']
             and (prior.get('acceptance') != current['acceptance']
@@ -309,6 +344,7 @@ def verify_review(task, stage, receipt, parent):
         reason = report.get('replacement_reason')
         if not isinstance(reason, str) or not reason.strip() or report.get('scope') != 'full':
             raise ValueError('Acceptance-only changes need the original reviewer or a documented full replacement review')
+    return report
 
 
 def verify_component_event(task, stage, obligation, mode, ref, parent, expected):
@@ -421,7 +457,7 @@ def verify_receipt(task, stage, receipt_path):
     if stage.get('independent') and (receipt['independent'] is not True or not receipt['reviewer_id'].strip()):
         raise ValueError('Independent reviewer required')
     if stage['id'] in REVIEW_AXES:
-        verify_review(task, stage, receipt, receipt_path.parent)
+        receipt['review_report'] = verify_review(task, stage, receipt, receipt_path.parent)
     elif receipt.get('review'):
         raise ValueError('Reviewer report applies only to Standards and Spec')
     if receipt['mode'] == 'reuse':
@@ -584,12 +620,16 @@ def operate(args):
             if errors:
                 raise ValueError('; '.join(errors))
             stage.pop('recheck_required', None)
+            completion = {'at': time.time()}
             if stage['id'] in REVIEW_AXES:
                 reviewed = receipts[0]
                 stage['last_review'] = {key: reviewed['input_identity'][key]
                                         for key in ('tree', 'acceptance', 'acceptance_revision')}
                 stage['last_review']['reviewer_id'] = reviewed['reviewer_id']
-            stage.setdefault('completions', []).append({'at': time.time()})
+                counts = findings_counts(reviewed.get('review_report'))
+                completion.update(counts)
+                settle_round(stage, 'passed', counts)
+            stage.setdefault('completions', []).append(completion)
             stage.setdefault('costs', []).append({'at': time.time(), **cost})
             # One completion can recover dependencies; cascade revalidation immediately.
             refresh(task)
@@ -601,6 +641,9 @@ def operate(args):
             stage['status'] = 'blocked' if stage['attempts'] >= task['max_attempts'] else 'needs_verification'
             stage['last_error'] = str(exc)
             task['status'] = 'BLOCKED' if stage['status'] == 'blocked' else 'IN_PROGRESS'
+            if isinstance(exc, ReviewRoundFailed):
+                # The report bound the current inputs and the reviewer matched; only the verdict failed.
+                settle_round(stage, 'failed', exc.counts)
             save(path, task)
             raise
         save(path, task)

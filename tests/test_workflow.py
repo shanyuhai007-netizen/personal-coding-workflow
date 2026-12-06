@@ -1328,8 +1328,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('owner', reason)
         self.assertIn('not verified', reason)
 
-    def dispatch(self, stage='standards', **options):
-        """Dispatch review input on one axis; the dispatch itself is the behavior under test."""
+    def load_component(self, stage='standards'):
         obligation = self.stage(stage)['required_obligations'][0]
         source = self.root / (obligation + '.md')
         proof = self.root / 'proof.md'
@@ -1338,6 +1337,10 @@ class WorkflowTests(unittest.TestCase):
                           '--mode', 'read', '--source', source, '--proof', proof,
                           '--status', 'success')
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
+
+    def dispatch(self, stage='standards', **options):
+        """Dispatch review input on one axis; the dispatch itself is the behavior under test."""
+        self.load_component(stage)
         args = ['review-input', self.record, '--stage', stage]
         for key, value in options.items():
             args += ['--' + key.replace('_', '-'), value]
@@ -1364,6 +1367,73 @@ class WorkflowTests(unittest.TestCase):
         # Only the two review axes carry dispatch records.
         self.assertNotIn('review_rounds', self.stage('preflight'))
         self.assertNotIn('review_rounds', self.stage('spec-review'))
+
+    def test_redispatch_with_the_same_identity_waits_for_the_result(self):
+        # The dispatched round is still pending, so the same identity prints the object
+        # again but adds no second round; the round info goes to stderr.
+        self.review_task()
+        first = self.dispatch()
+        again = self.dispatch()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(again.stdout, first.stdout)
+        self.assertIn('awaiting', again.stderr)
+        rounds = self.round_records()
+        self.assertEqual(len(rounds), 1)
+        self.assertIsNone(rounds[0]['outcome'])
+
+    def test_redispatch_with_a_new_identity_while_pending_is_refused_unchanged(self):
+        # A pending round must get its result first; a different identity is refused
+        # with the way out named, and the record stays byte-identical.
+        self.review_task()
+        self.dispatch()
+        self.reobserve()
+        self.load_component()
+        before = self.record.read_bytes()
+        refused = self.cli('review-input', self.record, '--stage', 'standards')
+        self.assertNotEqual(refused.returncode, 0)
+        for part in ('round 1', 'no result', 'stage-complete', '--void-reason'):
+            self.assertIn(part, refused.stderr)
+        self.assertEqual(self.record.read_bytes(), before)
+
+    def test_void_reason_voids_the_pending_round_and_appends_a_new_one(self):
+        self.review_task()
+        self.dispatch()
+        self.reobserve()
+        voided = self.dispatch(void_reason='Reviewer context was lost before reporting')
+        self.assertEqual(voided.returncode, 0, voided.stderr)
+        first, second = self.round_records()
+        self.assertEqual(first['outcome']['status'], 'voided')
+        self.assertEqual(first['outcome']['reason'], 'Reviewer context was lost before reporting')
+        self.assertIn('at', first['outcome'])
+        self.assertIsNone(second['outcome'])
+        # Voiding needs a pending round: with every round settled it is refused.
+        self.complete('standards', 'code-review', reviewer='reviewer-a')
+        nothing_to_void = self.dispatch(void_reason='Nothing pending anymore')
+        self.assertNotEqual(nothing_to_void.returncode, 0)
+        self.assertIn('No result-less review round to void', nothing_to_void.stderr)
+
+    def test_a_passed_review_round_registers_outcome_and_finding_counts(self):
+        # Completing the stage settles the pending round as passed and counts the
+        # report findings; the latest completion carries the same counts.
+        self.review_task()
+        result = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                               review_details={'findings': [{'severity': 'suggestion'},
+                                                            {'severity': 'suggestion'},
+                                                            {'severity': 'note'}]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outcome = self.round_records()[0]['outcome']
+        self.assertEqual((outcome['status'], outcome['blocking'], outcome['suggestion']), ('passed', 0, 2))
+        self.assertIn('at', outcome)
+        completion = self.stage('standards')['completions'][-1]
+        self.assertEqual((completion['blocking'], completion['suggestion']), (0, 2))
+        # A report without a findings list records no counts at all.
+        self.reobserve()
+        second = self.complete('standards', 'code-review', reviewer='reviewer-a')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        plain = self.round_records()[-1]['outcome']
+        self.assertEqual(plain['status'], 'passed')
+        self.assertNotIn('blocking', plain)
+        self.assertNotIn('suggestion', self.stage('standards')['completions'][-1])
 
     def assert_interrogate_optional_wiring(self, stage):
         """Production-rule verify slot: interrogate is the sole component and it is optional."""
