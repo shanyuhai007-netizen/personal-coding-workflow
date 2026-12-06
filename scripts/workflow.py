@@ -974,50 +974,68 @@ def acceptance(args):
 
 def add_parsers(sub):
     p = sub.add_parser('acceptance', help='Capture observations against original conditions; never grants completion')
-    p.add_argument('record')
-    p.add_argument('--report', required=True)
+    p.add_argument('record', help='Path to the task.json ledger to update')
+    p.add_argument('--report', required=True,
+                   help='Report file observing each original condition, used to update the acceptance state')
     p = sub.add_parser('stage-resume', help='Begin a new bounded attempt cycle after a concrete fix, or on the owner '
                                              'instruction after the review round cap; the reason is recorded, not verified')
-    p.add_argument('record')
-    p.add_argument('--stage', required=True)
+    p.add_argument('record', help='Path to the task.json ledger to update')
+    p.add_argument('--stage', required=True, help='Id of the blocked stage to reopen')
     p.add_argument('--reason', required=True,
                    help='The fix that unblocks the stage; after the review round cap, the owner instruction '
                         '(recorded, not verified)')
-    p.add_argument('--proof', required=True)
+    p.add_argument('--proof', required=True, help='File evidencing the fix or the cited owner instruction')
     p = sub.add_parser('component-event', help='Record a declared read/reuse event; native requires the host adapter')
-    p.add_argument('record')
-    for name in ('stage', 'obligation', 'source', 'proof'):
-        p.add_argument('--' + name, required=True)
-    p.add_argument('--mode', choices=['read', 'reuse'], required=True)
-    p.add_argument('--status', choices=['success', 'failed', 'unknown'], required=True)
+    p.add_argument('record', help='Path to the task.json ledger to append the event to')
+    for name, meaning in (('stage', 'Id of the stage the event belongs to'),
+                          ('obligation', 'Component obligation id declared for the stage, e.g. tdd'),
+                          ('source', 'Path matching the registered component source for this obligation'),
+                          ('proof', 'File proving the actual execution, not just a listing')):
+        p.add_argument('--' + name, required=True, help=meaning)
+    p.add_argument('--mode', choices=['read', 'reuse'], required=True,
+                   help='read for a fresh read of the source; reuse for rechecking a prior load')
+    p.add_argument('--status', choices=['success', 'failed', 'unknown'], required=True,
+                   help='Outcome of the load at event time; only success events satisfy the obligation')
     p = sub.add_parser('operation', help='Persist unknown outcome before an authorized side effect; reconcile before retry')
-    p.add_argument('record')
-    p.add_argument('--stage', required=True)
-    p.add_argument('--operation-id', required=True)
-    p.add_argument('--result', choices=['begin', 'applied', 'not_applied'], required=True)
-    p.add_argument('--proof')
+    p.add_argument('record', help='Path to the task.json ledger to update')
+    p.add_argument('--stage', required=True, help='Id of the stage the operation runs in')
+    p.add_argument('--operation-id', required=True,
+                   help='Stable identity of the side effect; reuse it when reconciling, never for a retry')
+    p.add_argument('--result', choices=['begin', 'applied', 'not_applied'], required=True,
+                   help='begin before the effect, then applied or not_applied once observed')
+    p.add_argument('--proof', help='Evidence of the observed terminal outcome; required when reconciling, refused on begin')
     p.add_argument('--late', action='store_true', help='Backfill an observed applied operation without a begin record')
     p = sub.add_parser('review-input', help='Print the current tree and acceptance identity for an independent reviewer')
-    p.add_argument('record')
-    p.add_argument('--stage', required=True, choices=REVIEW_AXES)
+    p.add_argument('record', help='Path to the task.json ledger to dispatch from')
+    p.add_argument('--stage', required=True, choices=REVIEW_AXES,
+                   help='Review axis to dispatch: standards or spec-review')
     p.add_argument('--void-reason',
                    help='Void the dispatched round still awaiting its result, recording this reason, '
                         'before dispatching a new round')
     p = sub.add_parser('plan', help='Compile evidenced task facts into cumulative obligations')
-    p.add_argument('--facts', required=True)
-    p.add_argument('--record', required=True)
-    p.add_argument('--repo', default='.')
-    p.add_argument('--reason', default='')
+    p.add_argument('--facts', required=True,
+                   help='Facts JSON with task_id, goal, conditions, facts and component_sources')
+    p.add_argument('--record', required=True, help='Path of the task.json ledger to create or revise')
+    p.add_argument('--repo', default='.', help='Path to the project repository the obligations bind to')
+    p.add_argument('--reason', default='', help='Required when revising an existing plan: why the facts changed')
     for name in ('next', 'finish', 'stage-complete'):
-        p = sub.add_parser(name)
-        p.add_argument('record')
+        p = sub.add_parser(name, help={
+            'next': 'Show the goal, revision, current stage, required components and exits; '
+                    'picks the first dependency-ready stage',
+            'finish': 'Close the record once acceptance and every stage obligation pass; '
+                      'consistency only, external actions need separate authorization',
+            'stage-complete': 'Mark a stage complete by verifying its receipts and recording the cost reading',
+        }[name])
+        p.add_argument('record', help='Path to the task.json ledger to read or update')
         if name == 'next':
-            p.add_argument('--json', action='store_true')
+            p.add_argument('--json', action='store_true',
+                           help='Print the selected stage as JSON instead of the task view')
         if name == 'finish':
             p.add_argument('--follow-ups', help='Optional JSON list of deferred work and its tracking references')
         if name == 'stage-complete':
-            p.add_argument('--stage', required=True)
-            p.add_argument('--receipt', action='append', required=True)
+            p.add_argument('--stage', required=True, help='Id of the stage completing now')
+            p.add_argument('--receipt', action='append', required=True,
+                           help='Receipt file to bind; repeat once per obligation receipt of the stage')
             p.add_argument('--cost', help='Required cost JSON: {basis, last_request, main_total?, child_total?, tokens?, '
                                           'duration_ms?}; a reading is {"tokens": n, "basis": "..."} '
                                           'or {"basis": "unavailable"}')
@@ -1025,24 +1043,42 @@ def add_parsers(sub):
                            help='Repeatable cost JSON, one file per child context; the ledger records '
                                 'the highest last_request reading as child_peak, unavailable when none read')
     p = sub.add_parser('receipt-refile', help='Rebind a file-bound receipt to current hashes after a semantics-neutral change')
-    p.add_argument('record')
-    for name in ('receipt', 'stage', 'reason', 'out'):
-        p.add_argument('--' + name, required=True)
-    p = sub.add_parser('stage-receipt')
-    p.add_argument('record')
-    for name in ('stage', 'obligation', 'out', 'adaptation'):
-        p.add_argument('--' + name, required=True)
+    p.add_argument('record', help='Path to the task.json ledger the receipt belongs to')
+    for name, meaning in (('receipt', 'Existing file-bound receipt to rebind'),
+                          ('stage', 'Id of the stage the receipt belongs to'),
+                          ('reason', 'Why the change is semantics-neutral and only hashes moved'),
+                          ('out', 'Path of the new receipt file; the old receipt stays on record')):
+        p.add_argument('--' + name, required=True, help=meaning)
+    p = sub.add_parser('stage-receipt', help='Write one receipt per obligation, binding inputs, sources, '
+                                             'checks and the component event for later verification')
+    p.add_argument('record', help='Path to the task.json ledger the receipt binds to')
+    for name, meaning in (('stage', 'Id of the stage the obligation belongs to'),
+                          ('obligation', 'Component obligation id, or output when no skill component applies'),
+                          ('out', 'Path of the new receipt file; must not already exist'),
+                          ('adaptation', 'Identifier of the adaptation applied, e.g. pc-0.3')):
+        p.add_argument('--' + name, required=True, help=meaning)
     p.add_argument('--event', default='', help='Optional; auto-matches the latest registered success event when omitted')
-    p.add_argument('--mode', choices=['native', 'read', 'reuse', 'degraded'], required=True)
-    p.add_argument('--verification', choices=['pass', 'fail', 'unknown'], required=True)
-    for name in ('input', 'pin-input', 'source', 'artifact', 'check'):
-        p.add_argument('--' + name, action='append', default=[])
+    p.add_argument('--mode', choices=['native', 'read', 'reuse', 'degraded'], required=True,
+                   help='native host invocation, read of the source, reuse of prior verification, '
+                        'or degraded without the skill')
+    p.add_argument('--verification', choices=['pass', 'fail', 'unknown'], required=True,
+                   help='Observed outcome: pass, fail, or unknown when not yet verified')
+    for name, meaning in (('input', 'File the conclusion depends on; live-bound by hash; repeatable'),
+                          ('pin-input', 'Like --input but frozen as a byte copy; for files the task will modify'),
+                          ('source', 'Component source file recorded with its hash; repeatable'),
+                          ('artifact', 'Produced artifact bound to the receipt; repeatable'),
+                          ('check', 'run-tool result.json; verify receipts need at least one; repeatable')):
+        p.add_argument('--' + name, action='append', default=[], help=meaning)
     p.add_argument('--doctor-check', default='',
                    help='Captured run-tool result proving the running instance for doctor-gated stages')
-    p.add_argument('--independent', action='store_true')
-    p.add_argument('--reviewer-id', default='')
-    p.add_argument('--reuse-check')
-    p.add_argument('--review', help='Independent reviewer JSON with the reviewed identity and assessment')
+    p.add_argument('--independent', action='store_true',
+                   help='Declare an independent context produced this receipt; requires --reviewer-id')
+    p.add_argument('--reviewer-id', default='',
+                   help='Identity of the independent context; the two review axes need distinct ids')
+    p.add_argument('--reuse-check', help='Verification evidence backing a reuse-mode receipt')
+    p.add_argument('--review',
+                   help='Independent reviewer report JSON binding the reviewed identity, reviewer id, '
+                        'verdict and assessment')
 
 
 def dispatch(args):

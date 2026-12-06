@@ -2,6 +2,24 @@
 
 新的任务闭环使用 [计划/阶段/收口](EXECUTION.md)；可选自动观察见 [ZCode适配](ZCODE.md)。下文validate保留旧记录兼容，只检查声明，不校验任务预期义务集合。
 
+## 台账命令
+
+全路径任务通过下面 11 个台账子命令推进：
+
+- `plan`：把带依据的事实编译成累积义务，生成或修订任务台账
+- `next`：显示目标、阶段、所需组件与出口，选中首个依赖齐备的阶段
+- `component-event`：登记一条声明的 read/reuse 组件事件；native 需宿主适配器
+- `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件
+- `stage-complete`：核验并登记阶段完成，绑定回执与上下文读数
+- `stage-resume`：具体修复或 owner 指令之后，为受阻阶段开启新的有限重试周期
+- `operation`：授权副作用之前持久化未知结果，重试前先对账
+- `review-input`：打印当前交付树与验收身份，供独立评审者领取
+- `receipt-refile`：语义未变仅 hash 变化时，把文件绑定回执重绑到当前 hash
+- `acceptance`：对照原始条件记录观察，不授予完成
+- `finish`：验收与全部阶段义务通过后收口台账；只证明一致性，外部动作需另行授权
+
+各命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，正文不重复。
+
 从源仓库或已安装 skill 目录运行 `python3 scripts/evidence.py --help`。仅依赖 Python 3.10+ / Git；目标项目需已有 HEAD。工具产生的记录与日志留本地，不自动发布。
 
 ## 完整工作树评审

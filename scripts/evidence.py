@@ -232,44 +232,57 @@ def validate(record, repo):
     return 0
 
 
+def add_evidence_parsers(sub, workflow=None):
+    """Build the CLI surface: evidence commands plus workflow ledger commands when the module is given."""
+    snap = sub.add_parser('snapshot', help='Capture full worktree diff without touching real index')
+    snap.add_argument('--base', required=True,
+                      help='Commit-ish the diff starts from; the task start or an explicit baseline, not always HEAD')
+    snap.add_argument('--repo', default='.', help='Path to the project repository; needs an existing HEAD')
+    snap.add_argument('--out', required=True,
+                      help='New directory outside the repository for review.patch and snapshot.json')
+    run = sub.add_parser('run', help='Save full output and original exit status')
+    run.add_argument('--repo', default='.', help='Path to the project repository; needs an existing HEAD')
+    run.add_argument('--out', required=True,
+                     help='New directory outside the repository for output.log and result.json')
+    run.add_argument('argv', nargs=argparse.REMAINDER,
+                     help='Command with its arguments to wrap, passed after --')
+    arc = sub.add_parser('archive', help='Copy selected files to durable evidence with hashes')
+    arc.add_argument('--out', required=True,
+                     help='New durable directory outside the repository for manifest.json and the copies')
+    arc.add_argument('--file', action='append', required=True,
+                     help='File to archive; repeat per file, unique names, no whole directories')
+    verify = sub.add_parser('verify-archive', help='Verify archived copies and task pointers against the '
+                                                    'manifest before deleting sources')
+    verify.add_argument('directory', help='Archive directory to re-verify')
+    comp = sub.add_parser('component', help='Capture declared component use and source hashes')
+    comp.add_argument('--name', required=True, help='Component identity, e.g. the skill name tdd')
+    comp.add_argument('--mode', required=True, choices=['native', 'read', 'reuse', 'degraded'],
+                      help='native host invocation, read of the source, reuse of prior verification, '
+                           'or degraded without the skill')
+    comp.add_argument('--skill', help='Path to the component source file; required unless degraded')
+    comp.add_argument('--file', action='append', default=[],
+                      help='Referenced component file to copy alongside the record; repeatable')
+    comp.add_argument('--proof', required=True, help='Execution trace/output, not just a source listing')
+    comp.add_argument('--adaptation', required=True, help='Identifier of the adaptation applied, e.g. pc-0.3')
+    comp.add_argument('--reason', default='', help='Observed missing capability or limit; required for degraded')
+    comp.add_argument('--out', required=True,
+                      help='New directory outside the repository for component.json and the copies')
+    val = sub.add_parser('validate', help='Check supplied evidence records against current tree')
+    val.add_argument('record', help='Path to the task.json record to check')
+    val.add_argument('--repo', default='.', help='Path to the project repository the record binds')
+    if workflow is not None:
+        workflow.add_parsers(sub)
+
+
 def main():
     workflow_commands = {'plan', 'next', 'finish', 'acceptance', 'stage-complete', 'stage-receipt', 'receipt-refile', 'stage-resume', 'operation', 'component-event', 'review-input'}
     workflow = None
-    if sys.argv[1:2] and sys.argv[1] in workflow_commands:
+    if (sys.argv[1:2] and sys.argv[1] in workflow_commands) or sys.argv[1:] in (['--help'], ['-h']):
         sys.dont_write_bytecode = True
         import workflow
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
-    snap = sub.add_parser('snapshot', help='Capture full worktree diff without touching real index')
-    snap.add_argument('--base', required=True)
-    snap.add_argument('--repo', default='.')
-    snap.add_argument('--out', required=True)
-    run = sub.add_parser('run', help='Save full output and original exit status')
-    run.add_argument('--repo', default='.')
-    run.add_argument('--out', required=True)
-    run.add_argument('argv', nargs=argparse.REMAINDER)
-    arc = sub.add_parser('archive', help='Copy selected files to durable evidence with hashes')
-    arc.add_argument('--out', required=True)
-    arc.add_argument('--file', action='append', required=True)
-    verify = sub.add_parser('verify-archive')
-    verify.add_argument('directory')
-    comp = sub.add_parser('component', help='Capture declared component use and source hashes')
-    comp.add_argument('--name', required=True)
-    comp.add_argument('--mode', required=True, choices=['native', 'read', 'reuse', 'degraded'])
-    comp.add_argument('--skill')
-    comp.add_argument('--file', action='append', default=[])
-    comp.add_argument('--proof', required=True, help='Execution trace/output, not just a source listing')
-    comp.add_argument('--adaptation', required=True)
-    comp.add_argument('--reason', default='')
-    comp.add_argument('--out', required=True)
-    val = sub.add_parser('validate', help='Check supplied evidence records against current tree')
-    val.add_argument('record')
-    val.add_argument('--repo', default='.')
-    if workflow is not None:
-        workflow.add_parsers(sub)
-    elif sys.argv[1:] == ['--help'] or sys.argv[1:] == ['-h']:
-        for name in sorted(workflow_commands):
-            sub.add_parser(name, help='Task-scoped plan, execution, or completion command')
+    add_evidence_parsers(sub, workflow)
     args = parser.parse_args()
     try:
         if args.command in workflow_commands:
