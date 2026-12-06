@@ -1435,6 +1435,78 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('blocking', plain)
         self.assertNotIn('suggestion', self.stage('standards')['completions'][-1])
 
+    def test_a_failing_verdict_registers_the_round_as_failed(self):
+        # The report binds the current inputs and the reviewer matches, so the pending
+        # round settles as failed with its counts; the completion itself is refused.
+        self.review_task()
+        failed = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                               review_details={'verdict': 'fail',
+                                               'findings': [{'severity': 'blocking'},
+                                                            {'severity': 'suggestion'}]})
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('failing verdict', failed.stderr)
+        outcome = self.round_records()[0]['outcome']
+        self.assertEqual((outcome['status'], outcome['blocking'], outcome['suggestion']), ('failed', 1, 1))
+        self.assertEqual(self.stage('standards')['status'], 'needs_verification')
+        # A refusal from another cause leaves the dispatched round pending.
+        self.reobserve()
+        mismatch = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                                 review_details={'reviewer_id': 'someone-else'})
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn('matching reviewer identity', mismatch.stderr)
+        self.assertIsNone(self.round_records()[-1]['outcome'])
+
+    def test_a_passing_verdict_with_blocking_findings_is_refused(self):
+        self.review_task()
+        refused = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                                review_details={'findings': [{'severity': 'blocking'},
+                                                             {'severity': 'suggestion'}]})
+        self.assertNotEqual(refused.returncode, 0)
+        for part in ('blocking', 'necessary findings', 'pass'):
+            self.assertIn(part, refused.stderr)
+        # Not a failed round: the report shape itself is contradictory, so the round stays pending.
+        self.assertIsNone(self.round_records()[0]['outcome'])
+        self.assertEqual(self.stage('standards')['status'], 'needs_verification')
+
+    def test_a_legacy_ledger_without_dispatch_records_completes_as_before(self):
+        # Old records predate dispatch bookkeeping; completing their review stages changes nothing about that.
+        self.review_task()
+        receipt = self.make_receipt('standards', 'code-review', reviewer='reviewer-a')
+        legacy = self.state()
+        for stage in legacy['stages']:
+            stage.pop('review_rounds', None)
+        self.record.write_text(json.dumps(legacy))
+        result = self.cli('stage-complete', self.record, '--stage', 'standards',
+                          '--receipt', receipt, '--cost', self.cost)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stage = self.stage('standards')
+        self.assertEqual(stage['status'], 'passed')
+        self.assertNotIn('review_rounds', stage)
+        self.assertEqual(list(self.stage('standards')['completions'][-1]), ['at'])
+
+    def test_view_lists_round_counts_and_the_clean_round_line(self):
+        # Each review stage row is followed by its round counts; once both axes pass on
+        # the same tree with zero necessary findings, the clean-round line closes the table.
+        self.review_task()
+        failed = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                               review_details={'verdict': 'fail', 'findings': [{'severity': 'blocking'}]})
+        self.assertNotEqual(failed.returncode, 0)
+        table = self.cli('next', self.record)
+        self.assertIn('standards 评审轮：派发 1，通过 0，失败 1，作废 0，无结果 0', table.stdout)
+        self.assertIn('spec-review 评审轮：派发 0，通过 0，失败 0，作废 0，无结果 0', table.stdout)
+        self.assertNotIn('干净轮', table.stdout)
+        self.complete('standards', 'code-review', reviewer='reviewer-a',
+                      review_details={'findings': [{'severity': 'suggestion'}]})
+        self.dispatch('spec-review')
+        pending = self.cli('next', self.record)
+        self.assertIn('spec-review 评审轮：派发 1，通过 0，失败 0，作废 0，无结果 1', pending.stdout)
+        self.assertNotIn('干净轮', pending.stdout)
+        self.complete('spec-review', 'code-review', reviewer='reviewer-b')
+        clean = self.cli('next', self.record)
+        self.assertIn('standards 评审轮：派发 2，通过 1，失败 1，作废 0，无结果 0', clean.stdout)
+        self.assertIn('spec-review 评审轮：派发 1，通过 1，失败 0，作废 0，无结果 0', clean.stdout)
+        self.assertIn('干净轮已登记，评审到此为止，建议项记后续事项', clean.stdout)
+
     def assert_interrogate_optional_wiring(self, stage):
         """Production-rule verify slot: interrogate is the sole component and it is optional."""
         self.assertEqual(stage['components'], ['interrogate'])

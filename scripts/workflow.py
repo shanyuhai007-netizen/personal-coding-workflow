@@ -512,6 +512,35 @@ def refresh(task):
         task['status'] = 'IN_PROGRESS'
 
 
+def round_totals(stage):
+    """Dispatched rounds on one review stage split by registered outcome."""
+    totals = {'passed': 0, 'failed': 0, 'voided': 0, 'pending': 0}
+    for record in stage.get('review_rounds', []):
+        outcome = record.get('outcome')
+        status = outcome.get('status') if isinstance(outcome, dict) else None
+        totals[status if status in totals else 'pending'] += 1
+    return totals
+
+
+def clean_round_registered(task):
+    """Both review axes passed on the same delivery tree with zero necessary findings."""
+    axes = [s for s in task['stages'] if s['id'] in REVIEW_AXES]
+    if len(axes) < len(REVIEW_AXES) or not all(s['status'] == 'passed' for s in axes):
+        return False
+    trees = set()
+    for stage in axes:
+        rounds = stage.get('review_rounds', [])
+        if not rounds:
+            return False
+        outcome = rounds[-1].get('outcome') or {}
+        # A passing verdict without listed findings carries no recorded counts; the verdict
+        # itself claims no open necessary findings, so missing counts read as zero here.
+        if outcome.get('status') != 'passed' or outcome.get('blocking', 0) != 0:
+            return False
+        trees.add(rounds[-1]['tree'])
+    return trees == {task.get('acceptance', {}).get('tree')}
+
+
 def view(task):
     labels = {'pending': '待开始', 'passed': '通过', 'needs_verification': '待验证', 'blocked': '受阻'}
     lines = [f"目标：{task['goal']} | 修订 {len(task['revisions'])} | 本地 {task['status']} | 宿主 {task['host']['status']}",
@@ -519,6 +548,13 @@ def view(task):
     for s in task['stages']:
         lines.append('| ' + ' | '.join([s['id'] + ' · ' + s['goal'], ', '.join(s['components']) or '核心流程',
                                         s['done_when'], labels[s['status']]]) + ' |')
+        if s['id'] in REVIEW_AXES:
+            totals = round_totals(s)
+            lines.append(s['id'] + ' 评审轮：派发 ' + str(sum(totals.values())) +
+                         '，通过 ' + str(totals['passed']) + '，失败 ' + str(totals['failed']) +
+                         '，作废 ' + str(totals['voided']) + '，无结果 ' + str(totals['pending']))
+    if clean_round_registered(task):
+        lines.append('干净轮已登记，评审到此为止，建议项记后续事项')
     return '\n'.join(lines)
 
 
