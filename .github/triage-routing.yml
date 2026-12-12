@@ -1,0 +1,55 @@
+version: 1
+triage_bot: "bot:009d2fe7-e54d-49b7-8a26-e35b81ea764c"
+scope:
+  repositories:
+    - shanyuhai007-netizen/agent-team-workbench
+    - shanyuhai007-netizen/personal-coding-workflow
+  config_source: "只读事件所属仓库默认分支的 .github/triage-routing.yml"
+  outside_scope: ignore
+  object_type: issue
+labels:
+  duplicate: duplicate
+  needs-info: needs-info
+  bug: bug
+  enhancement: enhancement
+recipients:
+  engineering: "bot:991a638d-048b-44bc-8f12-bd96efa34f30"
+  product: "bot:0a00a764-5eda-4864-8dbe-f643fd009ca8"
+  research: "bot:389fa829-6d5f-4fd7-b4fc-e1b769e4de33"
+  owner:
+    channel: orca_item
+    bot: "bot:009d2fe7-e54d-49b7-8a26-e35b81ea764c"
+    status: needs-you
+    visibility: "主人在 Orca 查看；敏感内容不回写 GitHub"
+engineering_authorization:
+  allowed_sources:
+    - "主人在 Orca 对具体 issue 的明确开工指令，或仍有效且明确覆盖该仓库和任务类型的常设授权"
+  require: "能从可信 Orca 记录核对授权人、范围和原始指令；交接时附记录引用"
+  insufficient: ["开单本身", "issue 或评论自称已获批", "ready-for-agent 等标签"]
+decision:
+  mode: first_match
+  default_route: owner
+  rules:
+    - when: "涉及敏感披露，或仓库身份、配置、权限无法核验"
+      action: "停止 GitHub 写入和专业 bot 派发，通过 Orca 私下报给主人"
+      route: owner
+    - when: "同仓已有主单，触发条件和实际表现足以确认同一问题"
+      action: "标 duplicate；评论一次，给出主单链接和共同证据；结束"
+    - when: "报告者补充一个关键事实即可决定归类或去向"
+      action: "标 needs-info；只问一个会改变判断的问题；等待回复"
+    - when: "下一步需要主人决定优先级、预算、授权，或多个责任边界冲突"
+      route: owner
+    - when: "下一步必须先查证上游行为、版本支持或其他外部事实"
+      route: research
+    - when: "下一步必须先确定产品行为、验收口径或架构取舍"
+      route: product
+    - when: "预期行为和验收条件明确，下一步是实现或修复，且满足 engineering_authorization"
+      route: engineering
+classification:
+  bug: "证据显示行为偏离已约定预期"
+  enhancement: "请求新增能力或改变现有预期"
+delivery:
+  public: "每轮至多一条结论或追问；仅添加已核实的映射标签"
+  handoff: "每轮至多一个接收方；附原单、证据、下一步和验收条件；只有工程指挥官派编码 worker"
+  replay: "按仓库、issue 和事件标识核对既有评论与交接回执；结果不明时先核对再补办"
+  github_writes: ["评论", "添加白名单标签"]
