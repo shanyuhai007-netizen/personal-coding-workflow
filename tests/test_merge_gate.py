@@ -48,6 +48,10 @@ class MergeGateTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.script), *map(str, args)], cwd=self.repo,
                               capture_output=True, text=True)
 
+    def cli_stdin(self, input_text, *args):
+        return subprocess.run([sys.executable, str(self.script), *map(str, args)], cwd=self.repo,
+                              capture_output=True, text=True, input=input_text)
+
     def plan(self, version=2, intent='review', max_attempts=12, **features):
         facts = {'intent': {'value': intent, 'evidence': 'synthetic user request'}}
         facts.update({k: {'value': v, 'evidence': 'synthetic fixture contract'} for k, v in features.items()})
@@ -229,7 +233,7 @@ class MergeGateTests(unittest.TestCase):
         self.assertTrue(record['host'])
         self.assertTrue(record['started_at'])
         self.assertIsNone(record['ended_at'])
-        # A second active coding worker on the same 8GB host is refused.
+        # A second active coding worker on the same host is refused.
         blocked = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'main-2',
                            '--child-session', 'child-2', '--host', 'fixture-host')
         self.assertNotEqual(blocked.returncode, 0)
@@ -1355,6 +1359,256 @@ class MergeGateTests(unittest.TestCase):
         gate = self.cli('merge-gate', self.record)
         self.assertNotEqual(gate.returncode, 0)
         self.assertIn('v1 keeps the old flow', gate.stderr)
+
+
+    # STD-1/STD-2/SPEC-1/SPEC-4/STD-4/STD-5: pipefail guard closes wrapper/eval/stdin/array/expansion
+    # bypasses, accepts command/builtin set and heredoc data and compound effective pipefail.
+    def test_pipeline_guard_closes_wrappers_eval_stdin_and_accepts_valid_compound_pipefail(self):
+        (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
+        unsafe = (
+            ('array-assign', ['bash', '-c', 'arr=(x); exit 7 | cat'], None),
+            ('command-eval', ['bash', '-c', 'command eval "exit 7 | cat"'], None),
+            ('builtin-eval', ['bash', '-c', 'builtin eval "exit 7 | cat"'], None),
+            ('command-dot', ['bash', '-c', 'command . ./sourced.sh'], None),
+            ('builtin-dot', ['bash', '-c', 'builtin . ./sourced.sh'], None),
+            ('builtin-source', ['bash', '-c', 'builtin source ./sourced.sh'], None),
+            ('eval-var-dq', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"'], None),
+            ('eval-var-bare', ['bash', '-c', 'x="exit 7 | cat"; eval $x'], None),
+            ('nested-sh-var', ['bash', '-c', 'x="exit 7 | cat"; sh -c "$x"'], None),
+            ('stdin-script', ['bash'], 'exit 7 | cat\n'),
+            ('nested-herestring', ['bash', '-c', 'bash <<< "exit 7 | cat"'], None),
+            ('arithmetic-subst', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))'], None),
+            ('brace-subst', ['bash', '-c', 'echo ${x:-$(exit 7 | cat)}'], None),
+            ('heredoc-subst', ['bash', '-c', 'cat <<EOF\n$(exit 7 | cat)\nEOF'], None),
+            ('shell-heredoc', ['bash', '-c', 'bash <<EOF\nexit 7 | cat\nEOF'], None),
+        )
+        for label, argv, stdin in unsafe:
+            with self.subTest(case=label):
+                out = self.root / ('guard2-unsafe-' + label)
+                refused = self.cli_stdin(stdin, 'run', '--version', '2', '--out', out, '--', *argv) if stdin else \
+                    self.cli('run', '--version', '2', '--out', out, '--', *argv)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('pipefail', refused.stderr)
+                self.assertFalse(out.exists())
+        safe = (
+            ('command-set', ['bash', '-c', 'command set -o pipefail; exit 7 | cat'], 7),
+            ('builtin-set', ['bash', '-c', 'builtin set -o pipefail; exit 7 | cat'], 7),
+            ('heredoc-data', ['bash', '-c', 'cat <<EOF\nfoo | bar\nEOF'], 0),
+            ('quoted-heredoc-literal', ['bash', '-c', "cat <<'EOF'\n$(exit 7 | cat)\nEOF"], 0),
+            ('if-else-set', ['bash', '-c', 'if [ -f app.txt ]; then set -o pipefail; else set -o pipefail; fi; exit 7 | cat'], 7),
+            ('case-set', ['bash', '-c', 'case x in x) set -o pipefail;; esac; exit 7 | cat'], 7),
+            ('for-set', ['bash', '-c', 'for i in a; do set -o pipefail; done; exit 7 | cat'], 7),
+        )
+        for label, argv, expected in safe:
+            with self.subTest(case=label):
+                out = self.root / ('guard2-safe-' + label)
+                allowed = self.cli('run', '--version', '2', '--out', out, '--', *argv)
+                self.assertEqual(allowed.returncode, expected, allowed.stderr)
+                self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
+        # v1 keeps recording the real swallowing exit status (0) for the same shapes.
+        v1_out = self.root / 'guard2-v1-eval'
+        v1 = self.cli('run', '--out', v1_out, '--', 'bash', '-c', 'command eval "exit 7 | cat"')
+        self.assertEqual(v1.returncode, 0, v1.stderr)
+        self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
+        # Forged results for bypasses are refused by v2 verify_check directly.
+        tree = self.git('rev-parse', 'HEAD^{tree}')
+        head = self.git('rev-parse', 'HEAD')
+        for label, argv in (('array', ['bash', '-c', 'arr=(x); exit 7 | cat']),
+                            ('eval-var', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"']),
+                            ('arith', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))'])):
+            with self.subTest(verify=label):
+                forged = self.root / ('forged-' + label)
+                forged.mkdir()
+                log = forged / 'output.log'
+                log.write_text('looks green\n')
+                (forged / 'result.json').write_text(json.dumps({
+                    'argv': argv, 'cwd': str(self.repo), 'head': head,
+                    'tree_before': tree, 'tree_after': tree, 'exit_code': 0,
+                    'started_at': 0, 'duration_seconds': 0,
+                    'output_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}))
+                checked = subprocess.run(
+                    [sys.executable, '-c',
+                     'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
+                     'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], require_pipefail=True)',
+                     str(self.script.parent), str(forged / 'result.json'), str(self.repo), tree, head],
+                    capture_output=True, text=True)
+                self.assertNotEqual(checked.returncode, 0)
+                self.assertIn('pipefail', checked.stderr)
+        # STD-4: one live _shell_parse definition remains in the module.
+        source = (self.script).read_text()
+        self.assertEqual(source.count('\ndef _shell_parse('), 1)
+
+    # SPEC-2/SPEC-5: future ended_at cannot bypass the host mutex; overlap is order-independent;
+    # closing requires --ended-at and future ends are refused.
+    def test_dispatch_rejects_future_ended_at_and_closing_without_ended_at(self):
+        from datetime import datetime, timedelta, timezone
+        self.review_task()
+        future = '2099-01-01T00:00:00Z'
+        rejected = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-f',
+                            '--child-session', 'c-f', '--host', 'future-host',
+                            '--started-at', '2026-12-15T10:00:00Z', '--ended-at', future)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('ended_at', rejected.stderr.lower())
+        self.assertEqual(self.state()['dispatches'], [])
+        started = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-1',
+                           '--child-session', 'c-1', '--host', 'open-host',
+                           '--started-at', '2026-12-15T10:00:00Z')
+        self.assertEqual(started.returncode, 0, started.stderr)
+        dispatch_id = started.stdout.strip()
+        before = self.record.read_bytes()
+        missing_end = self.cli('dispatch', self.record, '--dispatch-id', dispatch_id)
+        self.assertNotEqual(missing_end.returncode, 0)
+        self.assertIn('ended-at', missing_end.stderr)
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertIsNone(self.state()['dispatches'][0]['ended_at'])
+        second = self.cli('dispatch', self.record, '--role', 'fix', '--main-session', 'm-2',
+                          '--child-session', 'c-2', '--host', 'open-host')
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn('one active coding worker', second.stderr)
+        future_close = self.cli('dispatch', self.record, '--dispatch-id', dispatch_id, '--ended-at', future)
+        self.assertNotEqual(future_close.returncode, 0)
+        self.assertIn('ended_at', future_close.stderr.lower())
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertIsNone(self.state()['dispatches'][0]['ended_at'])
+        closed = self.cli('dispatch', self.record, '--dispatch-id', dispatch_id,
+                          '--ended-at', '2026-12-15T12:00:00Z')
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        # Historical overlapping coding intervals conflict regardless of insertion order.
+        now = datetime.now(timezone.utc)
+        def iso(delta):
+            return (now + delta).strftime('%Y-%m-%dT%H:%M:%SZ')
+        for host, first_args, second_args in (
+            ('overlap-a', ['--started-at', iso(timedelta(hours=-5)), '--ended-at', iso(timedelta(hours=-4))],
+             ['--started-at', iso(timedelta(hours=-4.5)), '--ended-at', iso(timedelta(hours=-3.5))]),
+            ('overlap-b', ['--started-at', iso(timedelta(hours=-4.5)), '--ended-at', iso(timedelta(hours=-3.5))],
+             ['--started-at', iso(timedelta(hours=-5)), '--ended-at', iso(timedelta(hours=-4))]),
+        ):
+            with self.subTest(host=host):
+                self.record = self.root / ('task-' + host + '.json')
+                self.review_task()
+                first = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-a',
+                                 '--child-session', 'c-a', '--host', host, *first_args)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                overlap = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-b',
+                                   '--child-session', 'c-b', '--host', host, *second_args)
+                self.assertNotEqual(overlap.returncode, 0)
+                self.assertIn('overlap', overlap.stderr.lower())
+        # Non-overlapping sequential intervals and overlapping non-coding roles stay allowed.
+        self.record = self.root / 'task-overlap-ok.json'
+        self.review_task()
+        first = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-a',
+                         '--child-session', 'c-a', '--host', 'seq-host',
+                         '--started-at', iso(timedelta(hours=-6)), '--ended-at', iso(timedelta(hours=-5)))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-b',
+                          '--child-session', 'c-b', '--host', 'seq-host',
+                          '--started-at', iso(timedelta(hours=-5)), '--ended-at', iso(timedelta(hours=-4)))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        review = self.cli('dispatch', self.record, '--role', 'review', '--main-session', 'm-r',
+                          '--child-session', 'c-r', '--host', 'seq-host',
+                          '--started-at', iso(timedelta(hours=-5.5)), '--ended-at', iso(timedelta(hours=-4.5)))
+        self.assertEqual(review.returncode, 0, review.stderr)
+
+    # SPEC-3: P2 independent confirmation cannot come from any accumulated prior reporter/reopener.
+    def test_p2_confirmation_excludes_all_accumulated_reporters_and_reopeners(self):
+        self.review_task(max_attempts=12)
+        first = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                              findings=[{'id': 'F2', 'severity': 'P3', 'summary': 'Initial advice'}])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        confirmed = {'id': 'F2', 'severity': 'P2', 'summary': 'Now non-blocking cleanup',
+                     'owner': 'owner-1', 'disposition': 'follow-up ticket',
+                     'non_blocking_confirmation': {'reviewer_id': 'reviewer-a', 'evidence': 'closure.md'}}
+        prior_reporter = self.complete('standards', 'code-review', reviewer='reviewer-b', findings=[confirmed])
+        self.assertNotEqual(prior_reporter.returncode, 0)
+        self.assertIn('blocking findings still open', prior_reporter.stderr)
+        self.assertTrue(self.state()['findings']['F2']['blocking'])
+        # Reopener identity is also excluded from confirming a later P2.
+        self.record = self.root / 'task-p2-reopener.json'
+        self.review_task(max_attempts=12)
+        failed = self.complete('standards', 'code-review', reviewer='reviewer-a', verdict='fail',
+                               findings=[{'id': 'F1', 'severity': 'P1', 'summary': 'Defect'}])
+        self.assertNotEqual(failed.returncode, 0)
+        self.commit('reopen-fix.txt', 'fixed\n')
+        fix_head = self.git('rev-parse', 'HEAD')
+        self.accept()
+        self.assertEqual(self.complete('standards', 'code-review', reviewer='reviewer-a', findings=[]).returncode, 0)
+        self.assertEqual(self.complete('spec-review', 'code-review', reviewer='reviewer-b', findings=[]).returncode, 0)
+        self.assertEqual(self.complete('close').returncode, 0)
+        retest = self.new_retest('p2-reopen-retest')
+        closure = self.closure_doc('p2-reopen-closure.md')
+        closed = self.cli('finding-close', self.record, '--finding-id', 'F1', '--fix-commit', fix_head,
+                          '--retest', retest, '--reviewer-id', 'reviewer-d', '--evidence', closure)
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.commit('regress.txt', 'regression\n')
+        self.accept()
+        reopened = self.complete('standards', 'code-review', reviewer='reviewer-b', verdict='fail',
+                                 findings=[{'id': 'F1', 'severity': 'P1', 'summary': 'Regressed'}])
+        self.assertNotEqual(reopened.returncode, 0)
+        self.assertEqual(self.state()['findings']['F1']['reopened_by'], 'reviewer-b')
+        candidate = {'id': 'F1', 'severity': 'P2', 'summary': 'Downgraded after reopen',
+                     'owner': 'owner-1', 'disposition': 'follow-up ticket',
+                     'non_blocking_confirmation': {'reviewer_id': 'reviewer-b', 'evidence': 'closure.md'}}
+        by_reopener = self.complete('standards', 'code-review', reviewer='reviewer-c', findings=[candidate])
+        self.assertNotEqual(by_reopener.returncode, 0)
+        self.assertIn('blocking findings still open', by_reopener.stderr)
+        fresh = self.complete('standards', 'code-review', reviewer='reviewer-e',
+                              findings=[dict(candidate, non_blocking_confirmation={
+                                  'reviewer_id': 'reviewer-d', 'evidence': 'closure.md'})])
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+
+    # SPEC-6: a later report's classification replaces stale severity/kind in accumulated findings.
+    def test_accumulated_finding_updates_latest_severity_and_kind_on_reclassification(self):
+        self.review_task(max_attempts=12)
+        first = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                              findings=[{'id': 'F2', 'severity': 'P3', 'summary': 'Style suggestion'}])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual((self.state()['findings']['F2']['severity'],
+                          self.state()['findings']['F2']['kind']), ('P3', 'suggestion'))
+        confirmed = {'id': 'F2', 'severity': 'P2', 'summary': 'Non-blocking cleanup', 'owner': 'owner-1',
+                     'disposition': 'follow-up ticket',
+                     'non_blocking_confirmation': {'reviewer_id': 'reviewer-c', 'evidence': 'closure.md'}}
+        second = self.complete('standards', 'code-review', reviewer='reviewer-b', findings=[confirmed])
+        self.assertEqual(second.returncode, 0, second.stderr)
+        finding = self.state()['findings']['F2']
+        self.assertEqual((finding['severity'], finding['kind'], finding['blocking']),
+                         ('P2', 'conditional', False))
+        self.assertEqual(len(finding['reports']), 2)
+        self.assertEqual([report['severity'] for report in finding['reports']], ['P3', 'P2'])
+        self.assertEqual(self.complete('spec-review', 'code-review', reviewer='reviewer-d', findings=[]).returncode, 0)
+        self.assertEqual(self.complete('close').returncode, 0)
+        finish = self.finish_ok()
+        self.assertEqual(finish.returncode, 0, finish.stderr)
+        closeout_finding = self.state()['closeout']['findings']['F2']
+        self.assertEqual((closeout_finding['severity'], closeout_finding['kind']), ('P2', 'conditional'))
+
+    # SPEC-7: closeout records project documentation digest and merge-gate revokes when it changes.
+    def test_project_documentation_digest_recorded_and_rechecked_by_merge_gate(self):
+        (self.repo / '.gitignore').write_text('notes.md\n')
+        (self.repo / 'AGENTS.md').write_text('# Project contract\n\nEntry instructions.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'project docs fixture')
+        self.review_task()
+        self.pass_all_reviews()
+        finish = self.finish_ok()
+        self.assertEqual(finish.returncode, 0, finish.stderr)
+        closeout = self.state()['closeout']
+        self.assertIn('project_docs', closeout)
+        self.assertIn('AGENTS.md', [entry['path'] for entry in closeout['project_docs']['files']])
+        self.assertTrue(closeout['project_docs']['digest'])
+        self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
+        original = self.record.read_text()
+        tampered = json.loads(original)
+        tampered['closeout']['project_docs']['digest'] = '0' * 64
+        self.record.write_text(json.dumps(tampered, ensure_ascii=False, indent=2) + '\n')
+        digest_refused = self.cli('merge-gate', self.record)
+        self.assertNotEqual(digest_refused.returncode, 0)
+        self.assertIn('project documentation', digest_refused.stderr)
+        self.record.write_text(original)
+        # An ignored documentation edit leaves the Git tree intact but changes the doc fingerprint.
+        (self.repo / 'notes.md').write_text('new project note\n')
+        changed = self.cli('merge-gate', self.record)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn('project documentation', changed.stderr)
 
 
 if __name__ == '__main__':

@@ -120,74 +120,9 @@ def _unwrap_command(argv):
     return args
 
 
-def _shell_parse(args):
-    """Parse shell options and return (pipefail, -c command, script path)."""
-    pipefail = False
-    command = None
-    script = None
-    index = 0
-    while index < len(args):
-        item = args[index]
-        if item == '--':
-            index += 1
-            if index < len(args) and command is None and script is None:
-                script = args[index]
-            break
-        if item.startswith('-') and item != '-' and not item.startswith('--'):
-            cluster = item[1:]
-            saw_command = False
-            position = 0
-            while position < len(cluster):
-                letter = cluster[position]
-                if letter == 'o':
-                    if position + 1 < len(cluster):
-                        if cluster[position + 1:] == 'pipefail':
-                            pipefail = True
-                        position = len(cluster)
-                    else:
-                        if index + 1 < len(args):
-                            index += 1
-                            if args[index] == 'pipefail':
-                                pipefail = True
-                        position += 1
-                elif letter == 'O':
-                    if position + 1 == len(cluster) and index + 1 < len(args):
-                        index += 1
-                    position = len(cluster)
-                elif letter == 'c':
-                    saw_command = True
-                    position += 1
-                else:
-                    position += 1
-            if saw_command:
-                if index + 1 < len(args):
-                    command = args[index + 1]
-                break
-            index += 1
-            continue
-        if item.startswith('+') and len(item) > 1:
-            cluster = item[1:]
-            if cluster.startswith('o'):
-                if len(cluster) > 1:
-                    if cluster[1:] == 'pipefail':
-                        pipefail = False
-                elif index + 1 < len(args):
-                    index += 1
-                    if args[index] == 'pipefail':
-                        pipefail = False
-            index += 1
-            continue
-        if item.startswith('--'):
-            index += 1
-            continue
-        if command is None and script is None:
-            script = item
-        break
-    return pipefail, command, script
-
-
-def _extract_group(text, start, opener='(', closer=')'):
-    depth = 1
+def _extract_delimited(text, start, opener='(', closer=')', arithmetic=False):
+    """Shared quote/escape-aware scanner for groups, braces and arithmetic expansions."""
+    depth = 0 if arithmetic else 1
     index = start
     out = []
     single = double = False
@@ -224,21 +159,49 @@ def _extract_group(text, start, opener='(', closer=')'):
             out.append(text[index + 1])
             index += 2
             continue
-        if char == opener:
-            depth += 1
-            out.append(char)
-            index += 1
-            continue
-        if char == closer:
-            depth -= 1
-            if depth == 0:
-                return ''.join(out), index + 1
-            out.append(char)
-            index += 1
-            continue
+        if arithmetic:
+            if char == '(':
+                depth += 1
+                out.append(char)
+                index += 1
+                continue
+            if char == ')':
+                if depth == 0 and index + 1 < len(text) and text[index + 1] == ')':
+                    return ''.join(out), index + 2
+                if depth > 0:
+                    depth -= 1
+                out.append(char)
+                index += 1
+                continue
+        else:
+            if char == opener:
+                depth += 1
+                out.append(char)
+                index += 1
+                continue
+            if char == closer:
+                depth -= 1
+                if depth == 0:
+                    return ''.join(out), index + 1
+                out.append(char)
+                index += 1
+                continue
         out.append(char)
         index += 1
     return ''.join(out), len(text)
+
+
+def _extract_group(text, start, opener='(', closer=')'):
+    return _extract_delimited(text, start, opener, closer, arithmetic=False)
+
+
+def _extract_arithmetic(text, start):
+    """Return arithmetic body and end index for a `((...))` or `$((...))` opening."""
+    return _extract_delimited(text, start, arithmetic=True)
+
+
+def _extract_brace(text, start):
+    return _extract_delimited(text, start, '{', '}', arithmetic=False)
 
 
 def _extract_backticks(text, start):
@@ -258,116 +221,40 @@ def _extract_backticks(text, start):
     return ''.join(out), len(text)
 
 
-def _extract_arithmetic(text, start):
-    """Return arithmetic body and end index for a `((...))` or `$((...))` opening."""
-    depth = 0
-    index = start
+def _nested_command_substitutions(text):
+    """Command substitutions hidden inside arithmetic or parameter-expansion bodies."""
     out = []
-    single = double = False
-    while index < len(text):
+    index = 0
+    length = len(text)
+    while index < length:
         char = text[index]
-        if single:
-            out.append(char)
-            if char == "'":
-                single = False
-            index += 1
-            continue
-        if double:
-            out.append(char)
-            if char == '\\' and index + 1 < len(text):
-                out.append(text[index + 1])
-                index += 2
-                continue
-            if char == '"':
-                double = False
-            index += 1
-            continue
-        if char == "'":
-            single = True
-            out.append(char)
-            index += 1
-            continue
-        if char == '"':
-            double = True
-            out.append(char)
-            index += 1
-            continue
-        if char == '\\' and index + 1 < len(text):
-            out.append(char)
-            out.append(text[index + 1])
+        if char == '\\' and index + 1 < length:
             index += 2
             continue
-        if char == '(':
-            depth += 1
-            out.append(char)
-            index += 1
+        if char == '`':
+            inner, end = _extract_backticks(text, index + 1)
+            out.append(inner)
+            index = end
             continue
-        if char == ')':
-            if depth == 0 and index + 1 < len(text) and text[index + 1] == ')':
-                return ''.join(out), index + 2
-            if depth > 0:
-                depth -= 1
-            out.append(char)
-            index += 1
-            continue
-        out.append(char)
-        index += 1
-    return ''.join(out), len(text)
-
-
-def _extract_brace(text, start):
-    depth = 1
-    index = start
-    out = []
-    single = double = False
-    while index < len(text):
-        char = text[index]
-        if single:
-            out.append(char)
-            if char == "'":
-                single = False
-            index += 1
-            continue
-        if double:
-            out.append(char)
-            if char == '\\' and index + 1 < len(text):
-                out.append(text[index + 1])
-                index += 2
+        if char == '$' and index + 1 < length:
+            nxt = text[index + 1]
+            if nxt == '(':
+                if index + 2 < length and text[index + 2] == '(':
+                    inner, end = _extract_arithmetic(text, index + 3)
+                    out.extend(_nested_command_substitutions(inner))
+                    index = end
+                    continue
+                inner, end = _extract_group(text, index + 2)
+                out.append(inner)
+                index = end
                 continue
-            if char == '"':
-                double = False
-            index += 1
-            continue
-        if char == "'":
-            single = True
-            out.append(char)
-            index += 1
-            continue
-        if char == '"':
-            double = True
-            out.append(char)
-            index += 1
-            continue
-        if char == '\\' and index + 1 < len(text):
-            out.append(char)
-            out.append(text[index + 1])
-            index += 2
-            continue
-        if char == '{':
-            depth += 1
-            out.append(char)
-            index += 1
-            continue
-        if char == '}':
-            depth -= 1
-            if depth == 0:
-                return ''.join(out), index + 1
-            out.append(char)
-            index += 1
-            continue
-        out.append(char)
+            if nxt == '{':
+                inner, end = _extract_brace(text, index + 2)
+                out.extend(_nested_command_substitutions(inner))
+                index = end
+                continue
         index += 1
-    return ''.join(out), len(text)
+    return out
 
 
 def _shell_tokens(text):
@@ -376,17 +263,53 @@ def _shell_tokens(text):
     word = []
     nested = []
     in_word = False
-
-    def flush():
-        nonlocal word, nested, in_word
-        if in_word:
-            tokens.append(('word', ''.join(word), list(nested)))
-            word = []
-            nested = []
-            in_word = False
-
+    dynamic = False
+    word_quoted = False
+    expect_delimiter = None
+    heredoc_queue = []
     index = 0
     length = len(text)
+
+    def flush():
+        nonlocal word, nested, in_word, dynamic, word_quoted, expect_delimiter
+        if in_word:
+            text_word = ''.join(word)
+            tokens.append(('word', text_word, list(nested), dynamic, word_quoted))
+            if expect_delimiter is not None:
+                token_index, strip_tabs = expect_delimiter
+                heredoc_queue.append((token_index, text_word, strip_tabs, word_quoted))
+                expect_delimiter = None
+            word = []
+            nested = []
+            dynamic = False
+            word_quoted = False
+            in_word = False
+
+    def consume_heredocs(position):
+        for token_index, delimiter, strip_tabs, delimiter_quoted in heredoc_queue:
+            body_lines = []
+            while position < length:
+                line_end = text.find('\n', position)
+                if line_end == -1:
+                    line = text[position:]
+                else:
+                    line = text[position:line_end]
+                compare = line.lstrip('\t') if strip_tabs else line
+                position = length if line_end == -1 else line_end + 1
+                if compare == delimiter:
+                    break
+                if strip_tabs:
+                    line = line.lstrip('\t')
+                body_lines.append(line)
+                if line_end != -1:
+                    body_lines.append('\n')
+            body = ''.join(body_lines)
+            op = tokens[token_index][1]
+            nested_subs = [] if delimiter_quoted else _nested_command_substitutions(body)
+            tokens[token_index] = ('redir', op, body, nested_subs)
+        heredoc_queue.clear()
+        return position
+
     while index < length:
         char = text[index]
         if char in ' \t\r':
@@ -395,8 +318,12 @@ def _shell_tokens(text):
             continue
         if char == '\n':
             flush()
+            if expect_delimiter is not None:
+                expect_delimiter = None
             tokens.append(('op', '\n'))
             index += 1
+            if heredoc_queue:
+                index = consume_heredocs(index)
             continue
         if char == '#' and not in_word:
             while index < length and text[index] != '\n':
@@ -404,6 +331,7 @@ def _shell_tokens(text):
             continue
         if char == "'":
             in_word = True
+            word_quoted = True
             index += 1
             while index < length:
                 if text[index] == "'":
@@ -414,6 +342,7 @@ def _shell_tokens(text):
             continue
         if char == '"':
             in_word = True
+            word_quoted = True
             index += 1
             while index < length:
                 current = text[index]
@@ -428,9 +357,11 @@ def _shell_tokens(text):
                     index += 2
                     continue
                 if current == '$' and index + 1 < length and text[index + 1] == '(':
+                    dynamic = True
                     if index + 2 < length and text[index + 2] == '(':
                         inner, end = _extract_arithmetic(text, index + 3)
                         word.append(text[index:end])
+                        nested.extend(_nested_command_substitutions(inner))
                         index = end
                         continue
                     inner, end = _extract_group(text, index + 2)
@@ -439,11 +370,16 @@ def _shell_tokens(text):
                     index = end
                     continue
                 if current == '$' and index + 1 < length and text[index + 1] == '{':
+                    dynamic = True
                     inner, end = _extract_brace(text, index + 2)
                     word.append(text[index:end])
+                    nested.extend(_nested_command_substitutions(inner))
                     index = end
                     continue
+                if current == '$':
+                    dynamic = True
                 if current == '`':
+                    dynamic = True
                     inner, end = _extract_backticks(text, index + 1)
                     word.append(text[index:end])
                     nested.append(inner)
@@ -458,6 +394,7 @@ def _shell_tokens(text):
                     index += 2
                     continue
                 in_word = True
+                word_quoted = True
                 word.append(text[index + 1])
                 index += 2
             else:
@@ -465,10 +402,12 @@ def _shell_tokens(text):
             continue
         if char == '$' and index + 1 < length:
             if text[index + 1] == '(':
+                dynamic = True
                 if index + 2 < length and text[index + 2] == '(':
                     inner, end = _extract_arithmetic(text, index + 3)
                     in_word = True
                     word.append(text[index:end])
+                    nested.extend(_nested_command_substitutions(inner))
                     index = end
                     continue
                 inner, end = _extract_group(text, index + 2)
@@ -478,14 +417,17 @@ def _shell_tokens(text):
                 index = end
                 continue
             if text[index + 1] == '{':
+                dynamic = True
                 inner, end = _extract_brace(text, index + 2)
                 in_word = True
                 word.append(text[index:end])
+                nested.extend(_nested_command_substitutions(inner))
                 index = end
                 continue
             if text[index + 1] == "'":
                 in_word = True
-                start = index
+                word_quoted = True
+                start_index = index
                 index += 2
                 while index < length:
                     if text[index] == '\\' and index + 1 < length:
@@ -495,9 +437,16 @@ def _shell_tokens(text):
                         index += 1
                         break
                     index += 1
-                word.append(text[start:index])
+                word.append(text[start_index:index])
                 continue
+        if char == '$':
+            dynamic = True
+            in_word = True
+            word.append(char)
+            index += 1
+            continue
         if char == '`':
+            dynamic = True
             in_word = True
             inner, end = _extract_backticks(text, index + 1)
             word.append(text[index:end])
@@ -505,6 +454,7 @@ def _shell_tokens(text):
             index = end
             continue
         if char in '<>' and index + 1 < length and text[index + 1] == '(':
+            dynamic = True
             inner, end = _extract_group(text, index + 2)
             in_word = True
             word.append(text[index:end])
@@ -518,7 +468,7 @@ def _shell_tokens(text):
                 in_word = False
             flush()
             op = '&>>' if text.startswith('&>>', index) else '&>'
-            tokens.append(('redir', op))
+            tokens.append(('redir', op, None))
             index += len(op)
             continue
         if char in '<>':
@@ -528,11 +478,13 @@ def _shell_tokens(text):
                 in_word = False
             flush()
             op = None
-            for candidate in ('<<<', '<<', '<>', '>>', '>&', '<&', '>|', '>', '<'):
+            for candidate in ('<<<', '<<-', '<<', '<>', '>>', '>&', '<&', '>|', '>', '<'):
                 if text.startswith(candidate, index):
                     op = candidate
                     break
-            tokens.append(('redir', op))
+            tokens.append(('redir', op, None))
+            if op in ('<<', '<<-'):
+                expect_delimiter = [len(tokens) - 1, op == '<<-']
             index += len(op)
             continue
         if char == '|':
@@ -576,6 +528,7 @@ def _shell_tokens(text):
             inner, end = _extract_arithmetic(text, index + 2)
             in_word = True
             word.append(text[index:end])
+            nested.extend(_nested_command_substitutions(inner))
             index = end
             continue
         if char in '()':
@@ -729,12 +682,43 @@ def _shell_parse(args):
                 index += 1
                 continue
             raise ValueError('Unsupported shell long option for pipefail guard: ' + item)
+        if item == '-' and not saw_command:
+            break
         if saw_command:
             command = item
         else:
             script = item
         break
     return pipefail, command, script
+
+
+def _unwrap_shell_command(args):
+    """Strip command/builtin prefixes so set/eval/dot-source handling sees the real builtin."""
+    args = [str(item) for item in args]
+    while args:
+        name = Path(args[0]).name
+        if name == 'command':
+            rest = args[1:]
+            index = 0
+            while index < len(rest) and rest[index].startswith('-') and rest[index] != '--':
+                if rest[index] in ('-v', '-V'):
+                    return []
+                if rest[index] == '-p':
+                    index += 1
+                    continue
+                index += 1
+            if index < len(rest) and rest[index] == '--':
+                index += 1
+            args = rest[index:]
+            continue
+        if name == 'builtin':
+            rest = args[1:]
+            if rest and rest[0] == '--':
+                rest = rest[1:]
+            args = rest
+            continue
+        break
+    return args
 
 
 class _ShellAnalyzer:
@@ -931,50 +915,60 @@ class _ShellAnalyzer:
         if self.is_word('then'):
             self.position += 1
         then_state, _ = self.parse_list(cond_state, stop_words={'elif', 'else', 'fi'})
-        definite = then_state if cond_outcome == 'success' else None
-        possible = [cond_state] if cond_outcome == 'unknown' else []
-        if cond_outcome == 'unknown':
-            possible.append(then_state)
+        branches = [(cond_outcome, then_state)]
         while self.is_word('elif'):
             self.position += 1
             elif_cond_state, elif_outcome = self.parse_list(cond_state, stop_words={'then'})
             if self.is_word('then'):
                 self.position += 1
             elif_state, _ = self.parse_list(elif_cond_state, stop_words={'elif', 'else', 'fi'})
-            if definite is None and elif_outcome == 'success' and not possible:
-                definite = elif_state
-            elif definite is None and elif_outcome != 'failure':
-                possible.append(elif_state)
+            branches.append((elif_outcome, elif_state))
+        else_state = None
         if self.is_word('else'):
             self.position += 1
             else_state, _ = self.parse_list(cond_state, stop_words={'fi'})
-            if definite is None:
-                if possible:
-                    possible.append(else_state)
-                else:
-                    definite = else_state
         if self.is_word('fi'):
             self.position += 1
-        if definite is not None:
-            return definite, 'unknown'
-        if possible:
-            result = possible[0]
-            for candidate in possible[1:]:
-                result = result and candidate
-            return result, 'unknown'
-        return cond_state, 'unknown'
+        possible = []
+        guaranteed = False
+        for outcome, branch_state in branches:
+            if outcome == 'success':
+                possible.append(branch_state)
+                guaranteed = True
+                break
+            if outcome == 'failure':
+                continue
+            possible.append(branch_state)
+        if not guaranteed:
+            if else_state is not None:
+                possible.append(else_state)
+            else:
+                possible.append(cond_state)
+        result = True
+        for candidate in possible:
+            result = result and candidate
+        return result, 'unknown'
 
     def parse_case(self, state):
         self.position += 1
+        subject_parts = []
+        subject_literal = True
         while self.peek() is not None and not self.is_word('in'):
             token = self.peek()
             if token[0] == 'word':
                 self.analyze_nested_in_word(token, state)
+                subject_parts.append(token[1])
+            else:
+                subject_literal = False
             self.position += 1
         if self.is_word('in'):
             self.position += 1
+        subject = None
+        if subject_literal and len(subject_parts) == 1:
+            if '$' not in subject_parts[0] and '`' not in subject_parts[0]:
+                subject = subject_parts[0]
         entry_state = state
-        branch_states = []
+        branches = []
         while True:
             while self.peek() is not None and self.peek() == ('op', '\n'):
                 self.position += 1
@@ -984,6 +978,7 @@ class _ShellAnalyzer:
             if self.is_word('esac'):
                 self.position += 1
                 break
+            patterns = []
             while self.peek() is not None:
                 token = self.peek()
                 if token == ('op', ')'):
@@ -993,10 +988,11 @@ class _ShellAnalyzer:
                     break
                 if token[0] == 'word':
                     self.analyze_nested_in_word(token, entry_state)
+                    patterns.append(token[1])
                 self.position += 1
             body_state, _ = self.parse_list(entry_state, stop_words={'esac'},
                                             stop_ops={';;', ';&', ';;&'})
-            branch_states.append(body_state)
+            branches.append((patterns, body_state))
             token = self.peek()
             if token is not None and token[0] == 'op' and token[1] in (';;', ';&', ';;&'):
                 self.position += 1
@@ -1007,8 +1003,19 @@ class _ShellAnalyzer:
             if token is None:
                 break
             break
-        result = entry_state
-        for candidate in branch_states:
+        if not branches:
+            return entry_state, 'unknown'
+        if subject is not None:
+            for patterns, body_state in branches:
+                if any(pattern == '*' or pattern == subject for pattern in patterns):
+                    return body_state, 'unknown'
+            return entry_state, 'unknown'
+        has_default = any('*' in patterns for patterns, _ in branches)
+        states = [body_state for _, body_state in branches]
+        if not has_default:
+            states.append(entry_state)
+        result = True
+        for candidate in states:
             result = result and candidate
         return result, 'unknown'
 
@@ -1034,33 +1041,61 @@ class _ShellAnalyzer:
 
     def parse_for(self, state):
         self.position += 1
+        in_list = False
+        literal_items = 0
+        ambiguous_items = False
         while self.peek() is not None and not self.is_word('do'):
             token = self.peek()
             if token[0] == 'word':
                 self.analyze_nested_in_word(token, state)
+                if token[1] == 'in' and not in_list:
+                    in_list = True
+                elif in_list:
+                    value = token[1]
+                    if ('$' in value or '`' in value
+                            or any(char in value for char in '*?[')):
+                        ambiguous_items = True
+                    else:
+                        literal_items += 1
             self.position += 1
         if self.is_word('do'):
             self.position += 1
         body_state, _ = self.parse_list(state, stop_words={'done'})
         if self.is_word('done'):
             self.position += 1
+        guaranteed = in_list and literal_items > 0 and not ambiguous_items
+        if guaranteed:
+            return body_state, 'unknown'
         return state and body_state, 'unknown'
 
     def parse_simple(self, state, stop_words, stop_ops):
         args = []
+        redirs = []
         while True:
             token = self.peek()
             if token is None:
                 break
             kind = token[0]
             if kind == 'redir':
+                op = token[1]
+                payload = token[2] if len(token) > 2 else None
                 self.position += 1
                 target = self.peek()
-                if target is not None and target[0] in ('word',):
+                target_text = None
+                target_dynamic = False
+                if target is not None and target[0] == 'word':
                     self.analyze_nested_in_word(target, state)
+                    target_text = target[1]
+                    target_dynamic = bool(target[3]) if len(target) > 3 else False
                     self.position += 1
                 elif target is not None and target[0] == 'redir':
                     self.position += 1
+                if op in ('<<<', '<'):
+                    redirs.append((op, target_text, target_dynamic))
+                elif op in ('<<', '<<-'):
+                    for inner in (token[3] if len(token) > 3 else ()):
+                        self.check_text(inner, state)
+                    redirs.append(('<<<', payload, False))
                 continue
             if kind == 'op' and token[1] in self.SEPARATORS:
                 break
@@ -1068,14 +1103,34 @@ class _ShellAnalyzer:
                 if not args and token[1] in stop_words:
                     break
                 self.analyze_nested_in_word(token, state)
+                if (re.match(r'^[A-Za-z_][A-Za-z0-9_]*(\+)?=', token[1])
+                        and self.peek(1) is not None and self.peek(1)[0] == 'op'
+                        and self.peek(1)[1] == '('):
+                    # Array assignment: consume balanced parentheses without treating elements as commands.
+                    self.position += 2
+                    depth = 1
+                    while self.peek() is not None and depth > 0:
+                        item = self.peek()
+                        if item[0] == 'word':
+                            self.analyze_nested_in_word(item, state)
+                        elif item[0] == 'op' and item[1] == '(':
+                            depth += 1
+                        elif item[0] == 'op' and item[1] == ')':
+                            depth -= 1
+                        self.position += 1
+                    args.append(token[1])
+                    continue
                 args.append(token[1])
                 self.position += 1
                 continue
             if kind == 'op' and token[1] == '(':
                 break
             break
-        while args and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', args[0]):
+        while args and re.match(r'^[A-Za-z_][A-Za-z0-9_]*(\+)?=', args[0]):
             args.pop(0)
+        if not args:
+            return state, 'success'
+        args = _unwrap_shell_command(args)
         if not args:
             return state, 'success'
         command = args[0]
@@ -1109,6 +1164,9 @@ class _ShellAnalyzer:
             joined = ' '.join(args[1:])
             if not joined.strip():
                 return state, 'success'
+            if '$' in joined or '`' in joined:
+                self.unsafe = True
+                return state, 'unknown'
             final_state = self.check_text(joined, state)
             return final_state, 'unknown'
         unwrapped = _unwrap_command(args)
@@ -1131,6 +1189,9 @@ class _ShellAnalyzer:
                     self.unsafe = True
                     return state, 'unknown'
                 if nested_command is not None:
+                    if '$' in nested_command or '`' in nested_command:
+                        self.unsafe = True
+                        return state, 'unknown'
                     self.check_text(nested_command, nested_pipefail)
                 elif nested_script is not None:
                     if '$' in str(nested_script) or '`' in str(nested_script):
@@ -1145,6 +1206,33 @@ class _ShellAnalyzer:
                             content = None
                         if content is not None:
                             self.check_text(content, nested_pipefail)
+                else:
+                    if any(str(item) in ('--help', '--version') for item in shell_args):
+                        return state, 'unknown'
+                    payloads = []
+                    for op, value, is_dynamic in redirs:
+                        if op == '<<<':
+                            if is_dynamic or value is None or '$' in str(value) or '`' in str(value):
+                                self.unsafe = True
+                                return state, 'unknown'
+                            payloads.append(str(value))
+                        elif op == '<':
+                            if is_dynamic or value is None or '$' in value or '`' in value:
+                                self.unsafe = True
+                                return state, 'unknown'
+                            path = Path(value)
+                            if not path.is_absolute():
+                                path = self.base / path
+                            try:
+                                payloads.append(path.read_text(encoding='utf-8', errors='replace'))
+                            except OSError:
+                                self.unsafe = True
+                                return state, 'unknown'
+                    if not payloads:
+                        self.unsafe = True
+                        return state, 'unknown'
+                    for payload in payloads:
+                        self.check_text(payload, nested_pipefail)
                 return state, 'unknown'
         return state, 'unknown'
 
@@ -1226,7 +1314,10 @@ def shell_pipeline_problem(argv, base=None):
             return None
         if _shell_pipeline_unsafe(text, pipefail, base):
             return message
-    return None
+        return None
+    if any(str(item) in ('--help', '--version') for item in shell_args):
+        return None
+    return message
 
 
 def verify_check(result_path, repo, tree, head_value=None, require_pipefail=False):

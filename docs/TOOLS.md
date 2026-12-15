@@ -17,12 +17,12 @@
 - `receipt-refile`：语义未变仅 hash 变化时，把文件绑定回执重绑到当前 hash
 - `acceptance`：对照原始条件记录观察，不授予完成
 - `finish`：验收与全部阶段义务通过后收口台账；v2 记录同时核验关闭记录并写入收口记录，PR 放行须提供非空 `--pr`/`--base`/`--ci-sha`（CI 合并结果另给 `--ci-parent`），本地收口须显式 `--local-only`
-- `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁互斥（主机锁持有到 dispatch 行持久化完成，失败清理），未知角色、空 child session 与倒置时间被拒
+- `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁互斥（主机锁持有到 dispatch 行持久化完成，失败清理），未知角色、空 child session、倒置时间、未来 ended_at 与同主机编码区间重叠被拒（判断与登记顺序无关）；关闭区间必须用 `--dispatch-id` 加 `--ended-at`
 - `finding-close`：v2 发现关闭记录，绑定首次报告 head 之后且改变树的修复提交、当前提交的复测检查和独立关闭记录；`reviewer_id` 归一化后必须不同于全部提出者/重开者；可在新 HEAD 重跑复测刷新关闭
 - `retrospective`：v2 复盘记录，补记已确认并修复的发现、重开与人工介入
 - `merge-gate`：v2 合并安全闸门，核验当前提交与收口记录、独立证据及规则版本后再放行
 
-v2 记录的选版、三类最小记录、严重度与关闭规则见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)；v1 记录继续按原流程使用。
+v2 记录的选版、三类最小记录、严重度与关闭规则见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)；P2 独立确认排除该发现此前累积的全部提出者/重开者，顶层发现状态取最新分类，`closeout.project_docs` 记录并在合并闸门复核项目文档摘要；v1 记录继续按原流程使用。
 
 各命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，正文不重复。
 
@@ -46,7 +46,7 @@ python3 scripts/evidence.py run --repo /path/to/project --out /path/to/evidence/
 
 输出 `output.log`（完整 stdout / stderr 合并）与 `result.json`（原始 argv、cwd、HEAD、前后树、exit_code、持续时间、日志 hash）。包装器返回原命令状态；信号以 128+信号号返回，原负值保留在 JSON。命令无法启动时记录 127。输出写文件，不在终端实时回显；查看完整日志判断实际通过数。
 
-默认不经 shell，保持 v1 行为；需要管道时显式传 `bash -o pipefail -c 'your-check | tee your-log'`。v2 记录创建检查时用 `run --version 2`（与 `plan --version 2` 对应），会拒绝未启用 `pipefail` 的 shell 管道：覆盖选项簇、带参数长选项、`-c` 后选项、env/command/exec 包装、脚本与 shebang 脚本内管道、嵌套 shell/eval/点源脚本体，以及短路/子 shell/条件分支中未生效的 `set -o pipefail`；合法 case 分支、算术/正则 `|`、重定向 `>|`、引号/注释与复合命令中生效的 `set -o pipefail` 放行。v2 检查核验同样复验该约束，规则细节见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)。包装器无法挽回命令内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。
+默认不经 shell，保持 v1 行为；需要管道时显式传 `bash -o pipefail -c 'your-check | tee your-log'`。v2 记录创建检查时用 `run --version 2`（与 `plan --version 2` 对应），会拒绝未启用 `pipefail` 的 shell 管道：覆盖选项簇、带参数长选项、`-c` 后选项、env/command/exec 包装、脚本与 shebang 脚本内管道、嵌套 shell/eval/点源脚本体，以及短路/子 shell/条件分支中未生效的 `set -o pipefail`；合法 case 分支、算术/正则 `|`、重定向 `>|`、引号/注释与复合命令中生效的 `set -o pipefail` 放行；`command`/`builtin` 解包、here-doc 数据、数组赋值与全分支/循环生效的 pipefail 放行，未展开的 eval/嵌套 shell 变量体和 stdin/here-string shell 调用被拒。v2 检查核验同样复验该约束，规则细节见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)。包装器无法挽回命令内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。
 
 ## 组件执行记录
 
@@ -102,6 +102,6 @@ python3 scripts/evidence.py validate /path/to/evidence/task.json --repo /path/to
 
 ## 安装恢复
 
-`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)和文档；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
+`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)和文档（含根目录 `GLOSSARY.md` 术语权威）；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
 
 安装中断后直接重跑原安装命令，先恢复旧目录或采用已经切换好的完整目录，再验证本地改动。`--check` 始终只读，遇未完成事务报错。恢复后的用户改动仍拒绝覆盖；先备份、比较并显式迁移。stage 残留供检查与回退，工具不自动删掉用户资料；恢复逻辑同时接受旧版日志中的同级 `.previous-` 备份名与新版状态目录绝对路径。回退时用已知旧版本源重新安装，被替换目录正常转入状态目录备份。并发安装不支持；不要在客户端同时写安装目录时升级。恢复面向进程中断，不保证断电场景。

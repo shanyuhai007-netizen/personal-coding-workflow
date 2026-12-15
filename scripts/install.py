@@ -9,7 +9,7 @@ import shutil
 import tempfile
 
 FILES = (
-    'VERSION', 'SKILL.md', 'WORKFLOW.md', 'ADAPTERS.md', 'README.md',
+    'VERSION', 'SKILL.md', 'WORKFLOW.md', 'GLOSSARY.md', 'ADAPTERS.md', 'README.md',
     'PROJECT.template.md', 'TASK.template.md', 'RELEASE.template.md', 'ROUTING.md',
     'scripts/evidence.py', 'scripts/workflow.py', 'scripts/acceptance.py', 'scripts/workflow_rules.json',
     'scripts/zcode_hook.py', 'scripts/zcode_reading.py', 'docs/EXECUTION.md', 'docs/ZCODE.md', 'docs/TOOLS.md', 'docs/COMPONENTS.md', 'docs/BENCHMARK.md',

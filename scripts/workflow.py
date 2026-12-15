@@ -399,7 +399,16 @@ def findings_counts(report):
                               if isinstance(item, dict) and item.get('severity') == 'suggestion')}
 
 
-def v2_finding(reviewer_id, item):
+def collected_finding_reporters(task):
+    """Accumulated reporters/reopeners per finding id, used to exclude self-confirmation across rounds."""
+    collected = {}
+    for finding_id, entry in (task.get('findings') or {}).items():
+        if isinstance(entry, dict):
+            collected[finding_id] = finding_reporters(entry)
+    return collected
+
+
+def v2_finding(reviewer_id, item, prior_reporters=()):
     """Normalize one v2 finding; missing ids, severities or dispositions are refused, never ignored."""
     if not isinstance(item, dict):
         raise ValueError('Finding must be a JSON object')
@@ -436,10 +445,12 @@ def v2_finding(reviewer_id, item):
             confirmation_evidence = evidence
     owner = item.get('owner')
     disposition = item.get('disposition')
+    prior_keys = {reviewer_key(name) for name in prior_reporters if reviewer_key(name)}
     disposition_ok = (isinstance(owner, str) and owner.strip()
                       and isinstance(disposition, str) and disposition.strip()
                       and confirmed_by is not None
                       and reviewer_key(confirmed_by) != reviewer_key(reviewer_id)
+                      and reviewer_key(confirmed_by) not in prior_keys
                       and confirmation_evidence is not None)
     if severity in ('P0', 'P1', 'blocking'):
         blocking, kind = True, 'blocking'
@@ -455,7 +466,7 @@ def v2_finding(reviewer_id, item):
             'summary': summary if isinstance(summary, str) else ''}
 
 
-def validate_v2_report(report, reviewer_id):
+def validate_v2_report(report, reviewer_id, prior_reporters=None):
     """Require an explicit findings list and known severity on every entry; return findings and counts."""
     if not isinstance(report, dict):
         raise ValueError('Reviewer report must be a JSON object')
@@ -471,8 +482,11 @@ def validate_v2_report(report, reviewer_id):
         raise ValueError('Reviewer report findings must be a list')
     normalized = []
     seen = set()
+    prior_reporters = prior_reporters or {}
     for item in findings:
-        finding = v2_finding(reviewer_id, item)
+        raw_id = item.get('id') if isinstance(item, dict) else None
+        prior = prior_reporters.get(raw_id, ()) if isinstance(raw_id, str) else ()
+        finding = v2_finding(reviewer_id, item, prior)
         if finding['id'] in seen:
             raise ValueError('Duplicate finding id in one report: ' + finding['id'])
         seen.add(finding['id'])
@@ -576,8 +590,11 @@ def record_findings(task, stage, findings, report, reviewer_id):
                 entry['reopen_count'] = entry.get('reopen_count', 0) + 1
                 entry['reopened_at'] = time.time()
                 entry['reopened_by'] = reviewer_id
-            if item['blocking'] and not entry.get('blocking'):
+            if item['blocking']:
                 entry['blocking'] = True
+                entry['severity'] = item['severity']
+                entry['kind'] = item['kind']
+            elif not entry.get('blocking'):
                 entry['severity'] = item['severity']
                 entry['kind'] = item['kind']
             if item.get('summary'):
@@ -616,7 +633,7 @@ def verify_review(task, stage, receipt, parent):
     if report_reviewer != reviewer_id:
         raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
     if is_v2(task):
-        findings, counts = validate_v2_report(report, reviewer_id)
+        findings, counts = validate_v2_report(report, reviewer_id, collected_finding_reporters(task))
         review_key = {key: receipt['input_identity'].get(key)
                       for key in ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
                       if key in current}
@@ -1076,6 +1093,19 @@ def closeout_mapping_problems(repo, head, base, pr, ci_sha, ci_parent, require_r
     return problems
 
 
+def project_docs_fingerprint(repo):
+    """Digest of the repository Markdown project documentation baseline (outside .git)."""
+    root = Path(repo)
+    files = []
+    for path in sorted(root.rglob('*.md')):
+        if '.git' in path.parts or path.is_symlink() or not path.is_file():
+            continue
+        files.append({'path': str(path.relative_to(root)), 'sha256': ev.sha(path)})
+    payload = json.dumps(files, sort_keys=True, ensure_ascii=False).encode()
+    return {'scope': 'repository markdown files (*.md) outside .git', 'files': files,
+            'digest': hashlib.sha256(payload).hexdigest()}
+
+
 def closeout_record(task, args=None):
     """Closure record: final commit, acceptance summary, independent review evidence and finding status."""
     repo = task['repo']
@@ -1161,6 +1191,7 @@ def closeout_record(task, args=None):
                              'observations': [{'id': o['id'], 'status': o['status']}
                                               for o in acceptance.get('observations', [])]},
               'rules_hash': ev.sha(RULES), 'rules_version': read(RULES).get('version'),
+              'project_docs': project_docs_fingerprint(repo),
               'reviews': reviews, 'findings': findings, 'evidence': evidence,
               'attestation': 'caller-declared records checked for identity and hashes; semantic quality needs review'}
     if local_only:
@@ -1276,7 +1307,8 @@ def operate(args):
                 stage['last_review'] = {key: reviewed['input_identity'][key] for key in review_keys}
                 stage['last_review']['reviewer_id'] = reviewed['reviewer_id']
                 if is_v2(task):
-                    findings, counts = validate_v2_report(reviewed['review_report'], reviewed['reviewer_id'])
+                    findings, counts = validate_v2_report(reviewed['review_report'], reviewed['reviewer_id'],
+                                                          collected_finding_reporters(task))
                     record_findings(task, stage, findings, reviewed['review_report'], reviewed['reviewer_id'])
                     stage.setdefault('round_keys', []).append(review_round_key(reviewed))
                 else:
@@ -1656,8 +1688,15 @@ def active_host_dispatch_lock(lock_path):
         return None
     match = next((item for item in other.get('dispatches', [])
                   if isinstance(item, dict) and item.get('id') == data.get('dispatch_id')), None)
-    if not match or match.get('ended_at'):
+    if not match:
         return None
+    if match.get('ended_at'):
+        try:
+            ended = parse_dispatch_time(match.get('ended_at'), 'ended_at')
+        except ValueError:
+            return data  # Malformed end must not silently release the host lock.
+        if ended <= datetime.now(timezone.utc):
+            return None
     try:
         kind = dispatch_role_kind(str(match.get('role', '')))
     except ValueError:
@@ -1696,11 +1735,15 @@ def record_dispatch(args):
                 raise ValueError('Unknown dispatch id: ' + args.dispatch_id)
             if existing.get('ended_at'):
                 raise ValueError('Dispatch interval already closed')
-            ended_raw = args.ended_at.strip() if args.ended_at else now_iso()
+            if not args.ended_at or not args.ended_at.strip():
+                raise ValueError('Closing a dispatch needs --ended-at with --dispatch-id')
+            ended_raw = args.ended_at.strip()
             started = parse_dispatch_time(existing.get('started_at'), 'started_at')
             ended = parse_dispatch_time(ended_raw, 'ended_at')
             if ended < started:
                 raise ValueError('Dispatch ended_at cannot precede started_at')
+            if ended > datetime.now(timezone.utc):
+                raise ValueError('Dispatch ended_at cannot be in the future')
             existing['ended_at'] = ended_raw
             try:
                 kind = dispatch_role_kind(str(existing.get('role', '')))
@@ -1730,35 +1773,51 @@ def record_dispatch(args):
         started_raw = args.started_at.strip() if args.started_at else now_iso()
         started = parse_dispatch_time(started_raw, 'started_at')
         ended_raw = args.ended_at.strip() if args.ended_at else None
+        ended = None
         if ended_raw:
             ended = parse_dispatch_time(ended_raw, 'ended_at')
             if ended < started:
                 raise ValueError('Dispatch ended_at cannot precede started_at')
+            if ended > datetime.now(timezone.utc):
+                raise ValueError('Dispatch ended_at cannot be in the future')
         item = {'id': 'dispatch-' + str(len(dispatches) + 1), 'parent': parent, 'ticket': ticket,
                 'role': role, 'host': host, 'main_session': main_session, 'child_session': child_session,
                 'started_at': started_raw, 'ended_at': ended_raw,
                 'experiment_group': experiment_group, 'at': time.time()}
-        if kind == 'coding' and ended_raw is None:
-            active = []
+        if kind == 'coding':
             for existing in dispatches:
-                if existing.get('ended_at') or existing.get('host') != host:
+                if existing.get('host') != host:
                     continue
                 try:
                     existing_kind = dispatch_role_kind(str(existing.get('role', '')))
                 except ValueError:
                     existing_kind = 'coding'
-                if existing_kind == 'coding':
-                    active.append(existing)
-            if active:
-                raise ValueError('Active coding worker already owns host ' + host + ' (' + active[0]['id'] +
-                                 '); keep one active coding worker per 8GB host')
+                if existing_kind != 'coding':
+                    continue
+                try:
+                    existing_start = parse_dispatch_time(existing.get('started_at'), 'started_at')
+                except ValueError:
+                    existing_start = started
+                existing_end = None
+                if existing.get('ended_at'):
+                    try:
+                        existing_end = parse_dispatch_time(existing.get('ended_at'), 'ended_at')
+                    except ValueError:
+                        existing_end = None
+                overlaps = ((existing_end is None or started < existing_end)
+                            and (ended is None or existing_start < ended))
+                if overlaps:
+                    raise ValueError('Coding dispatch interval overlap with worker on host ' + host +
+                                     ' (' + str(existing.get('id')) +
+                                     '); keep one active coding worker per host')
+        if kind == 'coding' and ended_raw is None:
             lock_path = host_dispatch_lock_path(host)
             with locked(lock_path) as host_lock:
                 existing = active_host_dispatch_lock(host_lock)
                 if existing:
                     raise ValueError('Active coding worker already owns host ' + host + ' (' +
                                      str(existing.get('dispatch_id')) +
-                                     '); keep one active coding worker per 8GB host')
+                                     '); keep one active coding worker per host')
                 record_ref = str(Path(path).resolve())
                 save(host_lock, {'host': host, 'record': record_ref,
                                  'dispatch_id': item['id'], 'ticket': item['ticket'],
@@ -1887,6 +1946,8 @@ def dispatch_problems(task):
                 ended = parse_dispatch_time(item.get('ended_at'), 'ended_at')
                 if ended < started:
                     problems.append('dispatch ' + str(label) + ' ended_at precedes started_at')
+                if ended > datetime.now(timezone.utc):
+                    problems.append('dispatch ' + str(label) + ' ended_at is in the future')
         except ValueError as exc:
             problems.append('dispatch ' + str(label) + ': ' + str(exc))
     return problems
@@ -1945,6 +2006,8 @@ def merge_gate(args):
                     missing.append('closure tree differs from current code tree')
                 if closeout.get('rules_hash') != ev.sha(RULES):
                     missing.append('closure rules version changed')
+                if closeout.get('project_docs') != project_docs_fingerprint(task['repo']):
+                    missing.append('closure project documentation fingerprint differs from current project docs')
                 acceptance = task.get('acceptance') or {}
                 if (closeout.get('acceptance') or {}).get('digest') != digest(acceptance):
                     missing.append('closure acceptance differs from current acceptance')
@@ -1983,6 +2046,16 @@ def merge_gate(args):
         save(path, task)
         print('MERGE_ALLOWED commit ' + closeout['head'] + ' tree ' + closeout['tree'])
     return 0
+
+
+V2_FIELDS_HELP = (
+    'V2 persisted ledger fields: schema, version, base, parent, dispatches (role, host, sessions, '
+    'started_at/ended_at, experiment_group), closeout and closeout_history (commit/tree, PR/base/CI '
+    'mapping, acceptance digest/revision, rules_hash/rules_version, project_docs project documentation '
+    'digest/files, reviews/verdicts, findings, evidence), retrospectives, round_keys, and findings '
+    'with reports, first_seen, closure, closure_history, reviewer_ids, latest_reviewer_id, reopened_by; '
+    'severities P0/P1/P2/P3, kinds blocking/suggestion/conditional. Detailed semantics: docs/EXECUTION.md.'
+)
 
 
 def add_parsers(sub):
@@ -2045,9 +2118,11 @@ def add_parsers(sub):
     p.add_argument('--host', default='', help='Host identity; defaults to this host name')
     p.add_argument('--experiment-group', default='unset', help='Experiment group label recorded with the dispatch')
     p.add_argument('--started-at', default='', help='Ownership interval start; defaults to the current UTC time')
-    p.add_argument('--ended-at', default='', help='Ownership interval end; omit to leave the dispatch active')
+    p.add_argument('--ended-at', default='',
+                   help='Ownership interval end; required with --dispatch-id, cannot be in the future, '
+                        'omit when starting to leave the dispatch active')
     p.add_argument('--dispatch-id', default='',
-                   help='Existing dispatch id to close with ended_at instead of starting a new dispatch')
+                   help='Existing dispatch id to close together with --ended-at instead of starting a new dispatch')
     p = sub.add_parser('finding-close', help='Close a v2 finding with a fix commit, retest check and independent record')
     p.add_argument('record', help='Path to the v2 task.json ledger holding the finding')
     p.add_argument('--finding-id', required=True, help='Stable id of the finding to close')
@@ -2139,6 +2214,13 @@ def add_parsers(sub):
     p.add_argument('--review',
                    help='Independent reviewer report JSON binding the reviewed identity, reviewer id, '
                         'verdict and assessment')
+
+
+    for command_name in ('plan', 'stage-complete', 'finish', 'dispatch', 'finding-close',
+                         'retrospective', 'merge-gate', 'review-input', 'acceptance'):
+        target = sub.choices.get(command_name)
+        if target is not None:
+            target.epilog = V2_FIELDS_HELP
 
 
 def dispatch(args):

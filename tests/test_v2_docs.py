@@ -1,5 +1,7 @@
 """Documentation contracts for the v2 merge-gate review fixes."""
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -8,6 +10,8 @@ EXECUTION = (ROOT / 'docs/EXECUTION.md').read_text(encoding='utf-8')
 SPEC_PATH = ROOT / 'docs/SPEC.md'
 SPEC = SPEC_PATH.read_text(encoding='utf-8') if SPEC_PATH.is_file() else ''
 TOOLS = (ROOT / 'docs/TOOLS.md').read_text(encoding='utf-8')
+WORKFLOW = (ROOT / 'WORKFLOW.md').read_text(encoding='utf-8')
+GLOSSARY = (ROOT / 'GLOSSARY.md').read_text(encoding='utf-8') if (ROOT / 'GLOSSARY.md').is_file() else ''
 
 
 def flat(text):
@@ -55,6 +59,40 @@ class V2DocContractTests(unittest.TestCase):
                      '跨记录主机锁', '未知角色', '--local-only', '持久化完成', '嵌套 shell/eval/点源'):
             with self.subTest(term=term):
                 self.assertIn(term, flat(TOOLS))
+
+
+    def test_execution_documents_dispatch_time_rules_p2_exclusion_latest_finding_and_docs_digest(self):
+        section = flat(EXECUTION[EXECUTION.index('## v2 合并安全闸门'):])
+        for term in ('未来 ended_at', '重叠', '--dispatch-id` 与 `--ended-at', '累积', '提出者',
+                     '重开者', '最新分类', 'project documentation', '项目文档摘要'):
+            with self.subTest(term=term):
+                self.assertIn(term, section)
+        for term in ('未来 ended_at', '重叠', '累积', '项目文档摘要'):
+            with self.subTest(tools=term):
+                self.assertIn(term, flat(TOOLS))
+
+    def test_help_documents_persisted_v2_fields(self):
+        for command in ('stage-complete', 'finish', 'dispatch'):
+            with self.subTest(command=command):
+                result = subprocess.run([sys.executable, str(ROOT / 'scripts/evidence.py'), command, '--help'],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for term in ('round_keys', 'findings', 'first_seen', 'closure_history', 'P0', 'P2'):
+                    with self.subTest(command=command, term=term):
+                        self.assertIn(term, result.stdout)
+        self.assertIn('--help', EXECUTION)
+
+    def test_no_generic_product_docs_or_errors_hardcode_a_specific_host(self):
+        for path in (ROOT / 'WORKFLOW.md', ROOT / 'docs/EXECUTION.md', ROOT / 'docs/TOOLS.md',
+                     ROOT / 'scripts/workflow.py'):
+            text = path.read_text(encoding='utf-8')
+            with self.subTest(path=str(path.relative_to(ROOT))):
+                self.assertNotIn('tencent-vm', text)
+                self.assertNotIn('8GB', text)
+        self.assertIn('**会话**', GLOSSARY)
+        for term in ('父需求', '票', '派发', '会话', '修复轮'):
+            with self.subTest(glossary=term):
+                self.assertIn('**' + term + '**', GLOSSARY)
 
 
 if __name__ == '__main__':
