@@ -78,17 +78,13 @@ class PipefailMatrixTests(unittest.TestCase):
         for label, argv in refused:
             with self.subTest(case=label):
                 self.assert_refused(label, argv)
-        allowed = (
-            ('env-options-pipefail', ['env', '-u', 'FOO', '-uBAR', '--chdir=.', 'FOO=bar',
-                                      'bash', '-c', 'set -o pipefail; exit 7 | cat'], 7),
-            ('env-wrapper-pipefail', ['env', 'bash', '-c', 'set -o pipefail; exit 7 | cat'], 7),
-        )
-        for label, argv, expected in allowed:
-            with self.subTest(case=label):
-                self.assert_allowed(label, argv, expected)
-        # -S/--split-string semantics differ across env implementations (GNU vs uutils);
+        self.assert_allowed('env-wrapper-pipefail',
+                            ['env', 'bash', '-c', 'set -o pipefail; exit 7 | cat'], 7)
+        # Option/split-string semantics differ across env implementations (GNU, uutils, BSD);
         # the guard must accept the safe pipeline form regardless of host env behavior.
         for label, argv in (
+            ('env-options-pipefail', ['env', '-u', 'FOO', '-uBAR', '--chdir=.', 'FOO=bar',
+                                      'bash', '-c', 'set -o pipefail; exit 7 | cat']),
             ('env-iS-pipefail', ['env', '-iS', "bash -c 'set -o pipefail; exit 7 | cat'"]),
             ('env-split-pipefail', ['env', '--split-string=bash -c "set -o pipefail; exit 7 | cat"']),
         ):
