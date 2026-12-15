@@ -86,11 +86,11 @@ class V11DocContractTests(unittest.TestCase):
                        '保留成本后重做受影响轮', '单会话双轴不得作为合格样本'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, work)
-        for phrase in ('两个独立新会话串行、隔离盲审', '输出位置隔离', '双方交卷后才公开',
-                       '未验证隔离不得许可子会话', '保留成本后重做受影响轮'):
-            with self.subTest(adapter_phrase=phrase):
-                self.assertIn(phrase, adapters)
-        self.assertIn('未验证隔离不得许可子会话', flat(ZCODE))
+        self.assertIn('[WORKFLOW §5](WORKFLOW.md#5-验证评审与修复)', ADAPTERS)
+        self.assertIn('本节不重复', adapters)
+        self.assertNotIn('双方交卷后才公开', adapters)
+        self.assertIn('[WORKFLOW §5](../WORKFLOW.md#5-验证评审与修复)', ZCODE)
+        self.assertNotIn('未验证隔离不得许可子会话', flat(ZCODE))
         banned = ('支持子 Agent' + ' 时两轴分开使用新上下文', '支持子 Agent ' + '与 worktree 时',
                   '宿主' + '支持子 Agent', '顶层会话可派子 agent' + ' 时独立阶段按通用规则用新上下文执行')
         for path in sorted(ROOT.rglob('*.md')):
@@ -111,8 +111,10 @@ class V11DocContractTests(unittest.TestCase):
                        '不能声称硬截断或实时强制'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, work)
-        self.assertIn('最近 5 次中位数对比前 5 次', flat(CONTEXT))
-        self.assertIn('按阶段人工核对', flat(CONTEXT))
+        self.assertIn('[WORKFLOW §4](../WORKFLOW.md#派工模板)', CONTEXT)
+        self.assertIn('本节不重复', flat(CONTEXT))
+        self.assertNotIn('最近 5 次中位数对比前 5 次', flat(CONTEXT))
+        self.assertNotIn('按阶段人工核对', flat(CONTEXT))
         old_terms = ('100' + ' 请求', '120' + 'k', '单次输入' + ' 120')
         for path in sorted(ROOT.rglob('*.md')):
             if '.git' in path.parts or '__pycache__' in path.parts:
@@ -126,6 +128,14 @@ class V11DocContractTests(unittest.TestCase):
         rules = json.loads((ROOT / 'scripts/workflow_rules.json').read_text())
         self.assertEqual(rules['max_review_rounds'], 3)
         self.assertIn('沿用现有每轴最多三轮', flat(WORKFLOW))
+
+    def test_rules_have_single_authoritative_location(self):
+        self.assertIn('以仓库根目录 `GLOSSARY.md` 为唯一权威', flat(WORKFLOW))
+        self.assertNotIn('父需求是有独立用户验收的交付目标', flat(WORKFLOW))
+        if GLOSSARY_PATH.is_file():
+            self.assertIn('有独立用户验收的交付目标', flat(GLOSSARY))
+        self.assertIn('以仓库根目录 `GLOSSARY.md` 和 [WORKFLOW §4](../WORKFLOW.md#派工模板) 为唯一权威',
+                      flat(CONTEXT))
 
     def test_internal_links_and_referenced_scripts_resolve(self):
         documents = [path for path in (ROOT / 'WORKFLOW.md', ROOT / 'ADAPTERS.md', GLOSSARY_PATH,

@@ -258,8 +258,120 @@ def _extract_backticks(text, start):
     return ''.join(out), len(text)
 
 
+def _extract_arithmetic(text, start):
+    """Return arithmetic body and end index for a `((...))` or `$((...))` opening."""
+    depth = 0
+    index = start
+    out = []
+    single = double = False
+    while index < len(text):
+        char = text[index]
+        if single:
+            out.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if double:
+            out.append(char)
+            if char == '\\' and index + 1 < len(text):
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                double = False
+            index += 1
+            continue
+        if char == "'":
+            single = True
+            out.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = True
+            out.append(char)
+            index += 1
+            continue
+        if char == '\\' and index + 1 < len(text):
+            out.append(char)
+            out.append(text[index + 1])
+            index += 2
+            continue
+        if char == '(':
+            depth += 1
+            out.append(char)
+            index += 1
+            continue
+        if char == ')':
+            if depth == 0 and index + 1 < len(text) and text[index + 1] == ')':
+                return ''.join(out), index + 2
+            if depth > 0:
+                depth -= 1
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return ''.join(out), len(text)
+
+
+def _extract_brace(text, start):
+    depth = 1
+    index = start
+    out = []
+    single = double = False
+    while index < len(text):
+        char = text[index]
+        if single:
+            out.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if double:
+            out.append(char)
+            if char == '\\' and index + 1 < len(text):
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                double = False
+            index += 1
+            continue
+        if char == "'":
+            single = True
+            out.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = True
+            out.append(char)
+            index += 1
+            continue
+        if char == '\\' and index + 1 < len(text):
+            out.append(char)
+            out.append(text[index + 1])
+            index += 2
+            continue
+        if char == '{':
+            depth += 1
+            out.append(char)
+            index += 1
+            continue
+        if char == '}':
+            depth -= 1
+            if depth == 0:
+                return ''.join(out), index + 1
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return ''.join(out), len(text)
+
+
 def _shell_tokens(text):
-    """Quote/comment-aware word and operator tokens with nested command substitutions."""
+    """Quote/comment-aware word, redirection and operator tokens with nested command substitutions."""
     tokens = []
     word = []
     nested = []
@@ -290,41 +402,6 @@ def _shell_tokens(text):
             while index < length and text[index] != '\n':
                 index += 1
             continue
-        if char == '|':
-            flush()
-            if index + 1 < length and text[index + 1] == '|':
-                tokens.append(('op', '||'))
-                index += 2
-            elif index + 1 < length and text[index + 1] == '&':
-                tokens.append(('op', '|&'))
-                index += 2
-            else:
-                tokens.append(('op', '|'))
-                index += 1
-            continue
-        if char == '&':
-            flush()
-            if index + 1 < length and text[index + 1] == '&':
-                tokens.append(('op', '&&'))
-                index += 2
-            else:
-                tokens.append(('op', '&'))
-                index += 1
-            continue
-        if char == ';':
-            flush()
-            if index + 1 < length and text[index + 1] == ';':
-                tokens.append(('op', ';;'))
-                index += 2
-            else:
-                tokens.append(('op', ';'))
-                index += 1
-            continue
-        if char in '()':
-            flush()
-            tokens.append(('op', char))
-            index += 1
-            continue
         if char == "'":
             in_word = True
             index += 1
@@ -344,13 +421,26 @@ def _shell_tokens(text):
                     index += 1
                     break
                 if current == '\\' and index + 1 < length:
+                    if text[index + 1] == '\n':
+                        index += 2
+                        continue
                     word.append(text[index + 1])
                     index += 2
                     continue
                 if current == '$' and index + 1 < length and text[index + 1] == '(':
+                    if index + 2 < length and text[index + 2] == '(':
+                        inner, end = _extract_arithmetic(text, index + 3)
+                        word.append(text[index:end])
+                        index = end
+                        continue
                     inner, end = _extract_group(text, index + 2)
                     word.append(text[index:end])
                     nested.append(inner)
+                    index = end
+                    continue
+                if current == '$' and index + 1 < length and text[index + 1] == '{':
+                    inner, end = _extract_brace(text, index + 2)
+                    word.append(text[index:end])
                     index = end
                     continue
                 if current == '`':
@@ -363,26 +453,135 @@ def _shell_tokens(text):
                 index += 1
             continue
         if char == '\\':
-            in_word = True
             if index + 1 < length:
+                if text[index + 1] == '\n':
+                    index += 2
+                    continue
+                in_word = True
                 word.append(text[index + 1])
                 index += 2
             else:
                 index += 1
             continue
-        if char == '$' and index + 1 < length and text[index + 1] == '(':
-            in_word = True
-            inner, end = _extract_group(text, index + 2)
-            word.append(text[index:end])
-            nested.append(inner)
-            index = end
-            continue
+        if char == '$' and index + 1 < length:
+            if text[index + 1] == '(':
+                if index + 2 < length and text[index + 2] == '(':
+                    inner, end = _extract_arithmetic(text, index + 3)
+                    in_word = True
+                    word.append(text[index:end])
+                    index = end
+                    continue
+                inner, end = _extract_group(text, index + 2)
+                in_word = True
+                word.append(text[index:end])
+                nested.append(inner)
+                index = end
+                continue
+            if text[index + 1] == '{':
+                inner, end = _extract_brace(text, index + 2)
+                in_word = True
+                word.append(text[index:end])
+                index = end
+                continue
+            if text[index + 1] == "'":
+                in_word = True
+                start = index
+                index += 2
+                while index < length:
+                    if text[index] == '\\' and index + 1 < length:
+                        index += 2
+                        continue
+                    if text[index] == "'":
+                        index += 1
+                        break
+                    index += 1
+                word.append(text[start:index])
+                continue
         if char == '`':
             in_word = True
             inner, end = _extract_backticks(text, index + 1)
             word.append(text[index:end])
             nested.append(inner)
             index = end
+            continue
+        if char in '<>' and index + 1 < length and text[index + 1] == '(':
+            inner, end = _extract_group(text, index + 2)
+            in_word = True
+            word.append(text[index:end])
+            nested.append(inner)
+            index = end
+            continue
+        if char == '&' and index + 1 < length and text[index + 1] == '>':
+            if word and ''.join(word).isdigit():
+                word = []
+                nested = []
+                in_word = False
+            flush()
+            op = '&>>' if text.startswith('&>>', index) else '&>'
+            tokens.append(('redir', op))
+            index += len(op)
+            continue
+        if char in '<>':
+            if word and ''.join(word).isdigit():
+                word = []
+                nested = []
+                in_word = False
+            flush()
+            op = None
+            for candidate in ('<<<', '<<', '<>', '>>', '>&', '<&', '>|', '>', '<'):
+                if text.startswith(candidate, index):
+                    op = candidate
+                    break
+            tokens.append(('redir', op))
+            index += len(op)
+            continue
+        if char == '|':
+            flush()
+            if text.startswith('||', index):
+                tokens.append(('op', '||'))
+                index += 2
+            elif text.startswith('|&', index):
+                tokens.append(('op', '|&'))
+                index += 2
+            else:
+                tokens.append(('op', '|'))
+                index += 1
+            continue
+        if char == '&':
+            flush()
+            if text.startswith('&&', index):
+                tokens.append(('op', '&&'))
+                index += 2
+            else:
+                tokens.append(('op', '&'))
+                index += 1
+            continue
+        if char == ';':
+            flush()
+            if text.startswith(';;&', index):
+                tokens.append(('op', ';;&'))
+                index += 3
+            elif text.startswith(';;', index):
+                tokens.append(('op', ';;'))
+                index += 2
+            elif text.startswith(';&', index):
+                tokens.append(('op', ';&'))
+                index += 2
+            else:
+                tokens.append(('op', ';'))
+                index += 1
+            continue
+        if char == '(' and index + 1 < length and text[index + 1] == '(':
+            flush()
+            inner, end = _extract_arithmetic(text, index + 2)
+            in_word = True
+            word.append(text[index:end])
+            index = end
+            continue
+        if char in '()':
+            flush()
+            tokens.append(('op', char))
+            index += 1
             continue
         in_word = True
         word.append(char)
@@ -424,37 +623,543 @@ def _set_enables_pipefail(args):
     return result
 
 
-def _shell_pipeline_unsafe(text, initial_pipefail=False):
-    """True when the shell text runs a real pipeline while pipefail is off."""
-    pipefail = initial_pipefail
-    tokens = _shell_tokens(text)
-    buffer = []
+SHELL_LONG_FLAGS = {
+    '--debug', '--debugger', '--dump-po-strings', '--dump-strings', '--help', '--login',
+    '--noediting', '--noprofile', '--norc', '--posix', '--pretty-print', '--restricted',
+    '--verbose', '--version', '--no-globalrcs', '--no-rcs',
+}
+SHELL_LONG_WITH_ARG = {'--rcfile', '--init-file', '--init_file', '--emulate'}
+SHELL_DEPTH_LIMIT = 12
 
-    def apply_set(words):
-        nonlocal pipefail
-        if words and words[0] == 'set':
-            enabled = _set_enables_pipefail(words[1:])
+
+def _shell_parse(args):
+    """Parse shell options and return (pipefail, -c command, script path)."""
+    pipefail = False
+    command = None
+    script = None
+    saw_command = False
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == '--':
+            index += 1
+            if index < len(args):
+                if saw_command:
+                    command = args[index]
+                else:
+                    script = args[index]
+            break
+        if item.startswith('-') and item != '-' and not item.startswith('--'):
+            cluster = item[1:]
+            position = 0
+            while position < len(cluster):
+                letter = cluster[position]
+                if letter == 'c':
+                    saw_command = True
+                    position += 1
+                    continue
+                if letter == 'o':
+                    rest = cluster[position + 1:]
+                    if rest:
+                        if rest == 'pipefail':
+                            pipefail = True
+                        position = len(cluster)
+                    else:
+                        if index + 1 >= len(args):
+                            raise ValueError('Shell -o option needs an argument for pipefail guard')
+                        index += 1
+                        if args[index] == 'pipefail':
+                            pipefail = True
+                        position += 1
+                    continue
+                if letter == 'O':
+                    rest = cluster[position + 1:]
+                    if rest:
+                        position = len(cluster)
+                    else:
+                        if index + 1 >= len(args):
+                            raise ValueError('Shell -O option needs an argument for pipefail guard')
+                        index += 1
+                        position += 1
+                    continue
+                position += 1
+            index += 1
+            continue
+        if item.startswith('+') and len(item) > 1:
+            cluster = item[1:]
+            position = 0
+            while position < len(cluster):
+                letter = cluster[position]
+                if letter == 'o':
+                    rest = cluster[position + 1:]
+                    if rest:
+                        if rest == 'pipefail':
+                            pipefail = False
+                        position = len(cluster)
+                    else:
+                        if index + 1 < len(args):
+                            index += 1
+                            if args[index] == 'pipefail':
+                                pipefail = False
+                        position += 1
+                    continue
+                if letter == 'O':
+                    rest = cluster[position + 1:]
+                    if rest:
+                        position = len(cluster)
+                    else:
+                        if index + 1 < len(args):
+                            index += 1
+                        position += 1
+                    continue
+                position += 1
+            index += 1
+            continue
+        if item.startswith('--'):
+            name, separator, _ = item.partition('=')
+            if name in SHELL_LONG_WITH_ARG:
+                if separator:
+                    index += 1
+                    continue
+                if index + 1 >= len(args):
+                    raise ValueError('Shell long option ' + name + ' needs an argument for pipefail guard')
+                index += 2
+                continue
+            if name in SHELL_LONG_FLAGS:
+                index += 1
+                continue
+            raise ValueError('Unsupported shell long option for pipefail guard: ' + item)
+        if saw_command:
+            command = item
+        else:
+            script = item
+        break
+    return pipefail, command, script
+
+
+class _ShellAnalyzer:
+    """Conservative static shell analyzer: reject real pipelines that can run without pipefail."""
+
+    SEPARATORS = {';', '\n', '&', '&&', '||', '|', '|&', ')', ';;', ';&', ';;&'}
+
+    def __init__(self, tokens, base, initial_pipefail=False, depth=0):
+        self.tokens = tokens
+        self.base = Path(base)
+        self.position = 0
+        self.unsafe = False
+        self.depth = depth
+
+    def peek(self, offset=0):
+        position = self.position + offset
+        return self.tokens[position] if 0 <= position < len(self.tokens) else None
+
+    def is_word(self, value):
+        token = self.peek()
+        return token is not None and token[0] == 'word' and token[1] == value
+
+    def analyze(self, initial_pipefail):
+        state, _ = self.parse_list(bool(initial_pipefail))
+        return self.unsafe, state
+
+    def analyze_nested_in_word(self, token, state):
+        if token[0] != 'word':
+            return
+        for inner in token[2]:
+            self.check_text(inner, state)
+
+    def check_text(self, text, initial_pipefail):
+        if self.depth >= SHELL_DEPTH_LIMIT:
+            self.unsafe = True
+            return initial_pipefail
+        nested = _ShellAnalyzer(_shell_tokens(text), self.base, initial_pipefail, self.depth + 1)
+        try:
+            unsafe, final_state = nested.analyze(initial_pipefail)
+        except ValueError:
+            self.unsafe = True
+            return initial_pipefail
+        if unsafe:
+            self.unsafe = True
+        return final_state
+
+    def parse_list(self, state, stop_words=frozenset(), stop_ops=frozenset()):
+        last_outcome = None
+        while True:
+            while self.peek() is not None and self.peek()[0] == 'op' and self.peek()[1] in (';', '\n'):
+                self.position += 1
+            token = self.peek()
+            if token is None:
+                return state, last_outcome
+            if token[0] == 'op' and token[1] in stop_ops:
+                return state, last_outcome
+            if token[0] == 'word' and token[1] in stop_words:
+                return state, last_outcome
+            entry_state = state
+            state, last_outcome = self.parse_and_or(state, stop_words, stop_ops)
+            token = self.peek()
+            if token is not None and token[0] == 'op' and token[1] == '&':
+                self.position += 1
+                state = entry_state
+                continue
+            if token is not None and token[0] == 'op' and token[1] in (';', '\n'):
+                self.position += 1
+                continue
+            if token is not None and token[0] == 'op' and token[1] in stop_ops:
+                return state, last_outcome
+            if token is not None and token[0] == 'word' and token[1] in stop_words:
+                return state, last_outcome
+            return state, last_outcome
+
+    def parse_and_or(self, state, stop_words, stop_ops):
+        state, outcome = self.parse_pipeline(state, stop_words, stop_ops)
+        while True:
+            token = self.peek()
+            if token is None or token[0] != 'op' or token[1] not in ('&&', '||'):
+                return state, outcome
+            operator = token[1]
+            self.position += 1
+            left_state = state
+            right_state, right_outcome = self.parse_pipeline(left_state, stop_words, stop_ops)
+            if operator == '&&':
+                if outcome == 'failure':
+                    state = left_state
+                    outcome = 'failure'
+                elif outcome == 'success':
+                    state = right_state
+                    outcome = right_outcome
+                else:
+                    state = left_state and right_state
+                    outcome = 'unknown'
+            else:
+                if outcome == 'success':
+                    state = left_state
+                    outcome = 'success'
+                elif outcome == 'failure':
+                    state = right_state
+                    outcome = right_outcome
+                else:
+                    state = left_state and right_state
+                    outcome = 'unknown'
+
+    def parse_pipeline(self, state, stop_words, stop_ops):
+        negate = False
+        while self.is_word('!') or self.is_word('time'):
+            if self.is_word('!'):
+                negate = not negate
+            self.position += 1
+            if self.is_word('-p'):
+                self.position += 1
+        entry_state = state
+        state, outcome = self.parse_command(state, stop_words, stop_ops)
+        pipes = 0
+        while True:
+            token = self.peek()
+            if token is None or token[0] != 'op' or token[1] not in ('|', '|&'):
+                break
+            pipes += 1
+            self.position += 1
+            if not entry_state:
+                self.unsafe = True
+            self.parse_command(entry_state, stop_words, stop_ops)
+        if pipes:
+            state = entry_state
+            outcome = outcome if entry_state else 'unknown'
+            if not entry_state:
+                outcome = 'unknown'
+        if negate:
+            outcome = {'success': 'failure', 'failure': 'success'}.get(outcome, 'unknown')
+        return state, outcome
+
+    def parse_command(self, state, stop_words, stop_ops):
+        token = self.peek()
+        if token is None:
+            return state, 'success'
+        if token[0] == 'op':
+            if token[1] == '(':
+                self.position += 1
+                inner_state, inner_outcome = self.parse_list(state, stop_ops={')'})
+                if self.peek() is not None and self.peek() == ('op', ')'):
+                    self.position += 1
+                return state, inner_outcome
+            return state, 'success'
+        if token[0] == 'redir':
+            return self.parse_simple(state, stop_words, stop_ops)
+        name = token[1]
+        if name == 'if':
+            return self.parse_if(state)
+        if name == 'case':
+            return self.parse_case(state)
+        if name in ('while', 'until'):
+            return self.parse_while(state, name)
+        if name in ('for', 'select'):
+            return self.parse_for(state)
+        if name == '{':
+            self.position += 1
+            inner_state, inner_outcome = self.parse_list(state, stop_words={'}'})
+            if self.is_word('}'):
+                self.position += 1
+            return inner_state, inner_outcome
+        if name == 'function':
+            self.position += 1
+            if self.peek() is not None and self.peek()[0] == 'word':
+                self.position += 1
+            if self.peek() == ('op', '(') and self.peek(1) == ('op', ')'):
+                self.position += 2
+            if self.peek() is not None:
+                self.parse_command(state, stop_words, stop_ops)
+            return state, 'success'
+        if name == '[[':
+            self.position += 1
+            while self.peek() is not None and not self.is_word(']]'):
+                current = self.peek()
+                if current[0] == 'word':
+                    self.analyze_nested_in_word(current, state)
+                self.position += 1
+            if self.is_word(']]'):
+                self.position += 1
+            return state, 'unknown'
+        if (token[0] == 'word' and self.peek(1) == ('op', '(')
+                and self.peek(2) == ('op', ')')):
+            self.position += 3
+            if self.peek() is not None:
+                self.parse_command(state, stop_words, stop_ops)
+            return state, 'success'
+        return self.parse_simple(state, stop_words, stop_ops)
+
+    def parse_if(self, state):
+        self.position += 1
+        cond_state, cond_outcome = self.parse_list(state, stop_words={'then'})
+        if self.is_word('then'):
+            self.position += 1
+        then_state, _ = self.parse_list(cond_state, stop_words={'elif', 'else', 'fi'})
+        definite = then_state if cond_outcome == 'success' else None
+        possible = [cond_state] if cond_outcome == 'unknown' else []
+        if cond_outcome == 'unknown':
+            possible.append(then_state)
+        while self.is_word('elif'):
+            self.position += 1
+            elif_cond_state, elif_outcome = self.parse_list(cond_state, stop_words={'then'})
+            if self.is_word('then'):
+                self.position += 1
+            elif_state, _ = self.parse_list(elif_cond_state, stop_words={'elif', 'else', 'fi'})
+            if definite is None and elif_outcome == 'success' and not possible:
+                definite = elif_state
+            elif definite is None and elif_outcome != 'failure':
+                possible.append(elif_state)
+        if self.is_word('else'):
+            self.position += 1
+            else_state, _ = self.parse_list(cond_state, stop_words={'fi'})
+            if definite is None:
+                if possible:
+                    possible.append(else_state)
+                else:
+                    definite = else_state
+        if self.is_word('fi'):
+            self.position += 1
+        if definite is not None:
+            return definite, 'unknown'
+        if possible:
+            result = possible[0]
+            for candidate in possible[1:]:
+                result = result and candidate
+            return result, 'unknown'
+        return cond_state, 'unknown'
+
+    def parse_case(self, state):
+        self.position += 1
+        while self.peek() is not None and not self.is_word('in'):
+            token = self.peek()
+            if token[0] == 'word':
+                self.analyze_nested_in_word(token, state)
+            self.position += 1
+        if self.is_word('in'):
+            self.position += 1
+        entry_state = state
+        branch_states = []
+        while True:
+            while self.peek() is not None and self.peek() == ('op', '\n'):
+                self.position += 1
+            token = self.peek()
+            if token is None:
+                break
+            if self.is_word('esac'):
+                self.position += 1
+                break
+            while self.peek() is not None:
+                token = self.peek()
+                if token == ('op', ')'):
+                    self.position += 1
+                    break
+                if self.is_word('esac'):
+                    break
+                if token[0] == 'word':
+                    self.analyze_nested_in_word(token, entry_state)
+                self.position += 1
+            body_state, _ = self.parse_list(entry_state, stop_words={'esac'},
+                                            stop_ops={';;', ';&', ';;&'})
+            branch_states.append(body_state)
+            token = self.peek()
+            if token is not None and token[0] == 'op' and token[1] in (';;', ';&', ';;&'):
+                self.position += 1
+                continue
+            if self.is_word('esac'):
+                self.position += 1
+                break
+            if token is None:
+                break
+            break
+        result = entry_state
+        for candidate in branch_states:
+            result = result and candidate
+        return result, 'unknown'
+
+    def parse_while(self, state, keyword):
+        self.position += 1
+        cond_state, cond_outcome = self.parse_list(state, stop_words={'do'})
+        if self.is_word('do'):
+            self.position += 1
+        body_state, _ = self.parse_list(cond_state, stop_words={'done'})
+        if self.is_word('done'):
+            self.position += 1
+        if keyword == 'while':
+            if cond_outcome == 'failure':
+                return cond_state, 'unknown'
+            if cond_outcome == 'success':
+                return body_state, 'unknown'
+            return cond_state and body_state, 'unknown'
+        if cond_outcome == 'success':
+            return cond_state, 'unknown'
+        if cond_outcome == 'failure':
+            return body_state, 'unknown'
+        return cond_state and body_state, 'unknown'
+
+    def parse_for(self, state):
+        self.position += 1
+        while self.peek() is not None and not self.is_word('do'):
+            token = self.peek()
+            if token[0] == 'word':
+                self.analyze_nested_in_word(token, state)
+            self.position += 1
+        if self.is_word('do'):
+            self.position += 1
+        body_state, _ = self.parse_list(state, stop_words={'done'})
+        if self.is_word('done'):
+            self.position += 1
+        return state and body_state, 'unknown'
+
+    def parse_simple(self, state, stop_words, stop_ops):
+        args = []
+        while True:
+            token = self.peek()
+            if token is None:
+                break
+            kind = token[0]
+            if kind == 'redir':
+                self.position += 1
+                target = self.peek()
+                if target is not None and target[0] in ('word',):
+                    self.analyze_nested_in_word(target, state)
+                    self.position += 1
+                elif target is not None and target[0] == 'redir':
+                    self.position += 1
+                continue
+            if kind == 'op' and token[1] in self.SEPARATORS:
+                break
+            if kind == 'word':
+                if not args and token[1] in stop_words:
+                    break
+                self.analyze_nested_in_word(token, state)
+                args.append(token[1])
+                self.position += 1
+                continue
+            if kind == 'op' and token[1] == '(':
+                break
+            break
+        while args and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', args[0]):
+            args.pop(0)
+        if not args:
+            return state, 'success'
+        command = args[0]
+        if command in ('true', ':'):
+            return state, 'success'
+        if command == 'false':
+            return state, 'failure'
+        if command == 'set':
+            enabled = _set_enables_pipefail(args[1:])
             if enabled is not None:
-                pipefail = enabled
+                state = enabled
+            return state, 'success'
+        if command in ('.', 'source'):
+            if len(args) < 2:
+                return state, 'success'
+            path_text = args[1]
+            if '$' in path_text or '`' in path_text:
+                self.unsafe = True
+                return state, 'unknown'
+            path = Path(path_text)
+            if not path.is_absolute():
+                path = self.base / path
+            try:
+                content = path.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                self.unsafe = True
+                return state, 'unknown'
+            final_state = self.check_text(content, state)
+            return final_state, 'unknown'
+        if command == 'eval':
+            joined = ' '.join(args[1:])
+            if not joined.strip():
+                return state, 'success'
+            final_state = self.check_text(joined, state)
+            return final_state, 'unknown'
+        unwrapped = _unwrap_command(args)
+        if unwrapped:
+            first = Path(unwrapped[0]).name
+            shell_args = None
+            if first in SHELLS:
+                shell_args = unwrapped[1:]
+            else:
+                candidate = Path(unwrapped[0])
+                if not candidate.is_absolute():
+                    candidate = self.base / candidate
+                if candidate.is_file():
+                    shell_args = _shebang_shell_args(candidate)
+            if shell_args is not None:
+                try:
+                    nested_pipefail, nested_command, nested_script = _shell_parse(
+                        [str(item) for item in shell_args])
+                except ValueError:
+                    self.unsafe = True
+                    return state, 'unknown'
+                if nested_command is not None:
+                    self.check_text(nested_command, nested_pipefail)
+                elif nested_script is not None:
+                    if '$' in str(nested_script) or '`' in str(nested_script):
+                        self.unsafe = True
+                    else:
+                        script_path = Path(str(nested_script))
+                        if not script_path.is_absolute():
+                            script_path = self.base / script_path
+                        try:
+                            content = script_path.read_text(encoding='utf-8', errors='replace')
+                        except OSError:
+                            content = None
+                        if content is not None:
+                            self.check_text(content, nested_pipefail)
+                return state, 'unknown'
+        return state, 'unknown'
 
-    for token in tokens:
-        if token[0] == 'word':
-            for inner in token[2]:
-                if _shell_pipeline_unsafe(inner, pipefail):
-                    return True
-            buffer.append(token[1])
-            continue
-        operator = token[1]
-        if operator in ('|', '|&'):
-            # A `set` inside one pipeline stage (subshell) does not enable the outer pipeline.
-            if not pipefail:
-                return True
-            buffer = []
-            continue
-        apply_set(buffer)
-        buffer = []
-    apply_set(buffer)
-    return False
+
+def _shell_pipeline_unsafe(text, initial_pipefail=False, base=None):
+    """True when the shell text runs a real pipeline while pipefail is off."""
+    if base is None:
+        base = Path.cwd()
+    tokens = _shell_tokens(text)
+    analyzer = _ShellAnalyzer(tokens, base, bool(initial_pipefail), 0)
+    try:
+        unsafe, _ = analyzer.analyze(initial_pipefail)
+    except ValueError:
+        return True
+    return unsafe
 
 
 def _shebang_shell_args(path):
@@ -501,11 +1206,14 @@ def shell_pipeline_problem(argv, base=None):
     shell_args = _shell_invocation(argv, base)
     if shell_args is None:
         return None
-    pipefail, command, script = _shell_parse([str(item) for item in shell_args])
+    try:
+        pipefail, command, script = _shell_parse([str(item) for item in shell_args])
+    except ValueError as exc:
+        return str(exc)
     message = ('Shell pipeline without pipefail can swallow a failing exit code: '
                'use bash -o pipefail -c ...')
     if command is not None:
-        if _shell_pipeline_unsafe(command, pipefail):
+        if _shell_pipeline_unsafe(command, pipefail, base):
             return message
         return None
     if script is not None:
@@ -516,7 +1224,7 @@ def shell_pipeline_problem(argv, base=None):
             text = script_path.read_text(encoding='utf-8', errors='replace')
         except OSError:
             return None
-        if _shell_pipeline_unsafe(text, pipefail):
+        if _shell_pipeline_unsafe(text, pipefail, base):
             return message
     return None
 

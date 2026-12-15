@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/evidence.py'
@@ -147,8 +148,6 @@ class MergeGateTests(unittest.TestCase):
                     review_path.write_text(json.dumps(report))
                 args += ['--review', review_path]
         result = self.cli(*args)
-        if options.get('expect_receipt_failure'):
-            return None, result
         self.assertEqual(result.returncode, 0, result.stderr)
         return out, result
 
@@ -177,6 +176,13 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(spec.returncode, 0, spec.stderr)
         close = self.complete('close')
         self.assertEqual(close.returncode, 0, close.stderr)
+
+    def finish_ok(self, *extra, base=None, head=None):
+        state = self.state()
+        base_value = base or state.get('base') or self.git('rev-parse', 'HEAD')
+        head_value = head or self.git('rev-parse', 'HEAD')
+        return self.cli('finish', self.record, '--pr', '11', '--base', base_value,
+                        '--ci-sha', head_value, *extra)
 
     def commit(self, name='change.txt', text='change\n'):
         (self.repo / name).write_text(text)
@@ -232,7 +238,7 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(closed.returncode, 0, closed.stderr)
         self.assertEqual(self.state()['dispatches'][0]['ended_at'], '2026-12-15T12:00:00Z')
         self.pass_all_reviews()
-        finish = self.cli('finish', self.record)
+        finish = self.finish_ok()
         self.assertEqual(finish.returncode, 0, finish.stderr)
         self.assertIn('VERIFIED', finish.stdout)
         head = self.git('rev-parse', 'HEAD')
@@ -385,7 +391,7 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(finding['status'], 'closed')
         self.assertEqual(finding['closure']['reviewer_id'], 'reviewer-c')
         self.assertEqual(finding['closure']['fix_commit'], head)
-        finish = self.cli('finish', self.record)
+        finish = self.finish_ok()
         self.assertEqual(finish.returncode, 0, finish.stderr)
         self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
 
@@ -426,7 +432,7 @@ class MergeGateTests(unittest.TestCase):
     def test_v2_post_review_commit_revokes_pass_and_blocks_merge(self):
         self.review_task()
         self.pass_all_reviews()
-        self.assertEqual(self.cli('finish', self.record).returncode, 0)
+        self.assertEqual(self.finish_ok().returncode, 0)
         self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
         self.git('commit', '--allow-empty', '-qm', 'empty post-review commit')
         gate = self.cli('merge-gate', self.record)
@@ -476,7 +482,7 @@ class MergeGateTests(unittest.TestCase):
     def test_v2_rule_source_change_invalidates_old_closure(self):
         self.review_task()
         self.pass_all_reviews()
-        self.assertEqual(self.cli('finish', self.record).returncode, 0)
+        self.assertEqual(self.finish_ok().returncode, 0)
         self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
         self.script = self.copied_scripts(lambda rules: rules.update(max_review_rounds=4))
         for command in (('merge-gate', self.record), ('finish', self.record),
@@ -583,7 +589,7 @@ class MergeGateTests(unittest.TestCase):
         closed = self.cli('finding-close', self.record, '--finding-id', 'F1', '--fix-commit', fix_head,
                           '--retest', retest1, '--reviewer-id', 'reviewer-c', '--evidence', closure1)
         self.assertEqual(closed.returncode, 0, closed.stderr)
-        self.assertEqual(self.cli('finish', self.record).returncode, 0)
+        self.assertEqual(self.finish_ok().returncode, 0)
         self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
         original_record = self.record.read_text()
         tampered = json.loads(original_record)
@@ -614,7 +620,7 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(len(finding['closure_history']), 1)
         self.assertEqual(finding['closure_history'][0]['retest']['path'], str(retest1.resolve()))
         self.assertEqual(finding['closure']['retest']['path'], str(retest2.resolve()))
-        finish = self.cli('finish', self.record)
+        finish = self.finish_ok()
         self.assertEqual(finish.returncode, 0, finish.stderr)
         self.assertEqual(self.state()['closeout']['head'], later_head)
         gate = self.cli('merge-gate', self.record)
@@ -662,7 +668,7 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(refresh.returncode, 0, refresh.stderr)
         state = self.state()
         self.assertEqual(len(state['findings']['F1']['closure_history']), 1)
-        finish = self.cli('finish', self.record)
+        finish = self.finish_ok()
         self.assertEqual(finish.returncode, 0, finish.stderr)
         gate = self.cli('merge-gate', self.record)
         self.assertEqual(gate.returncode, 0, gate.stderr)
@@ -863,7 +869,7 @@ class MergeGateTests(unittest.TestCase):
                           '--ended-at', '2026-12-15T12:00:00Z')
         self.assertEqual(closed.returncode, 0, closed.stderr)
         self.pass_all_reviews()
-        self.assertEqual(self.cli('finish', self.record).returncode, 0)
+        self.assertEqual(self.finish_ok().returncode, 0)
         retro_report = self.root / 'retro.json'
         retro_report.write_text(json.dumps({'confirmed_fixed_findings': ['F1'],
                                             'reopened_findings': [], 'human_interventions': []}))
@@ -1018,6 +1024,325 @@ class MergeGateTests(unittest.TestCase):
         accepted, _ = self.accept()
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertIn('head', self.state()['acceptance'])
+
+    def test_pipeline_guard_rejects_long_options_nested_eval_sourced_and_compound_bypasses(self):
+        (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
+        (self.repo / 'safe-sourced.sh').write_text('set -o pipefail\nexit 7 | cat\n')
+        (self.repo / 'case-script.sh').write_text('case "$1" in a|b) echo ok;; esac\n')
+        (self.repo / 'arith-script.sh').write_text('echo $((1 | 2))\n')
+        unsafe_cases = (
+            ('long-rcfile', ['bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat']),
+            ('long-init-file', ['bash', '--init-file', '/dev/null', '-c', 'exit 7 | cat']),
+            ('c-dashdash', ['bash', '-c', '--', 'exit 7 | cat']),
+            ('c-e', ['bash', '-c', '-e', 'exit 7 | cat']),
+            ('c-x', ['bash', '-c', '-x', 'exit 7 | cat']),
+            ('sh-c-dashdash', ['sh', '-c', '--', 'exit 7 | cat']),
+            ('nested-bash', ['bash', '-c', 'bash -c "exit 7 | cat"']),
+            ('nested-sh', ['bash', '-c', "sh -c 'exit 7 | cat'"]),
+            ('eval', ['bash', '-c', 'eval "exit 7 | cat"']),
+            ('dot-source', ['bash', '-c', '. ./sourced.sh']),
+            ('source-builtin', ['bash', '-c', 'source ./sourced.sh']),
+            ('cond-and-set', ['bash', '-c', 'false && set -o pipefail; exit 7 | cat']),
+            ('cond-or-set', ['bash', '-c', 'true || set -o pipefail; exit 7 | cat']),
+            ('subshell-set', ['bash', '-c', '(set -o pipefail); exit 7 | cat']),
+            ('if-false-set', ['bash', '-c', 'if false; then set -o pipefail; fi; exit 7 | cat']),
+        )
+        for label, argv in unsafe_cases:
+            with self.subTest(case=label):
+                out = self.root / ('guard-unsafe-' + label)
+                refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('pipefail', refused.stderr)
+                self.assertFalse(out.exists())
+        safe_cases = (
+            ('case-branch', ['bash', '-c', 'case x in a|b) echo ok;; esac'], 0),
+            ('case-script', ['bash', 'case-script.sh', 'a'], 0),
+            ('arithmetic-expansion', ['bash', '-c', 'echo $((1 | 2))'], 0),
+            ('arithmetic-command', ['bash', '-c', '(( 1 | 2 )); echo ok'], 0),
+            ('arithmetic-script', ['bash', 'arith-script.sh'], 0),
+            ('regex-alternation', ['bash', '-c', '[[ abc =~ a|b ]]'], 0),
+            ('brace-group-set', ['bash', '-c', '{ set -o pipefail; }; exit 7 | cat'], 7),
+            ('if-true-set', ['bash', '-c', 'if true; then set -o pipefail; fi; exit 7 | cat'], 7),
+            ('c-option-pipefail', ['bash', '-c', '-o', 'pipefail', 'exit 7 | cat'], 7),
+            ('nested-bash-pipefail', ['bash', '-c', 'bash -o pipefail -c "exit 7 | cat"'], 7),
+            ('eval-set-pipefail', ['bash', '-c', 'eval "set -o pipefail; exit 7 | cat"'], 7),
+            ('dot-source-set', ['bash', '-c', '. ./safe-sourced.sh'], 7),
+        )
+        for label, argv, expected in safe_cases:
+            with self.subTest(case=label):
+                out = self.root / ('guard-safe-' + label)
+                allowed = self.cli('run', '--version', '2', '--out', out, '--', *argv)
+                self.assertEqual(allowed.returncode, expected, allowed.stderr)
+                self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
+        v1_out = self.root / 'guard-v1-long-option'
+        v1 = self.cli('run', '--out', v1_out, '--', 'bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat')
+        self.assertEqual(v1.returncode, 0, v1.stderr)
+        self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
+
+    def test_dispatch_host_lock_held_until_row_persisted_and_released_on_failure(self):
+        record_a = self.root / 'race-a.json'
+        record_b = self.root / 'race-b.json'
+        self.record = record_a
+        self.assertEqual(self.plan(version=2, max_attempts=5).returncode, 0)
+        self.record = record_b
+        self.assertEqual(self.plan(version=2, max_attempts=5).returncode, 0)
+        runner = self.root / 'race-runner.py'
+        runner.write_text(
+            "import sys, time\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
+            "sys.path.insert(0, sys.argv[1])\nimport workflow\n"
+            "record = Path(sys.argv[2]); marker = Path(sys.argv[3]); release = Path(sys.argv[4])\n"
+            "orig = workflow.save\n"
+            "def delayed(path, task):\n"
+            "    if Path(path).resolve() == record.resolve() and task.get('dispatches'):\n"
+            "        marker.write_text('saving')\n"
+            "        while not release.exists():\n"
+            "            time.sleep(0.02)\n"
+            "    return orig(path, task)\n"
+            "workflow.save = delayed\n"
+            "workflow.record_dispatch(SimpleNamespace(record=str(record), dispatch_id='', role='implement',\n"
+            "    main_session='main-a', child_session='child-a', host='race-host', parent='', ticket='ticket-a',\n"
+            "    experiment_group='pilot', started_at='2026-12-15T10:00:00Z', ended_at=''))\n")
+        marker = self.root / 'race-marker'
+        release = self.root / 'race-release'
+        delayed = subprocess.Popen([sys.executable, str(runner), str(self.script.parent), str(record_a),
+                                    str(marker), str(release)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True)
+        try:
+            deadline = time.time() + 10
+            while not marker.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(marker.exists())
+            contender = subprocess.Popen(
+                [sys.executable, str(self.script), 'dispatch', str(record_b), '--role', 'implement',
+                 '--main-session', 'main-b', '--child-session', 'child-b', '--host', 'race-host',
+                 '--ticket', 'ticket-b'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            deadline = time.time() + 0.6
+            while time.time() < deadline and contender.poll() is None:
+                time.sleep(0.02)
+            release.write_text('go')
+            out_a, err_a = delayed.communicate(timeout=20)
+            out_b, err_b = contender.communicate(timeout=20)
+        finally:
+            release.write_text('go')
+            if delayed.poll() is None:
+                delayed.kill()
+            if 'contender' in locals() and contender.poll() is None:
+                contender.kill()
+        self.assertEqual(delayed.returncode, 0, err_a)
+        self.assertNotEqual(contender.returncode, 0)
+        self.assertIn('one active coding worker', err_b)
+        self.assertEqual(len(json.loads(record_a.read_text())['dispatches']), 1)
+        self.assertEqual(json.loads(record_b.read_text())['dispatches'], [])
+        # Failure while persisting the row must release the host lock for the next dispatch.
+        failing_runner = self.root / 'fail-runner.py'
+        failing_runner.write_text(
+            "import sys\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
+            "sys.path.insert(0, sys.argv[1])\nimport workflow\n"
+            "record = Path(sys.argv[2])\n"
+            "orig = workflow.save\n"
+            "def failing(path, task):\n"
+            "    if Path(path).resolve() == record.resolve() and task.get('dispatches'):\n"
+            "        raise RuntimeError('injected record save failure')\n"
+            "    return orig(path, task)\n"
+            "workflow.save = failing\n"
+            "workflow.record_dispatch(SimpleNamespace(record=str(record), dispatch_id='', role='implement',\n"
+            "    main_session='main-c', child_session='child-c', host='fail-host', parent='', ticket='ticket-c',\n"
+            "    experiment_group='pilot', started_at='2026-12-15T10:00:00Z', ended_at=''))\n")
+        before = record_b.read_text()
+        failed = subprocess.run([sys.executable, str(failing_runner), str(self.script.parent), str(record_b)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(record_b.read_text(), before)
+        retry = self.cli('dispatch', record_b, '--role', 'implement', '--main-session', 'main-d',
+                         '--child-session', 'child-d', '--host', 'fail-host', '--ticket', 'ticket-d')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(len(json.loads(record_b.read_text())['dispatches']), 1)
+        # A stale lock file left by a crash before row persistence is ignored and replaced.
+        record_c = self.root / 'race-c.json'
+        self.record = record_c
+        self.assertEqual(self.plan(version=2, max_attempts=5).returncode, 0)
+        lock_name = 'dispatch-' + hashlib.sha256(
+            json.dumps({'host': 'crash-host'}, sort_keys=True).encode()).hexdigest()[:24] + '.json'
+        lock_file = self.root / 'state' / 'locks' / lock_name
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_file.write_text(json.dumps({'host': 'crash-host', 'record': str(record_b.resolve()),
+                                         'dispatch_id': 'dispatch-99', 'ticket': 'ticket-c',
+                                         'parent': '', 'role': 'implement', 'started_at': '2026-12-15T10:00:00Z'}))
+        crash_retry = self.cli('dispatch', record_c, '--role', 'implement', '--main-session', 'main-e',
+                               '--child-session', 'child-e', '--host', 'crash-host', '--ticket', 'ticket-e')
+        self.assertEqual(crash_retry.returncode, 0, crash_retry.stderr)
+        self.assertEqual(len(json.loads(record_c.read_text())['dispatches']), 1)
+
+    def test_closeout_requires_complete_remote_mapping_and_consistent_ci_parent_and_base(self):
+        planned = self.plan(version=2, max_attempts=12)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertEqual(self.complete('preflight').returncode, 0)
+        self.accept()
+        self.commit('delivery-1.txt', 'first delivery change\n')
+        self.commit('delivery-2.txt', 'second delivery change\n')
+        head = self.git('rev-parse', 'HEAD')
+        accepted, _ = self.accept()
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        base = self.state()['base']
+        self.assertNotEqual(base, head)
+        self.assertNotEqual(self.git('rev-parse', 'HEAD^'), base)
+        self.pass_all_reviews()
+        for label, args, words in (
+            ('no-remote', [], ('PR', 'ci_sha')),
+            ('missing-pr', ['--ci-sha', head], ('PR',)),
+            ('missing-ci', ['--pr', '11'], ('ci_sha',)),
+            ('non-parent-ci-parent', ['--pr', '11', '--base', base, '--ci-sha', head,
+                                      '--ci-parent', base], ('ci_parent',)),
+        ):
+            with self.subTest(case=label):
+                refused = self.cli('finish', self.record, *args)
+                self.assertNotEqual(refused.returncode, 0)
+                for word in words:
+                    self.assertIn(word, refused.stderr)
+        self.assertNotIn('closeout', self.state())
+        tree = self.git('rev-parse', 'HEAD^{tree}')
+        other = self.git('commit-tree', tree, '-p', base, '-m', 'other branch head')
+        merge_bad = self.git('commit-tree', tree, '-p', head, '-p', other, '-m', 'ci merge result')
+        bad_base = self.cli('finish', self.record, '--pr', '11', '--base', base,
+                            '--ci-sha', merge_bad, '--ci-parent', head)
+        self.assertNotEqual(bad_base.returncode, 0)
+        self.assertIn('base', bad_base.stderr)
+        finish = self.cli('finish', self.record, '--pr', '11', '--base', base, '--ci-sha', head)
+        self.assertEqual(finish.returncode, 0, finish.stderr)
+        closeout = self.state()['closeout']
+        self.assertEqual((closeout['pr'], closeout['base'], closeout['ci_sha'], closeout['ci_parent']),
+                         ('11', base, head, ''))
+        self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
+        merge_ok = self.git('commit-tree', tree, '-p', head, '-p', base, '-m', 'ci merge result ok')
+        mapped = self.cli('finish', self.record, '--pr', '11', '--base', base,
+                          '--ci-sha', merge_ok, '--ci-parent', head)
+        self.assertEqual(mapped.returncode, 0, mapped.stderr)
+        self.assertEqual((self.state()['closeout']['ci_sha'], self.state()['closeout']['ci_parent']),
+                         (merge_ok, head))
+        reset = self.cli('finish', self.record, '--pr', '11', '--base', base, '--ci-sha', head)
+        self.assertEqual(reset.returncode, 0, reset.stderr)
+        self.assertEqual((self.state()['closeout']['ci_sha'], self.state()['closeout']['ci_parent']),
+                         (head, ''))
+        self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
+
+    def test_local_only_closeout_is_explicit_and_cannot_pass_merge_gate(self):
+        self.review_task()
+        self.pass_all_reviews()
+        combined = self.cli('finish', self.record, '--local-only', '--pr', '11')
+        self.assertNotEqual(combined.returncode, 0)
+        local = self.cli('finish', self.record, '--local-only')
+        self.assertEqual(local.returncode, 0, local.stderr)
+        closeout = self.state()['closeout']
+        self.assertTrue(closeout['local_only'])
+        self.assertEqual((closeout['pr'], closeout['ci_sha']), ('', ''))
+        gate = self.cli('merge-gate', self.record)
+        self.assertNotEqual(gate.returncode, 0)
+        self.assertIn('local-only', gate.stderr)
+
+    def test_plan_revision_finish_preserves_prior_remote_mapping(self):
+        self.review_task()
+        head = self.git('rev-parse', 'HEAD')
+        base = self.state()['base']
+        self.pass_all_reviews()
+        first = self.cli('finish', self.record, '--pr', '11', '--base', base, '--ci-sha', head)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual((self.state()['closeout']['pr'], self.state()['closeout']['ci_sha']), ('11', head))
+        facts = json.loads(self.facts.read_text())
+        facts['goal'] = 'Exercise the v2 merge gate, revised'
+        revised_facts = self.root / 'facts-revised.json'
+        revised_facts.write_text(json.dumps(facts))
+        self.facts = revised_facts
+        revised = self.cli('plan', '--facts', self.facts, '--record', self.record,
+                           '--reason', 'Goal clarified after review')
+        self.assertEqual(revised.returncode, 0, revised.stderr)
+        state = self.state()
+        self.assertEqual(len(state.get('closeout_history', [])), 1)
+        self.assertNotIn('closeout', state)
+        self.assertEqual(self.complete('preflight').returncode, 0)
+        again = self.cli('finish', self.record)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        closeout = self.state()['closeout']
+        self.assertEqual((closeout['pr'], closeout['base'], closeout['ci_sha']), ('11', base, head))
+        self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
+
+    def test_reviewer_id_whitespace_variants_cannot_bypass_identity_checks(self):
+        self.review_task(max_attempts=5)
+        failed = self.complete('standards', 'code-review', reviewer=' reviewer-a ', verdict='fail',
+                               findings=[{'id': 'F1', 'severity': 'P1', 'summary': 'Defect'}])
+        self.assertNotEqual(failed.returncode, 0)
+        finding = self.state()['findings']['F1']
+        self.assertEqual(finding['reviewer_id'], 'reviewer-a')
+        self.assertEqual(finding['reviewer_ids'], ['reviewer-a'])
+        self.commit('fix.txt', 'fixed\n')
+        fix_head = self.git('rev-parse', 'HEAD')
+        self.accept()
+        self.assertEqual(self.complete('standards', 'code-review', reviewer='reviewer-a', findings=[]).returncode, 0)
+        self.assertEqual(self.complete('spec-review', 'code-review', reviewer='reviewer-b', findings=[]).returncode, 0)
+        self.assertEqual(self.complete('close').returncode, 0)
+        retest = self.new_retest('padded-retest')
+        closure = self.closure_doc('padded-closure.md')
+        for closer in ('reviewer-a', ' reviewer-a '):
+            refused = self.cli('finding-close', self.record, '--finding-id', 'F1', '--fix-commit', fix_head,
+                               '--retest', retest, '--reviewer-id', closer, '--evidence', closure)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('must differ from the reviewer', refused.stderr)
+        # P2 confirmation with a canonical id cannot confirm a padded reporter's own finding.
+        self.record = self.root / 'task-padded-p2.json'
+        self.review_task(max_attempts=5)
+        confirmed = {'id': 'F2', 'severity': 'P2', 'summary': 'Cleanup', 'owner': 'owner-1',
+                     'disposition': 'follow-up',
+                     'non_blocking_confirmation': {'reviewer_id': 'reviewer-a', 'evidence': 'closure.md'}}
+        refused = self.complete('standards', 'code-review', reviewer=' reviewer-a ', findings=[confirmed])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('blocking findings still open', refused.stderr)
+        # Padded ids on the two axes still identify the same reviewer.
+        self.record = self.root / 'task-padded-axes.json'
+        self.review_task(max_attempts=5)
+        self.assertEqual(self.complete('standards', 'code-review', reviewer='reviewer-a', findings=[]).returncode, 0)
+        cross_axis = self.complete('spec-review', 'code-review', reviewer=' reviewer-a ', findings=[])
+        self.assertNotEqual(cross_axis.returncode, 0)
+        self.assertIn('separate reviewers', cross_axis.stderr)
+        # Padded ids are normalized on write for legitimate use.
+        self.record = self.root / 'task-padded-normalized.json'
+        self.review_task(max_attempts=5)
+        normalized = self.complete('standards', 'code-review', reviewer=' reviewer-a ', findings=[])
+        self.assertEqual(normalized.returncode, 0, normalized.stderr)
+        stage = self.stage_state('standards')
+        self.assertEqual(stage['last_review']['reviewer_id'], 'reviewer-a')
+        self.assertEqual(stage['round_keys'][-1]['reviewer_id'], 'reviewer-a')
+
+    def test_p2_sensitive_categories_are_normalized_and_unknown_rejected(self):
+        base = {'id': 'F5', 'severity': 'P2', 'summary': 'Sensitive', 'owner': 'owner-1',
+                'disposition': 'follow-up ticket',
+                'non_blocking_confirmation': {'reviewer_id': 'reviewer-c', 'evidence': 'closure.md'}}
+        blocking_cases = (
+            ('data_risk', dict(base, category='data_risk')),
+            ('data-risk', dict(base, category='data-risk')),
+            ('violating-acceptance', dict(base, category='violating-acceptance')),
+            ('acceptance_violation', dict(base, category='acceptance_violation')),
+            ('data_risk_flag', dict(base, data_risk=True)),
+            ('violates_flag', dict(base, violates_acceptance=True)),
+        )
+        for label, finding in blocking_cases:
+            with self.subTest(case=label):
+                self.record = self.root / ('task-category-' + label + '.json')
+                self.review_task(max_attempts=5)
+                refused = self.complete('standards', 'code-review', reviewer='reviewer-a', findings=[finding])
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('blocking findings still open', refused.stderr)
+        self.record = self.root / 'task-category-unknown.json'
+        self.review_task(max_attempts=5)
+        unknown = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                                findings=[dict(base, category='mystery-risk')])
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn('unknown category', unknown.stderr)
+        self.record = self.root / 'task-category-style.json'
+        self.review_task(max_attempts=5)
+        accepted = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                                 findings=[dict(base, category='style')])
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        outcome = self.state()['stages'][1]['review_rounds'][-1]['outcome']
+        self.assertEqual((outcome['blocking'], outcome['conditional']), (0, 1))
 
     def test_v1_records_keep_old_flow_and_refuse_v2_only_records(self):
         result = self.plan(version=None)
