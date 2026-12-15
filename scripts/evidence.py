@@ -1014,12 +1014,20 @@ def _shebang_shell_args(path):
     return entries[1:]
 
 
+def _special_input_path(value):
+    """Runtime fd/stdin paths whose contents cannot be verified from the workspace."""
+    text = str(value)
+    return (text in ('-', '/dev/stdin', '/dev/fd/0', '/proc/self/fd/0')
+            or text.startswith('/dev/fd/') or text.startswith('/proc/self/fd/')
+            or text.startswith('/dev/std'))
+
+
 def _shell_invocation(argv, base):
     entries = _unwrap_command(argv, allow_builtin=False)
     if not entries:
         return None
     value, dynamic = entries[0]
-    if dynamic:
+    if dynamic or _special_input_path(value):
         return None
     if Path(value).name in SHELLS:
         return entries[1:]
@@ -1682,7 +1690,8 @@ class _ShellParser:
             elif op == '<':
                 target = redir['target']
                 if (target.dynamic or target.glob or '$' in target.value or '`' in target.value
-                        or '<(' in target.value or '>(' in target.value):
+                        or '<(' in target.value or '>(' in target.value
+                        or _special_input_path(target.value)):
                     self.mark_unsafe('Shell input file path cannot be verified statically', reachable)
                     return
                 path = Path(target.value)
@@ -1773,7 +1782,7 @@ class _ShellParser:
         first_name = Path(first_value).name
         is_shell = first_name in SHELLS
         shell_path = None
-        if not is_shell and not unwrapped[0][1]:
+        if not is_shell and not unwrapped[0][1] and not _special_input_path(first_value):
             candidate = Path(first_value)
             if not candidate.is_absolute():
                 candidate = self.base / candidate
@@ -1806,7 +1815,8 @@ class _ShellParser:
             if nested_script is not None:
                 script_value, script_dynamic = nested_script
                 if (script_dynamic or '$' in script_value or '`' in script_value
-                        or '<(' in script_value or '>(' in script_value):
+                        or '<(' in script_value or '>(' in script_value
+                        or _special_input_path(script_value)):
                     self.mark_unsafe('Nested shell script path or process substitution cannot be read '
                                      'for pipefail guard', reachable)
                 else:
@@ -1848,7 +1858,7 @@ class _ShellParser:
                 return state, 'success'
             path_text = values[1]
             if ('$' in path_text or '`' in path_text or unwrapped[1][1]
-                    or '<(' in path_text or '>(' in path_text):
+                    or '<(' in path_text or '>(' in path_text or _special_input_path(path_text)):
                 self.mark_unsafe('Dot-sourced shell path cannot be resolved statically', reachable)
                 return state, 'unknown'
             path = Path(path_text)
@@ -1962,7 +1972,8 @@ def shell_pipeline_problem(argv, base=None):
         return guard_message(problem) if problem else None
     if script is not None:
         value, dynamic = script
-        if dynamic or '$' in value or '`' in value or '<(' in value or '>(' in value:
+        if (dynamic or '$' in value or '`' in value or '<(' in value or '>(' in value
+                or _special_input_path(value)):
             return guard_message('Shell script path cannot be read statically')
         path = Path(value)
         if not path.is_absolute():
