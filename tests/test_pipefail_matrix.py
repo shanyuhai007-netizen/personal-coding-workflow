@@ -55,6 +55,15 @@ class PipefailMatrixTests(unittest.TestCase):
         self.assertTrue((out / 'result.json').exists(), label)
         self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
 
+    def assert_guard_allows(self, label, argv):
+        """Guard acceptance only: wrapper execution semantics can vary by host env implementation."""
+        out = self.next_out(label)
+        result = self.cli('run', '--version', '2', '--out', out, '--', *argv)
+        self.assertTrue((out / 'result.json').exists(), result.stdout + result.stderr)
+        self.assertNotIn('ERROR:', result.stderr)
+        record = json.loads((out / 'result.json').read_text())
+        self.assertEqual(record['exit_code'], result.returncode)
+
     def test_std1_env_option_clusters_split_string_and_wrappers_fail_closed(self):
         refused = (
             ('env-iS', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
@@ -70,14 +79,21 @@ class PipefailMatrixTests(unittest.TestCase):
             with self.subTest(case=label):
                 self.assert_refused(label, argv)
         allowed = (
-            ('env-iS-pipefail', ['env', '-iS', "bash -c 'set -o pipefail; exit 7 | cat'"], 7),
             ('env-options-pipefail', ['env', '-u', 'FOO', '-uBAR', '--chdir=.', 'FOO=bar',
                                       'bash', '-c', 'set -o pipefail; exit 7 | cat'], 7),
-            ('env-split-pipefail', ['env', '--split-string=bash -c "set -o pipefail; exit 7 | cat"'], 7),
+            ('env-wrapper-pipefail', ['env', 'bash', '-c', 'set -o pipefail; exit 7 | cat'], 7),
         )
         for label, argv, expected in allowed:
             with self.subTest(case=label):
                 self.assert_allowed(label, argv, expected)
+        # -S/--split-string semantics differ across env implementations (GNU vs uutils);
+        # the guard must accept the safe pipeline form regardless of host env behavior.
+        for label, argv in (
+            ('env-iS-pipefail', ['env', '-iS', "bash -c 'set -o pipefail; exit 7 | cat'"]),
+            ('env-split-pipefail', ['env', '--split-string=bash -c "set -o pipefail; exit 7 | cat"']),
+        ):
+            with self.subTest(case=label):
+                self.assert_guard_allows(label, argv)
 
     def test_std2_quoted_heredoc_delimiters_decode_and_following_commands_stay_checked(self):
         refused = (
