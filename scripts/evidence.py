@@ -6,11 +6,17 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def is_v2(task):
+    """Only records that explicitly selected the v2 contract take the v2 rules."""
+    return task.get('schema') == 2 or task.get('version') == 2
 
 
 def sha(path):
@@ -41,29 +47,478 @@ def is_ancestor(repo, ancestor, descendant='HEAD'):
 SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ksh'}
 
 
-def shell_pipeline_problem(argv):
-    """A shell pipeline without pipefail can hide a failing stage behind its last command."""
-    if not argv or Path(str(argv[0])).name not in SHELLS:
-        return None
-    args = [str(item) for item in argv[1:]]
-    command = None
+def _unwrap_command(argv):
+    """Unwrap env/command/exec prefixes before inspecting a shell invocation."""
+    args = [str(item) for item in argv]
+    while args:
+        name = Path(args[0]).name
+        if name == 'env':
+            rest = args[1:]
+            index = 0
+            while index < len(rest):
+                item = rest[index]
+                if item == '--':
+                    index += 1
+                    break
+                if item in ('-i', '-0', '-v', '--ignore-environment', '--null', '--debug'):
+                    index += 1
+                    continue
+                if item in ('-u', '--unset', '-C', '--chdir') and index + 1 < len(rest):
+                    index += 2
+                    continue
+                if item.startswith(('--unset=', '--chdir=')):
+                    index += 1
+                    continue
+                split_string = None
+                if item in ('-S', '--split-string') and index + 1 < len(rest):
+                    split_string = rest[index + 1]
+                    index += 2
+                elif item.startswith('--split-string='):
+                    split_string = item.split('=', 1)[1]
+                    index += 1
+                elif item.startswith('-S') and len(item) > 2:
+                    split_string = item[2:]
+                    index += 1
+                if split_string is not None:
+                    try:
+                        rest = shlex.split(split_string) + rest[index:]
+                    except ValueError:
+                        rest = split_string.split() + rest[index:]
+                    index = 0
+                    continue
+                if item.startswith('-'):
+                    index += 1
+                    continue
+                if '=' in item and not item.startswith('='):
+                    index += 1
+                    continue
+                break
+            args = rest[index:]
+            continue
+        if name == 'command':
+            rest = args[1:]
+            index = 0
+            while index < len(rest) and rest[index].startswith('-') and rest[index] != '--':
+                if rest[index] in ('-v', '-V'):
+                    return []
+                index += 1
+            if index < len(rest) and rest[index] == '--':
+                index += 1
+            args = rest[index:]
+            continue
+        if name == 'exec':
+            rest = args[1:]
+            index = 0
+            while index < len(rest) and rest[index].startswith('-'):
+                if rest[index] == '-a' and index + 1 < len(rest):
+                    index += 2
+                    continue
+                index += 1
+            args = rest[index:]
+            continue
+        break
+    return args
+
+
+def _shell_parse(args):
+    """Parse shell options and return (pipefail, -c command, script path)."""
     pipefail = False
-    for index, item in enumerate(args):
-        if item == '-c' and index + 1 < len(args):
-            command = args[index + 1]
+    command = None
+    script = None
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == '--':
+            index += 1
+            if index < len(args) and command is None and script is None:
+                script = args[index]
             break
-        if item == '-o' and index + 1 < len(args) and args[index + 1] == 'pipefail':
-            pipefail = True
-        if item.startswith('-o') and item[2:] == 'pipefail':
-            pipefail = True
-    if command is None:
+        if item.startswith('-') and item != '-' and not item.startswith('--'):
+            cluster = item[1:]
+            saw_command = False
+            position = 0
+            while position < len(cluster):
+                letter = cluster[position]
+                if letter == 'o':
+                    if position + 1 < len(cluster):
+                        if cluster[position + 1:] == 'pipefail':
+                            pipefail = True
+                        position = len(cluster)
+                    else:
+                        if index + 1 < len(args):
+                            index += 1
+                            if args[index] == 'pipefail':
+                                pipefail = True
+                        position += 1
+                elif letter == 'O':
+                    if position + 1 == len(cluster) and index + 1 < len(args):
+                        index += 1
+                    position = len(cluster)
+                elif letter == 'c':
+                    saw_command = True
+                    position += 1
+                else:
+                    position += 1
+            if saw_command:
+                if index + 1 < len(args):
+                    command = args[index + 1]
+                break
+            index += 1
+            continue
+        if item.startswith('+') and len(item) > 1:
+            cluster = item[1:]
+            if cluster.startswith('o'):
+                if len(cluster) > 1:
+                    if cluster[1:] == 'pipefail':
+                        pipefail = False
+                elif index + 1 < len(args):
+                    index += 1
+                    if args[index] == 'pipefail':
+                        pipefail = False
+            index += 1
+            continue
+        if item.startswith('--'):
+            index += 1
+            continue
+        if command is None and script is None:
+            script = item
+        break
+    return pipefail, command, script
+
+
+def _extract_group(text, start, opener='(', closer=')'):
+    depth = 1
+    index = start
+    out = []
+    single = double = False
+    while index < len(text):
+        char = text[index]
+        if single:
+            out.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if double:
+            out.append(char)
+            if char == '\\' and index + 1 < len(text):
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                double = False
+            index += 1
+            continue
+        if char == "'":
+            single = True
+            out.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = True
+            out.append(char)
+            index += 1
+            continue
+        if char == '\\' and index + 1 < len(text):
+            out.append(char)
+            out.append(text[index + 1])
+            index += 2
+            continue
+        if char == opener:
+            depth += 1
+            out.append(char)
+            index += 1
+            continue
+        if char == closer:
+            depth -= 1
+            if depth == 0:
+                return ''.join(out), index + 1
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return ''.join(out), len(text)
+
+
+def _extract_backticks(text, start):
+    index = start
+    out = []
+    while index < len(text):
+        char = text[index]
+        if char == '\\' and index + 1 < len(text):
+            out.append(char)
+            out.append(text[index + 1])
+            index += 2
+            continue
+        if char == '`':
+            return ''.join(out), index + 1
+        out.append(char)
+        index += 1
+    return ''.join(out), len(text)
+
+
+def _shell_tokens(text):
+    """Quote/comment-aware word and operator tokens with nested command substitutions."""
+    tokens = []
+    word = []
+    nested = []
+    in_word = False
+
+    def flush():
+        nonlocal word, nested, in_word
+        if in_word:
+            tokens.append(('word', ''.join(word), list(nested)))
+            word = []
+            nested = []
+            in_word = False
+
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char in ' \t\r':
+            flush()
+            index += 1
+            continue
+        if char == '\n':
+            flush()
+            tokens.append(('op', '\n'))
+            index += 1
+            continue
+        if char == '#' and not in_word:
+            while index < length and text[index] != '\n':
+                index += 1
+            continue
+        if char == '|':
+            flush()
+            if index + 1 < length and text[index + 1] == '|':
+                tokens.append(('op', '||'))
+                index += 2
+            elif index + 1 < length and text[index + 1] == '&':
+                tokens.append(('op', '|&'))
+                index += 2
+            else:
+                tokens.append(('op', '|'))
+                index += 1
+            continue
+        if char == '&':
+            flush()
+            if index + 1 < length and text[index + 1] == '&':
+                tokens.append(('op', '&&'))
+                index += 2
+            else:
+                tokens.append(('op', '&'))
+                index += 1
+            continue
+        if char == ';':
+            flush()
+            if index + 1 < length and text[index + 1] == ';':
+                tokens.append(('op', ';;'))
+                index += 2
+            else:
+                tokens.append(('op', ';'))
+                index += 1
+            continue
+        if char in '()':
+            flush()
+            tokens.append(('op', char))
+            index += 1
+            continue
+        if char == "'":
+            in_word = True
+            index += 1
+            while index < length:
+                if text[index] == "'":
+                    index += 1
+                    break
+                word.append(text[index])
+                index += 1
+            continue
+        if char == '"':
+            in_word = True
+            index += 1
+            while index < length:
+                current = text[index]
+                if current == '"':
+                    index += 1
+                    break
+                if current == '\\' and index + 1 < length:
+                    word.append(text[index + 1])
+                    index += 2
+                    continue
+                if current == '$' and index + 1 < length and text[index + 1] == '(':
+                    inner, end = _extract_group(text, index + 2)
+                    word.append(text[index:end])
+                    nested.append(inner)
+                    index = end
+                    continue
+                if current == '`':
+                    inner, end = _extract_backticks(text, index + 1)
+                    word.append(text[index:end])
+                    nested.append(inner)
+                    index = end
+                    continue
+                word.append(current)
+                index += 1
+            continue
+        if char == '\\':
+            in_word = True
+            if index + 1 < length:
+                word.append(text[index + 1])
+                index += 2
+            else:
+                index += 1
+            continue
+        if char == '$' and index + 1 < length and text[index + 1] == '(':
+            in_word = True
+            inner, end = _extract_group(text, index + 2)
+            word.append(text[index:end])
+            nested.append(inner)
+            index = end
+            continue
+        if char == '`':
+            in_word = True
+            inner, end = _extract_backticks(text, index + 1)
+            word.append(text[index:end])
+            nested.append(inner)
+            index = end
+            continue
+        in_word = True
+        word.append(char)
+        index += 1
+    flush()
+    return tokens
+
+
+def _set_enables_pipefail(args):
+    """Whether a `set` option list turns pipefail on (or off); None when absent."""
+    result = None
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == '--':
+            break
+        if item in ('-o', '+o') and index + 1 < len(args):
+            if args[index + 1] == 'pipefail':
+                result = item == '-o'
+            index += 2
+            continue
+        if item.startswith(('-', '+')) and len(item) > 1 and not item.startswith('--'):
+            cluster = item[1:]
+            if 'o' in cluster:
+                marker = item[0]
+                position = cluster.index('o')
+                rest = cluster[position + 1:]
+                if rest:
+                    if rest == 'pipefail':
+                        result = marker == '-'
+                    index += 1
+                    continue
+                if index + 1 < len(args):
+                    if args[index + 1] == 'pipefail':
+                        result = marker == '-'
+                    index += 2
+                    continue
+        index += 1
+    return result
+
+
+def _shell_pipeline_unsafe(text, initial_pipefail=False):
+    """True when the shell text runs a real pipeline while pipefail is off."""
+    pipefail = initial_pipefail
+    tokens = _shell_tokens(text)
+    buffer = []
+
+    def apply_set(words):
+        nonlocal pipefail
+        if words and words[0] == 'set':
+            enabled = _set_enables_pipefail(words[1:])
+            if enabled is not None:
+                pipefail = enabled
+
+    for token in tokens:
+        if token[0] == 'word':
+            for inner in token[2]:
+                if _shell_pipeline_unsafe(inner, pipefail):
+                    return True
+            buffer.append(token[1])
+            continue
+        operator = token[1]
+        if operator in ('|', '|&'):
+            # A `set` inside one pipeline stage (subshell) does not enable the outer pipeline.
+            if not pipefail:
+                return True
+            buffer = []
+            continue
+        apply_set(buffer)
+        buffer = []
+    apply_set(buffer)
+    return False
+
+
+def _shebang_shell_args(path):
+    try:
+        with path.open('rb') as handle:
+            first = handle.readline(512)
+    except OSError:
         return None
-    if not re.search(r'(?<!\|)\|(?!\|)', command):
+    if not first.startswith(b'#!'):
         return None
-    if pipefail or re.search(r'(?i)\bset\s+(?:-o\s+pipefail|-[a-zA-Z]*o\s+pipefail)\b', command):
+    line = first[2:].decode('utf-8', 'replace').strip()
+    try:
+        parts = shlex.split(line)
+    except ValueError:
+        parts = line.split()
+    if not parts:
         return None
-    return ('Shell pipeline without pipefail can swallow a failing exit code: '
-            'use bash -o pipefail -c ...')
+    parts.append(str(path))
+    unwrapped = _unwrap_command(parts)
+    if not unwrapped or Path(unwrapped[0]).name not in SHELLS:
+        return None
+    return unwrapped[1:]
+
+
+def _shell_invocation(argv, base):
+    args = _unwrap_command(argv)
+    if not args:
+        return None
+    if Path(args[0]).name in SHELLS:
+        return args[1:]
+    candidate = Path(args[0])
+    if not candidate.is_absolute():
+        candidate = Path(base) / candidate
+    if candidate.is_file():
+        return _shebang_shell_args(candidate)
+    return None
+
+
+def shell_pipeline_problem(argv, base=None):
+    """A shell pipeline without pipefail can hide a failing stage behind its last command."""
+    if not argv:
+        return None
+    base = Path(base) if base is not None else Path.cwd()
+    shell_args = _shell_invocation(argv, base)
+    if shell_args is None:
+        return None
+    pipefail, command, script = _shell_parse([str(item) for item in shell_args])
+    message = ('Shell pipeline without pipefail can swallow a failing exit code: '
+               'use bash -o pipefail -c ...')
+    if command is not None:
+        if _shell_pipeline_unsafe(command, pipefail):
+            return message
+        return None
+    if script is not None:
+        script_path = Path(str(script))
+        if not script_path.is_absolute():
+            script_path = base / script_path
+        try:
+            text = script_path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return None
+        if _shell_pipeline_unsafe(text, pipefail):
+            return message
+    return None
 
 
 def verify_check(result_path, repo, tree, head_value=None, require_pipefail=False):
@@ -71,7 +526,7 @@ def verify_check(result_path, repo, tree, head_value=None, require_pipefail=Fals
     result_path = Path(result_path)
     result = json.loads(result_path.read_text())
     if require_pipefail:
-        problem = shell_pipeline_problem(result.get('argv', []))
+        problem = shell_pipeline_problem(result.get('argv', []), result.get('cwd') or repo)
         if problem:
             raise ValueError(problem)
     if result['exit_code'] != 0 or result['tree_before'] != tree or result['tree_after'] != tree:
@@ -132,13 +587,14 @@ def snapshot(repo, base, out):
     return 0
 
 
-def run_check(repo, out, argv):
+def run_check(repo, out, argv, require_pipefail=False):
     repo = outside_repo(repo, out)
     if not argv:
         raise ValueError('A command is required after --')
-    problem = shell_pipeline_problem(argv)
-    if problem:
-        raise ValueError(problem)
+    if require_pipefail:
+        problem = shell_pipeline_problem(argv, repo)
+        if problem:
+            raise ValueError(problem)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     before = code_tree(repo)
@@ -306,6 +762,9 @@ def add_evidence_parsers(sub, workflow=None):
     run.add_argument('--repo', default='.', help='Path to the project repository; needs an existing HEAD')
     run.add_argument('--out', required=True,
                      help='New directory outside the repository for output.log and result.json')
+    run.add_argument('--version', type=int, choices=(1, 2), default=None,
+                     help='Explicit workflow contract version for the check; only 2 enables the pipefail '
+                          'pipeline guard. Omitted keeps v1 behavior')
     run.add_argument('argv', nargs=argparse.REMAINDER,
                      help='Command with its arguments to wrap, passed after --')
     arc = sub.add_parser('archive', help='Copy selected files to durable evidence with hashes')
@@ -355,7 +814,7 @@ def main():
             return snapshot(args.repo, args.base, args.out)
         if args.command == 'run':
             argv = args.argv[1:] if args.argv[:1] == ['--'] else args.argv
-            return run_check(args.repo, args.out, argv)
+            return run_check(args.repo, args.out, argv, require_pipefail=getattr(args, 'version', None) == 2)
         if args.command == 'archive':
             return archive(args.out, args.file)
         if args.command == 'verify-archive':

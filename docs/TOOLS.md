@@ -17,8 +17,8 @@
 - `receipt-refile`：语义未变仅 hash 变化时，把文件绑定回执重绑到当前 hash
 - `acceptance`：对照原始条件记录观察，不授予完成
 - `finish`：验收与全部阶段义务通过后收口台账；v2 记录同时核验关闭记录并写入收口记录
-- `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组
-- `finding-close`：v2 发现关闭记录，绑定修复提交、当前提交的复测检查和独立关闭记录
+- `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁互斥，未知角色、空 child session 与倒置时间被拒
+- `finding-close`：v2 发现关闭记录，绑定首次报告 head 之后且改变树的修复提交、当前提交的复测检查和独立关闭记录；可在新 HEAD 重跑复测刷新关闭
 - `retrospective`：v2 复盘记录，补记已确认并修复的发现、重开与人工介入
 - `merge-gate`：v2 合并安全闸门，核验当前提交与收口记录、独立证据及规则版本后再放行
 
@@ -46,7 +46,7 @@ python3 scripts/evidence.py run --repo /path/to/project --out /path/to/evidence/
 
 输出 `output.log`（完整 stdout / stderr 合并）与 `result.json`（原始 argv、cwd、HEAD、前后树、exit_code、持续时间、日志 hash）。包装器返回原命令状态；信号以 128+信号号返回，原负值保留在 JSON。命令无法启动时记录 127。输出写文件，不在终端实时回显；查看完整日志判断实际通过数。
 
-默认不经 shell；需要管道时显式传 `bash -o pipefail -c 'your-check | tee your-log'`。包装器无法挽回命令内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。
+默认不经 shell，保持 v1 行为；需要管道时显式传 `bash -o pipefail -c 'your-check | tee your-log'`。v2 记录创建检查时用 `run --version 2`（与 `plan --version 2` 对应），会拒绝未启用 `pipefail` 的 shell 管道（含选项簇、env/command/exec 包装、脚本内管道以及引号/注释感知的 `set -o pipefail` 位置），v2 检查核验同样复验该约束。包装器无法挽回命令内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。
 
 ## 组件执行记录
 

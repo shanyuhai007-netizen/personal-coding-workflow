@@ -199,7 +199,7 @@ def capture(task, report_path):
     value = {'report': ev.artifact(path), 'tree': ev.code_tree(task['repo']),
              'conditions': task['conditions'], 'observations': captured,
              'attestation': 'caller-declared observations; semantic sufficiency requires actual acceptance and review'}
-    if task.get('schema') == 2:
+    if ev.is_v2(task):
         value['head'] = ev.head(task['repo'])
         prior = ([task['acceptance']] if task.get('acceptance') else []) + list(task.get('acceptance_history', []))
         for old in prior:
@@ -222,7 +222,7 @@ def problems(task):
         ev.verify_artifact(parent, value['report'])
         if value['conditions'] != task['conditions'] or value['tree'] != ev.code_tree(task['repo']):
             raise ValueError('Stale acceptance conditions or code tree')
-        if task.get('schema') == 2 and value.get('head') != ev.head(task['repo']):
+        if ev.is_v2(task) and value.get('head') != ev.head(task['repo']):
             raise ValueError('Stale acceptance commit; re-observe on the current HEAD')
         observed = {r['id']: r for r in value['observations']}
         missing = []
