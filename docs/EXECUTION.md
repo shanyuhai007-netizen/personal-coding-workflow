@@ -142,4 +142,14 @@ acceptance 只登记观测及当前完整树，不授予完成；缺项可先登
 
 工具不保护恶意改写记录，也不证明所有自然语言技能要求。新增特殊义务需项目契约和适用规则共同复核，规则覆盖之外的硬条件仍保持未满足。
 
+## v2 合并安全闸门（显式选版）
+
+只有新票显式选择 `plan --version 2`（或 facts 顶层 `"version": 2`）才进入 v2 闸门；已有记录不能改版本，v1 记录继续按原流程使用并照旧可读，v2 写独立版本记录、只读引用旧的验收与证据。规则源仍是 [workflow_rules.json](../scripts/workflow_rules.json) 唯一维护；规则 hash 变化后旧记录无法重签，必须使用原版本收尾或另建新计划。v2 只新增三类最小记录：`dispatches`（派发记录）、`closeout`（收口记录，另含发现关闭状态）与 `retrospectives`（复盘记录）；字段语义以 `evidence.py <命令> --help` 为准。
+
+- **派发与资源互斥**：`dispatch` 关联父需求、票号、角色、主机、主子 session、归属区间和实验组；同一主机已有活跃编码 worker 时拒绝第二个，`--dispatch-id` 加 `--ended-at` 关闭区间。六行派工模板及每轮技能自检、日志截短、同因重试限制见 [WORKFLOW §4](../WORKFLOW.md#派工模板)。
+- **严重度与发现关闭**：reviewer 报告的 `findings` 必须显式给出列表；每条有稳定非空 `id` 和已知严重度 `P0`/`P1`/`P2`/`P3`（兼容旧标签 `blocking`/`suggestion`）。P0/P1 以及安全、数据、违反验收的 P2 是必改；其他 P2 须 `owner`、`disposition` 和不同于报告者的独立确认（`non_blocking_confirmation` 的 `reviewer_id` 与非空 `evidence`）才可记为非阻断；P3 仅建议。缺失列表、缺失或未知严重度、缺少稳定 ID、缺失判定或无评估均拒绝。发现按 ID 跨轮累积，新报告遗漏旧项不会清零；重报已关闭项会重开计数。`finding-close` 须提供当前 HEAD 可达的修复提交、在当前树与当前提交上通过的 [run](TOOLS.md#可靠检查) 复测结果、非空独立关闭记录及不同于提出者的 `--reviewer-id`；新提交使旧关闭失效。
+- **验收与提交绑定**：v2 的验收记录绑定当前 HEAD 与树；代码身份变化后旧验收报告不得重签（须新报告与新观察）。`review-input`、评审回执、树范围阶段与检查都绑定 HEAD 和树，审后任何新提交（含空提交）撤销旧通过，需在新 HEAD 重跑检查并重签完整结论。验收文字更正仍需原 reviewer 核对或按 `scope: full` + `replacement_reason` 重审。
+- **评审轮与管道**：同一阶段、树、提交、验收与 reviewer 已登记过的评审轮再次提交会被拒绝，不占用 `max_review_rounds` 轮次。`run` 与 v2 检查核验拒绝未启用 `pipefail` 的 shell 管道，避免前段失败被末段退出码吞掉。
+- **收口与放行**：v2 `finish` 要求交付树已完整进入当前提交（无未提交/非忽略新文件）、全部必改发现已有有效关闭记录，随后写入引用最终提交、验收摘要与修订、规则版本、评审身份和原始证据的 `closeout` 记录；可用 `--pr`、`--base`、`--ci-sha`、`--ci-parent` 补充远端 PR、基线与 CI 实测提交映射。`merge-gate` 在合并前重新比对当前 HEAD、树、验收、规则 hash、发现关闭与证据 hash，全部一致才退出 0 并打印 `MERGE_ALLOWED commit <sha> tree <tree>`；否则拒绝并在 stderr 列出差异。`retrospective` 追加指定 JSON 报告中的已修复发现、重开与人工介入列表。
+
 前端事实提取必须显式核对 ui / visual_change / interaction。视觉专项组件来源、预算、复用和最终树证据按 [视觉适配](VISUAL.md)；未提供事实不代表已经检查不适用。

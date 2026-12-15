@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,64 @@ def write_json(path, value):
 
 def git(repo, *args, env=None):
     return subprocess.check_output(['git', '-C', str(repo), *args], env=env).decode().strip()
+
+
+def head(repo):
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+def commit_tree(repo, ref='HEAD'):
+    return git(repo, 'rev-parse', ref + '^{tree}')
+
+
+def is_ancestor(repo, ancestor, descendant='HEAD'):
+    return subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', ancestor, descendant],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ksh'}
+
+
+def shell_pipeline_problem(argv):
+    """A shell pipeline without pipefail can hide a failing stage behind its last command."""
+    if not argv or Path(str(argv[0])).name not in SHELLS:
+        return None
+    args = [str(item) for item in argv[1:]]
+    command = None
+    pipefail = False
+    for index, item in enumerate(args):
+        if item == '-c' and index + 1 < len(args):
+            command = args[index + 1]
+            break
+        if item == '-o' and index + 1 < len(args) and args[index + 1] == 'pipefail':
+            pipefail = True
+        if item.startswith('-o') and item[2:] == 'pipefail':
+            pipefail = True
+    if command is None:
+        return None
+    if not re.search(r'(?<!\|)\|(?!\|)', command):
+        return None
+    if pipefail or re.search(r'(?i)\bset\s+(?:-o\s+pipefail|-[a-zA-Z]*o\s+pipefail)\b', command):
+        return None
+    return ('Shell pipeline without pipefail can swallow a failing exit code: '
+            'use bash -o pipefail -c ...')
+
+
+def verify_check(result_path, repo, tree, head_value=None, require_pipefail=False):
+    """Verify a captured run result against the current tree and optional commit."""
+    result_path = Path(result_path)
+    result = json.loads(result_path.read_text())
+    if require_pipefail:
+        problem = shell_pipeline_problem(result.get('argv', []))
+        if problem:
+            raise ValueError(problem)
+    if result['exit_code'] != 0 or result['tree_before'] != tree or result['tree_after'] != tree:
+        raise ValueError('Failed or stale verification check')
+    if head_value is not None and result.get('head') != head_value:
+        raise ValueError('Stale verification check commit; re-run checks on the current HEAD')
+    if result['output_sha256'] != sha(result_path.parent / 'output.log'):
+        raise ValueError('Check output changed')
+    return result
 
 
 def code_tree(repo):
@@ -77,6 +136,9 @@ def run_check(repo, out, argv):
     repo = outside_repo(repo, out)
     if not argv:
         raise ValueError('A command is required after --')
+    problem = shell_pipeline_problem(argv)
+    if problem:
+        raise ValueError(problem)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     before = code_tree(repo)
@@ -275,7 +337,9 @@ def add_evidence_parsers(sub, workflow=None):
 
 
 def main():
-    workflow_commands = {'plan', 'next', 'finish', 'acceptance', 'stage-complete', 'stage-receipt', 'receipt-refile', 'stage-resume', 'operation', 'component-event', 'review-input'}
+    workflow_commands = {'plan', 'next', 'finish', 'acceptance', 'stage-complete', 'stage-receipt',
+                         'receipt-refile', 'stage-resume', 'operation', 'component-event', 'review-input',
+                         'dispatch', 'finding-close', 'retrospective', 'merge-gate'}
     workflow = None
     if (sys.argv[1:2] and sys.argv[1] in workflow_commands) or sys.argv[1:] in (['--help'], ['-h']):
         sys.dont_write_bytecode = True

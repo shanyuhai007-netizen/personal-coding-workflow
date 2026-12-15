@@ -1,5 +1,12 @@
 # 版本记录
 
+## 0.7.0 — 2026-12-15
+
+- A 合并安全闸门落地为显式选版的 v2 记录（`plan --version 2` 或 facts `"version": 2`）；旧 v1 记录继续按原流程使用且不改写。v2 只新增三类最小记录：`dispatch` 派发记录（父需求、票号、角色、主机、主子 session、归属区间、实验组，并强制同一主机一个活跃编码 worker）、`finish` 自动写入的 `closeout` 收口记录（最终提交、验收摘要与修订、规则版本、评审身份、原始证据、发现关闭状态）、`retrospective` 复盘记录（已确认并修复的发现、重开、人工介入）。`merge-gate` 重新比对当前 HEAD、树、验收、规则 hash、发现关闭与证据 hash，全部一致才 `MERGE_ALLOWED`。
+- 评审与验收负例补齐。reviewer 报告的 `findings` 必须显式给出列表，每条发现需稳定 ID 与已知严重度 `P0`/`P1`/`P2`/`P3`（兼容旧 `blocking`/`suggestion`）；缺失列表、缺失/未知严重度、缺 ID、无判定或无评估均拒绝。P0/P1 与安全、数据、违反验收的 P2 为必改；其他 P2 需 owner、disposition 和独立确认才可非阻断；P3 仅建议。发现按 ID 跨轮累积，新报告遗漏旧项不能清零；`finding-close` 要求修复提交在当前 HEAD 内、当前树与提交上通过的复测检查、非空独立关闭记录和不同于提出者的 reviewer。验收记录在 v2 绑定 HEAD 与树，旧验收报告不能对变更后的树/提交重签；review、树范围阶段与检查绑定 HEAD，审后任何新提交（含空提交）撤销旧通过；重复评审轮不占用 `max_review_rounds`；未启用 `pipefail` 的 shell 管道被 `run` 与 v2 检查核验拒绝；规则 hash 变化后旧记录无法重签。
+- 文档：`WORKFLOW.md` §4 增加六行派工模板与每轮技能自检、日志截短、同因重试限制、资源互斥；`docs/EXECUTION.md` 增加 v2 合并安全闸门一节；`docs/TOOLS.md` 补 4 个新子命令（共 15 个）；`docs/SPEC.md`、`docs/CONTEXT.md` 同步。规则源 `scripts/workflow_rules.json` 未动，规则 hash 不变。
+- 测试：新增 `tests/test_merge_gate.py` 11 项覆盖 A1 放行与正例记录、六类负例与严重度/规则行为；原有 147 项回归通过。
+
 ## 0.6.3 — 2026-12-13
 
 - 技能触发描述改进（B 方案：先试软触发，不碰硬钩子）。agent-team-workbench 的 #83/#84 两张工单全程 0 次触发本技能；核实结论是 ZCode 的 skill 触发只靠模型读 frontmatter 的 name、description（截约 250 字）、when_to_use 后自行调用 Skill 工具，没有自动注入，而原 description 只覆盖「用户直说帮我修 / 加一个 / 接着做」，没有覆盖「协调者或系统派发的工单、PR 回修」这个真实场景，且缺 when_to_use 字段。本版只改 `SKILL.md` frontmatter：重写 `description`，触发点扩到「无论用户直说，还是协调者或系统派发的工单、PR 回修」；新增 `when_to_use` 字段列出改代码类任务与来源。正文（WORKFLOW.md 等链接与全部段落）和其它 frontmatter 字段未动，不格式化整文件。无行为变化，触发率是否提高待 #83/#84 类场景实测。
