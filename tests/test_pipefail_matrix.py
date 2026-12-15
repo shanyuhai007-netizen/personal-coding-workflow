@@ -55,14 +55,22 @@ class PipefailMatrixTests(unittest.TestCase):
         self.assertTrue((out / 'result.json').exists(), label)
         self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
 
-    def assert_guard_allows(self, label, argv):
+    def assert_guard_allows(self, label, argv, expected_exit=None):
         """Guard acceptance only: wrapper execution semantics can vary by host env implementation."""
         out = self.next_out(label)
         result = self.cli('run', '--version', '2', '--out', out, '--', *argv)
         self.assertTrue((out / 'result.json').exists(), result.stdout + result.stderr)
         self.assertNotIn('ERROR:', result.stderr)
         record = json.loads((out / 'result.json').read_text())
+        if expected_exit is not None:
+            self.assertEqual(result.returncode, expected_exit, result.stdout)
         self.assertEqual(record['exit_code'], result.returncode)
+
+    def bash_parses_case_in_substitution(self):
+        """Feature probe: bash 3.2 (macOS /bin/bash) cannot parse a case pattern inside $(...)."""
+        probe = subprocess.run(['bash', '-c', 'echo $(case x in x) echo ok;; esac)'],
+                               capture_output=True, text=True)
+        return probe.returncode == 0 and probe.stdout == 'ok\n'
 
     def test_std1_env_option_clusters_split_string_and_wrappers_fail_closed(self):
         refused = (
@@ -219,9 +227,17 @@ class PipefailMatrixTests(unittest.TestCase):
             ('bash-s-pipefail-command', ['bash', '-s', '-c', 'set -o pipefail; exit 7 | cat'], 7),
             ('herestring-pipefail', ['bash', '-c', "bash <<< 'set -o pipefail; exit 7 | cat'"], 7),
         )
+        case_substitution_supported = self.bash_parses_case_in_substitution()
         for label, argv, expected in allowed:
             with self.subTest(case=label):
-                self.assert_allowed(label, argv, expected)
+                if (label in ('safe-case-substitution', 'pipefail-case-substitution')
+                        and not case_substitution_supported):
+                    # The guard is pure Python and must accept the legal form on every host.
+                    # bash 3.2 (macOS /bin/bash) rejects the syntax at parse time with exit 2,
+                    # so runtime exit codes are asserted only on bash 4+ hosts.
+                    self.assert_guard_allows(label, argv, expected_exit=2)
+                else:
+                    self.assert_allowed(label, argv, expected)
 
     def test_spec5_unreachable_branches_do_not_reject_valid_pipefail_commands(self):
         allowed = (
