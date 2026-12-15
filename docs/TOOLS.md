@@ -17,12 +17,12 @@
 - `receipt-refile`：语义未变仅 hash 变化时，把文件绑定回执重绑到当前 hash
 - `acceptance`：对照原始条件记录观察，不授予完成
 - `finish`：验收与全部阶段义务通过后收口台账；v2 记录同时核验关闭记录并写入收口记录，PR 放行须提供非空 `--pr`/`--base`/`--ci-sha`（CI 合并结果另给 `--ci-parent`），本地收口须显式 `--local-only`
-- `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁互斥（主机锁持有到 dispatch 行持久化完成，失败清理），未知角色、空 child session、倒置时间、未来 ended_at 与同主机编码区间重叠被拒（判断与登记顺序无关）；关闭区间必须用 `--dispatch-id` 加 `--ended-at`
-- `finding-close`：v2 发现关闭记录，绑定首次报告 head 之后且改变树的修复提交、当前提交的复测检查和独立关闭记录；`reviewer_id` 归一化后必须不同于全部提出者/重开者；可在新 HEAD 重跑复测刷新关闭
+- `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁与按主机持久化区间登记表互斥（主机锁持有到 dispatch 行持久化完成，失败回滚并清理），未知角色、空 child session、倒置时间、未来 ended_at 与同主机编码区间重叠被拒（跨记录、活跃/闭区间与登记顺序无关）；关闭区间必须用 `--dispatch-id` 加 `--ended-at` 并复核重叠
+- `finding-close`：v2 发现关闭记录，绑定首次报告 head 之后且改变树的修复提交、当前提交的复测检查和独立关闭记录；`reviewer_id` 归一化后必须不同于全部提出者/重开者；发现 ID 拒绝空白/填充与仅大小写不同的变体；可在新 HEAD 重跑复测刷新关闭
 - `retrospective`：v2 复盘记录，补记已确认并修复的发现、重开与人工介入
 - `merge-gate`：v2 合并安全闸门，核验当前提交与收口记录、独立证据及规则版本后再放行
 
-v2 记录的选版、三类最小记录、严重度与关闭规则见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)；P2 独立确认排除该发现此前累积的全部提出者/重开者，顶层发现状态取最新分类，`closeout.project_docs` 记录并在合并闸门复核项目文档摘要；v1 记录继续按原流程使用。
+v2 记录的选版、三类最小记录、严重度与关闭规则见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)；P2 独立确认排除该发现此前累积的全部提出者/重开者，发现 ID 拒绝空白/大小写变体，顶层发现状态取最新分类（已 blocking 保持阻断），`closeout.project_docs` 记录并在合并闸门复核项目文档摘要；v1 记录继续按原流程使用，v1 的 `reviewer_id` 比较保持原字节行为不走 v2 归一化。
 
 各命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，正文不重复。
 
@@ -46,7 +46,7 @@ python3 scripts/evidence.py run --repo /path/to/project --out /path/to/evidence/
 
 输出 `output.log`（完整 stdout / stderr 合并）与 `result.json`（原始 argv、cwd、HEAD、前后树、exit_code、持续时间、日志 hash）。包装器返回原命令状态；信号以 128+信号号返回，原负值保留在 JSON。命令无法启动时记录 127。输出写文件，不在终端实时回显；查看完整日志判断实际通过数。
 
-默认不经 shell，保持 v1 行为；需要管道时显式传 `bash -o pipefail -c 'your-check | tee your-log'`。v2 记录创建检查时用 `run --version 2`（与 `plan --version 2` 对应），会拒绝未启用 `pipefail` 的 shell 管道：覆盖选项簇、带参数长选项、`-c` 后选项、env/command/exec 包装、脚本与 shebang 脚本内管道、嵌套 shell/eval/点源脚本体，以及短路/子 shell/条件分支中未生效的 `set -o pipefail`；合法 case 分支、算术/正则 `|`、重定向 `>|`、引号/注释与复合命令中生效的 `set -o pipefail` 放行；`command`/`builtin` 解包、here-doc 数据、数组赋值与全分支/循环生效的 pipefail 放行，未展开的 eval/嵌套 shell 变量体和 stdin/here-string shell 调用被拒。v2 检查核验同样复验该约束，规则细节见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)。包装器无法挽回命令内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。
+默认不经 shell，保持 v1 行为；需要管道时显式传 `bash -o pipefail -c 'your-check | tee your-log'`。v2 记录创建检查时用 `run --version 2`（与 `plan --version 2` 对应），用同一套 fail-closed 解析器拒绝未启用 `pipefail` 的 shell 管道：覆盖选项簇、带参数长选项、`-c` 后选项、`-s`/无脚本 stdin 模式、env 选项簇与 `-S`/`--split-string` 拆分串、command/exec/builtin 包装、脚本与 shebang 脚本内管道、嵌套 shell/eval/点源脚本体，以及短路/子 shell/条件/循环分支中未生效的 `set -o pipefail`；here-doc 分隔符按 shell quote removal/ANSI-C 解码，带引号正文作数据、未带引号正文只分析命令替换；`case` 带引号模式按字面量匹配，只有未加引号的 `*` 是默认模式；`break`/`continue`/`return`/`exit` 之后的同列表 `set` 不生效；只拒绝可达路径上入口 `pipefail` 关闭的管道，因此 `if true` 不可达 `else` 与确定匹配 `case` 的不可达分支不误拒；合法 case 分支、算术/正则 `|`、重定向 `>|`、引号/注释与复合命令中生效的 `set -o pipefail` 放行；`command`/`builtin` 解包、数组赋值与全可达分支/循环生效的 pipefail 放行；未展开的 eval/嵌套 shell 变量体、extglob 或无法解析的语法、动态/不可读脚本或进程替换路径、stdin/here-string/here-doc shell 调用被拒。v2 检查核验同样复验该约束，且要求 `result.json` 的 `argv` 为非空字符串列表。规则细节见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)。包装器无法挽回命令内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。
 
 ## 组件执行记录
 

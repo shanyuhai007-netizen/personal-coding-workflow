@@ -64,6 +64,18 @@ def reviewer_key(value):
     return ' '.join(value.split()) if isinstance(value, str) else ''
 
 
+def finding_id_key(value):
+    """Canonical finding id: a stable non-empty token without padding or whitespace variants."""
+    if not isinstance(value, str) or not value:
+        raise ValueError('Finding needs a stable non-empty id')
+    if value != value.strip() or any(character.isspace() for character in value):
+        raise ValueError('Finding id must not contain whitespace or padding: ' + repr(value))
+    return value
+
+
+REVIEW_IDENTITY_KEYS = ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
+
+
 @contextmanager
 def locked(path):
     path = Path(path).resolve()
@@ -320,10 +332,7 @@ def review_input(task, stage):
 
 
 def review_identity_keys(record):
-    keys = ['tree', 'acceptance', 'acceptance_revision', 'conditions']
-    if 'head' in record:
-        keys.append('head')
-    return keys
+    return [key for key in REVIEW_IDENTITY_KEYS if key in record]
 
 
 def dispatch_round(stage, reviewed, void_reason):
@@ -404,7 +413,8 @@ def collected_finding_reporters(task):
     collected = {}
     for finding_id, entry in (task.get('findings') or {}).items():
         if isinstance(entry, dict):
-            collected[finding_id] = finding_reporters(entry)
+            canonical = finding_id_key(finding_id) if isinstance(finding_id, str) and finding_id else finding_id
+            collected[canonical] = finding_reporters(entry)
     return collected
 
 
@@ -412,20 +422,18 @@ def v2_finding(reviewer_id, item, prior_reporters=()):
     """Normalize one v2 finding; missing ids, severities or dispositions are refused, never ignored."""
     if not isinstance(item, dict):
         raise ValueError('Finding must be a JSON object')
-    finding_id = item.get('id')
-    if not isinstance(finding_id, str) or not finding_id.strip():
-        raise ValueError('Finding needs a stable non-empty id')
+    finding_id = finding_id_key(item.get('id'))
     severity = item.get('severity')
     if severity not in V2_SEVERITIES:
-        raise ValueError('Finding ' + finding_id.strip() + ' has missing or unknown severity: ' + repr(severity))
+        raise ValueError('Finding ' + finding_id + ' has missing or unknown severity: ' + repr(severity))
     raw_category = item.get('category', '')
     if raw_category is None:
         raw_category = ''
     if not isinstance(raw_category, str):
-        raise ValueError('Finding ' + finding_id.strip() + ' category must be a string')
+        raise ValueError('Finding ' + finding_id + ' category must be a string')
     category = re.sub(r'[\s_]+', '-', raw_category.strip().lower()).strip('-')
     if category and category not in ALLOWED_FINDING_CATEGORIES:
-        raise ValueError('Finding ' + finding_id.strip() + ' has unknown category: ' + repr(raw_category))
+        raise ValueError('Finding ' + finding_id + ' has unknown category: ' + repr(raw_category))
     sensitive = (item.get('security') is True or item.get('data_risk') is True
                  or item.get('data-risk') is True or item.get('security_risk') is True
                  or category in SENSITIVE_FINDING_CATEGORIES)
@@ -462,7 +470,7 @@ def v2_finding(reviewer_id, item, prior_reporters=()):
     else:
         blocking, kind = False, 'suggestion'
     summary = item.get('summary', item.get('description', item.get('title', '')))
-    return {'id': finding_id.strip(), 'severity': severity, 'blocking': blocking, 'kind': kind,
+    return {'id': finding_id, 'severity': severity, 'blocking': blocking, 'kind': kind,
             'summary': summary if isinstance(summary, str) else ''}
 
 
@@ -481,15 +489,35 @@ def validate_v2_report(report, reviewer_id, prior_reporters=None):
     if not isinstance(findings, list):
         raise ValueError('Reviewer report findings must be a list')
     normalized = []
-    seen = set()
+    seen = {}
+    seen_folds = {}
     prior_reporters = prior_reporters or {}
+    canonical_prior = {}
+    prior_folds = {}
+    for key, value in prior_reporters.items():
+        try:
+            canonical = finding_id_key(key)
+        except ValueError:
+            canonical = str(key).strip()
+        canonical_prior[canonical] = value
+        prior_folds.setdefault(canonical.casefold(), canonical)
     for item in findings:
         raw_id = item.get('id') if isinstance(item, dict) else None
-        prior = prior_reporters.get(raw_id, ()) if isinstance(raw_id, str) else ()
+        canonical_id = finding_id_key(raw_id)
+        known = prior_folds.get(canonical_id.casefold())
+        if known is not None and known != canonical_id:
+            raise ValueError('Finding id ' + repr(canonical_id) +
+                             ' differs only by case from existing finding ' + repr(known))
+        seen_known = seen_folds.get(canonical_id.casefold())
+        if seen_known is not None and seen_known != canonical_id:
+            raise ValueError('Finding id ' + repr(canonical_id) +
+                             ' differs only by case from another finding in this report: ' + repr(seen_known))
+        prior = canonical_prior.get(canonical_id, ())
         finding = v2_finding(reviewer_id, item, prior)
         if finding['id'] in seen:
             raise ValueError('Duplicate finding id in one report: ' + finding['id'])
-        seen.add(finding['id'])
+        seen[finding['id']] = finding['id']
+        seen_folds[finding['id'].casefold()] = finding['id']
         normalized.append(finding)
     counts = {'blocking': sum(1 for f in normalized if f['kind'] == 'blocking'),
               'conditional': sum(1 for f in normalized if f['kind'] == 'conditional'),
@@ -500,8 +528,7 @@ def validate_v2_report(report, reviewer_id, prior_reporters=None):
 def review_round_key(receipt):
     """Identity of one review round on one axis: tree, commit, acceptance and reviewer."""
     current = receipt['input_identity']
-    key = {name: current.get(name) for name in ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
-           if name in current}
+    key = {name: current.get(name) for name in REVIEW_IDENTITY_KEYS if name in current}
     key['reviewer_id'] = reviewer_key(receipt['reviewer_id'])
     return key
 
@@ -512,11 +539,11 @@ def raw_review_round_key(receipt):
         return None
     current = receipt.get('input_identity')
     reviewer_id = receipt.get('reviewer_id')
-    required = {'tree', 'head', 'acceptance', 'acceptance_revision', 'conditions'}
+    required = set(REVIEW_IDENTITY_KEYS)
     if (not isinstance(current, dict) or not required <= set(current)
             or not isinstance(reviewer_id, str) or not reviewer_id.strip()):
         return None
-    key = {name: current.get(name) for name in ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')}
+    key = {name: current.get(name) for name in REVIEW_IDENTITY_KEYS}
     key['reviewer_id'] = reviewer_key(reviewer_id)
     return key
 
@@ -592,11 +619,8 @@ def record_findings(task, stage, findings, report, reviewer_id):
                 entry['reopened_by'] = reviewer_id
             if item['blocking']:
                 entry['blocking'] = True
-                entry['severity'] = item['severity']
-                entry['kind'] = item['kind']
-            elif not entry.get('blocking'):
-                entry['severity'] = item['severity']
-                entry['kind'] = item['kind']
+            entry['severity'] = item['severity']
+            entry['kind'] = item['kind']
             if item.get('summary'):
                 entry['summary'] = item['summary']
         ledger[item['id']] = entry
@@ -613,30 +637,34 @@ def settle_round(stage, status, counts):
 def verify_review(task, stage, receipt, parent):
     if not receipt.get('review'):
         raise ValueError('Independent reviewer report required; pass --review with the reviewer output')
-    reviewer_id = normalize_reviewer_id(receipt.get('reviewer_id'))
-    receipt['reviewer_id'] = reviewer_id
+    if is_v2(task):
+        reviewer_id = normalize_reviewer_id(receipt.get('reviewer_id'))
+        receipt['reviewer_id'] = reviewer_id
+    else:
+        reviewer_id = receipt.get('reviewer_id')
     ref = receipt['review']
     ev.verify_artifact(parent, ref)
     report = read(ev.resolve_file(parent, ref['path']))
     current = review_input(task, stage)
     if not isinstance(report, dict):
         raise ValueError('Reviewer report must be a JSON object')
-    identity_keys = ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
     if (report.get('reviewed') != current
             or any(receipt['input_identity'].get(key) != current[key]
-                   for key in identity_keys if key in current)):
+                   for key in REVIEW_IDENTITY_KEYS if key in current)):
         raise ValueError('Reviewer report does not bind current review inputs; request an independent recheck')
-    try:
-        report_reviewer = normalize_reviewer_id(report.get('reviewer_id'))
-    except ValueError:
-        report_reviewer = report.get('reviewer_id')
-    if report_reviewer != reviewer_id:
+    if is_v2(task):
+        try:
+            report_reviewer = normalize_reviewer_id(report.get('reviewer_id'))
+        except ValueError:
+            report_reviewer = report.get('reviewer_id')
+        if report_reviewer != reviewer_id:
+            raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
+    elif report.get('reviewer_id') != reviewer_id:
         raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
     if is_v2(task):
         findings, counts = validate_v2_report(report, reviewer_id, collected_finding_reporters(task))
         review_key = {key: receipt['input_identity'].get(key)
-                      for key in ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
-                      if key in current}
+                      for key in REVIEW_IDENTITY_KEYS if key in current}
         review_key['reviewer_id'] = reviewer_id
         if report.get('verdict') == 'fail':
             raise ReviewRoundFailed('Reviewer report carries a failing verdict; the round registers as failed',
@@ -656,10 +684,16 @@ def verify_review(task, stage, receipt, parent):
             raise ValueError('Report claims a passing verdict with ' + str(counts['blocking']) +
                              ' blocking findings still open; necessary findings must be cleared before the verdict is pass')
     prior = stage.get('last_review', {})
+    if is_v2(task):
+        prior_reviewer = reviewer_key(prior.get('reviewer_id'))
+        report_identity = reviewer_id
+    else:
+        prior_reviewer = prior.get('reviewer_id')
+        report_identity = report.get('reviewer_id')
     if (prior.get('tree') == report['reviewed']['tree']
             and (prior.get('acceptance') != current['acceptance']
                  or prior.get('acceptance_revision') != current['acceptance_revision'])
-            and reviewer_key(prior.get('reviewer_id')) != reviewer_id):
+            and prior_reviewer != report_identity):
         reason = report.get('replacement_reason')
         if not isinstance(reason, str) or not reason.strip() or report.get('scope') != 'full':
             raise ValueError('Acceptance-only changes need the original reviewer or a documented full replacement review')
@@ -780,9 +814,11 @@ def verify_receipt(task, stage, receipt_path):
     if stage.get('independent'):
         if (receipt['independent'] is not True
                 or not isinstance(receipt.get('reviewer_id'), str)
-                or not reviewer_key(receipt.get('reviewer_id'))):
+                or (not reviewer_key(receipt.get('reviewer_id')) if is_v2(task)
+                    else not receipt.get('reviewer_id').strip())):
             raise ValueError('Independent reviewer required')
-        receipt['reviewer_id'] = normalize_reviewer_id(receipt.get('reviewer_id'))
+        if is_v2(task):
+            receipt['reviewer_id'] = normalize_reviewer_id(receipt.get('reviewer_id'))
     if stage['id'] in REVIEW_AXES:
         receipt['review_report'] = verify_review(task, stage, receipt, receipt_path.parent)
     elif receipt.get('review'):
@@ -804,8 +840,13 @@ def receipt_problems(task, stage):
         if stage.get('independent'):
             others = [read(p) for s in task['stages'] if s['id'] in ('standards', 'spec-review')
                       and s['id'] != stage['id'] and s['status'] == 'passed' for p in s['receipts']]
-            if any(reviewer_key(a.get('reviewer_id')) == reviewer_key(b.get('reviewer_id'))
-                   for a in receipts for b in others):
+            if is_v2(task):
+                same_reviewer = any(reviewer_key(a.get('reviewer_id')) == reviewer_key(b.get('reviewer_id'))
+                                    for a in receipts for b in others)
+            else:
+                same_reviewer = any(a.get('reviewer_id') == b.get('reviewer_id')
+                                    for a in receipts for b in others)
+            if same_reviewer:
                 raise ValueError('Standards and Spec require separate reviewers')
         return []
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1276,9 +1317,8 @@ def operate(args):
                 except ValueError:
                     current_inputs = None
                 if current_inputs is not None:
-                    identity_keys = ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
                     for key in submitted_review_keys(task, stage, args.receipt):
-                        if (all(key.get(name) == current_inputs.get(name) for name in identity_keys)
+                        if (all(key.get(name) == current_inputs.get(name) for name in REVIEW_IDENTITY_KEYS)
                                 and duplicate_review_round(stage, key)):
                             raise DuplicateReviewRound('Duplicate review round on ' + stage['id'] +
                                                        ': the same tree, commit, acceptance and reviewer already '
@@ -1425,7 +1465,8 @@ def receipt(args):
                       ([{**ev.artifact(args.doctor_check), 'role': 'doctor'}] if args.doctor_check else []),
             'observed_event_ref': event_ref, 'artifacts': [ev.artifact(p) for p in args.artifact],
             'independent': args.independent,
-            'reviewer_id': (normalize_reviewer_id(args.reviewer_id) if args.reviewer_id.strip() else ''),
+            'reviewer_id': ((normalize_reviewer_id(args.reviewer_id) if args.reviewer_id.strip() else '')
+                            if is_v2(task) else args.reviewer_id),
             'at': time.time(),
             'attestation': 'caller-declared; source/event hashes do not prove method quality'}
     if args.reuse_check:
@@ -1722,6 +1763,112 @@ def release_host_dispatch_lock(record_path, host, dispatch_id):
             path.unlink()
 
 
+def host_dispatch_intervals_path(host):
+    return dispatch_state_root() / 'locks' / ('dispatch-' + digest({'host': host})[:24] + '-intervals.json')
+
+
+def dispatch_interval_overlaps(start, end, other_start, other_end):
+    return (end is None or other_start < end) and (other_end is None or start < other_end)
+
+
+def read_dispatch_intervals(intervals_path, host):
+    """Read the per-host coding interval registry; malformed state fails closed."""
+    if not intervals_path.exists():
+        return [], False
+    try:
+        data = read(intervals_path)
+    except (OSError, ValueError) as exc:
+        raise ValueError('Dispatch interval registry unreadable for host ' + host + ': ' + str(exc))
+    if not isinstance(data, dict) or not isinstance(data.get('intervals'), list):
+        raise ValueError('Dispatch interval registry malformed for host ' + host)
+    entries = []
+    for item in data['intervals']:
+        if not isinstance(item, dict):
+            raise ValueError('Dispatch interval registry entry malformed for host ' + host)
+        entries.append(item)
+    return entries, True
+
+
+def prune_dispatch_intervals(entries):
+    """Drop stale active entries whose dispatch row was never persisted (crashed save)."""
+    kept = []
+    for item in entries:
+        if not item.get('ended_at'):
+            record_path = item.get('record')
+            dispatch_id = item.get('dispatch_id')
+            row = None
+            try:
+                other = read(record_path)
+                row = next((candidate for candidate in other.get('dispatches', [])
+                            if isinstance(candidate, dict) and candidate.get('id') == dispatch_id), None)
+            except (OSError, ValueError, TypeError, AttributeError):
+                row = None
+            if row is None:
+                continue
+        kept.append(item)
+    return kept
+
+
+def save_dispatch_intervals(intervals_path, host, entries):
+    save(intervals_path, {'host': host, 'intervals': entries})
+
+
+def restore_dispatch_intervals(intervals_path, host, had_file, entries):
+    if had_file:
+        save_dispatch_intervals(intervals_path, host, entries)
+    else:
+        try:
+            intervals_path.unlink()
+        except OSError:
+            pass
+
+
+def upsert_dispatch_interval(entries, entry):
+    result = []
+    replaced = False
+    for item in entries:
+        if (item.get('record') == entry['record']
+                and item.get('dispatch_id') == entry['dispatch_id']):
+            if not replaced:
+                result.append(entry)
+                replaced = True
+        else:
+            result.append(item)
+    if not replaced:
+        result.append(entry)
+    return result
+
+
+def dispatch_overlap_problem(host, record_ref, dispatch_id, started, ended, entries, active_lock):
+    """Check one coding interval against cross-record intervals and the active host lock."""
+    if active_lock is not None:
+        active_record = active_lock.get('record')
+        active_id = active_lock.get('dispatch_id')
+        if not (active_record == record_ref and active_id == dispatch_id):
+            try:
+                active_start = parse_dispatch_time(active_lock.get('started_at'), 'started_at')
+            except ValueError:
+                raise ValueError('Active dispatch lock on host ' + host +
+                                 ' has an invalid interval; reconcile before dispatch')
+            if dispatch_interval_overlaps(started, ended, active_start, None):
+                return ('Coding dispatch interval overlap with active coding worker on host ' + host +
+                        ' (' + str(active_id) + '); keep one active coding worker per host')
+    for item in entries:
+        if item.get('record') == record_ref and item.get('dispatch_id') == dispatch_id:
+            continue
+        try:
+            other_start = parse_dispatch_time(item.get('started_at'), 'started_at')
+            other_end = None
+            if item.get('ended_at'):
+                other_end = parse_dispatch_time(item.get('ended_at'), 'ended_at')
+        except ValueError as exc:
+            raise ValueError('Dispatch interval registry entry on host ' + host + ' is invalid: ' + str(exc))
+        if dispatch_interval_overlaps(started, ended, other_start, other_end):
+            return ('Coding dispatch interval overlap with worker on host ' + host + ' (' +
+                    str(item.get('dispatch_id')) + '); keep one active coding worker per host')
+    return None
+
+
 def record_dispatch(args):
     """Record one dispatch/ticket-to-session association, or close its ownership interval."""
     with locked(args.record) as path:
@@ -1729,6 +1876,7 @@ def record_dispatch(args):
         if not is_v2(task):
             raise ValueError('Dispatch records require an explicitly selected v2 plan record')
         dispatches = task.setdefault('dispatches', [])
+        record_ref = str(Path(path).resolve())
         if args.dispatch_id:
             existing = next((item for item in dispatches if item.get('id') == args.dispatch_id), None)
             if existing is None:
@@ -1744,14 +1892,48 @@ def record_dispatch(args):
                 raise ValueError('Dispatch ended_at cannot precede started_at')
             if ended > datetime.now(timezone.utc):
                 raise ValueError('Dispatch ended_at cannot be in the future')
-            existing['ended_at'] = ended_raw
             try:
                 kind = dispatch_role_kind(str(existing.get('role', '')))
             except ValueError:
                 kind = 'coding'
-            save(path, task)
             if kind == 'coding':
-                release_host_dispatch_lock(path, existing.get('host', ''), existing['id'])
+                host = str(existing.get('host', ''))
+                lock_path = host_dispatch_lock_path(host)
+                intervals_path = host_dispatch_intervals_path(host)
+                with locked(lock_path) as host_lock:
+                    entries, had_file = read_dispatch_intervals(intervals_path, host)
+                    entries = prune_dispatch_intervals(entries)
+                    old_entries = list(entries)
+                    active = active_host_dispatch_lock(host_lock)
+                    problem = dispatch_overlap_problem(host, record_ref, existing['id'], started, ended,
+                                                       entries, active)
+                    if problem:
+                        raise ValueError(problem)
+                    entry = {'host': host, 'record': record_ref, 'dispatch_id': existing['id'],
+                             'role': existing.get('role', ''), 'started_at': existing.get('started_at'),
+                             'ended_at': ended_raw}
+                    new_entries = upsert_dispatch_interval(entries, entry)
+                    existing['ended_at'] = ended_raw
+                    try:
+                        save_dispatch_intervals(intervals_path, host, new_entries)
+                        save(path, task)
+                    except BaseException:
+                        restore_dispatch_intervals(intervals_path, host, had_file, old_entries)
+                        raise
+                    try:
+                        current = read(host_lock)
+                    except (OSError, ValueError):
+                        current = None
+                    if (isinstance(current, dict) and current.get('record') == record_ref
+                            and current.get('dispatch_id') == existing['id']):
+                        try:
+                            host_lock.unlink()
+                        except OSError:
+                            pass
+                print(existing['id'])
+                return 0
+            existing['ended_at'] = ended_raw
+            save(path, task)
             print(existing['id'])
             return 0
         role = args.role.strip()
@@ -1785,58 +1967,63 @@ def record_dispatch(args):
                 'started_at': started_raw, 'ended_at': ended_raw,
                 'experiment_group': experiment_group, 'at': time.time()}
         if kind == 'coding':
-            for existing in dispatches:
-                if existing.get('host') != host:
-                    continue
-                try:
-                    existing_kind = dispatch_role_kind(str(existing.get('role', '')))
-                except ValueError:
-                    existing_kind = 'coding'
-                if existing_kind != 'coding':
-                    continue
-                try:
-                    existing_start = parse_dispatch_time(existing.get('started_at'), 'started_at')
-                except ValueError:
-                    existing_start = started
-                existing_end = None
-                if existing.get('ended_at'):
-                    try:
-                        existing_end = parse_dispatch_time(existing.get('ended_at'), 'ended_at')
-                    except ValueError:
-                        existing_end = None
-                overlaps = ((existing_end is None or started < existing_end)
-                            and (ended is None or existing_start < ended))
-                if overlaps:
-                    raise ValueError('Coding dispatch interval overlap with worker on host ' + host +
-                                     ' (' + str(existing.get('id')) +
-                                     '); keep one active coding worker per host')
-        if kind == 'coding' and ended_raw is None:
             lock_path = host_dispatch_lock_path(host)
+            intervals_path = host_dispatch_intervals_path(host)
             with locked(lock_path) as host_lock:
-                existing = active_host_dispatch_lock(host_lock)
-                if existing:
-                    raise ValueError('Active coding worker already owns host ' + host + ' (' +
-                                     str(existing.get('dispatch_id')) +
-                                     '); keep one active coding worker per host')
-                record_ref = str(Path(path).resolve())
-                save(host_lock, {'host': host, 'record': record_ref,
-                                 'dispatch_id': item['id'], 'ticket': item['ticket'],
-                                 'parent': item['parent'], 'role': item['role'],
-                                 'started_at': item['started_at'], 'at': time.time()})
+                entries, had_file = read_dispatch_intervals(intervals_path, host)
+                entries = prune_dispatch_intervals(entries)
+                old_entries = list(entries)
+                active = active_host_dispatch_lock(host_lock)
+                problem = dispatch_overlap_problem(host, record_ref, item['id'], started, ended,
+                                                   entries, active)
+                if problem is None:
+                    for existing in dispatches:
+                        if existing.get('id') == item['id'] or existing.get('host') != host:
+                            continue
+                        try:
+                            existing_kind = dispatch_role_kind(str(existing.get('role', '')))
+                        except ValueError:
+                            existing_kind = 'coding'
+                        if existing_kind != 'coding':
+                            continue
+                        try:
+                            existing_start = parse_dispatch_time(existing.get('started_at'), 'started_at')
+                            existing_end = None
+                            if existing.get('ended_at'):
+                                existing_end = parse_dispatch_time(existing.get('ended_at'), 'ended_at')
+                        except ValueError as exc:
+                            raise ValueError('Recorded dispatch interval on host ' + host + ' is invalid: ' + str(exc))
+                        if dispatch_interval_overlaps(started, ended, existing_start, existing_end):
+                            problem = ('Coding dispatch interval overlap with worker on host ' + host + ' (' +
+                                       str(existing.get('id')) + '); keep one active coding worker per host')
+                            break
+                if problem:
+                    raise ValueError(problem)
+                if ended_raw is None:
+                    save(host_lock, {'host': host, 'record': record_ref,
+                                     'dispatch_id': item['id'], 'ticket': item['ticket'],
+                                     'parent': item['parent'], 'role': item['role'],
+                                     'started_at': item['started_at'], 'at': time.time()})
+                entry = {'host': host, 'record': record_ref, 'dispatch_id': item['id'],
+                         'role': role, 'started_at': started_raw, 'ended_at': ended_raw}
+                new_entries = upsert_dispatch_interval(entries, entry)
                 try:
+                    save_dispatch_intervals(intervals_path, host, new_entries)
                     dispatches.append(item)
                     save(path, task)
                 except BaseException:
-                    try:
-                        current = read(host_lock)
-                    except (OSError, ValueError):
-                        current = None
-                    if (isinstance(current, dict) and current.get('record') == record_ref
-                            and current.get('dispatch_id') == item['id']):
+                    restore_dispatch_intervals(intervals_path, host, had_file, old_entries)
+                    if ended_raw is None:
                         try:
-                            host_lock.unlink()
-                        except OSError:
-                            pass
+                            current = read(host_lock)
+                        except (OSError, ValueError):
+                            current = None
+                        if (isinstance(current, dict) and current.get('record') == record_ref
+                                and current.get('dispatch_id') == item['id']):
+                            try:
+                                host_lock.unlink()
+                            except OSError:
+                                pass
                     raise
             print(item['id'])
             return 0
@@ -1845,16 +2032,16 @@ def record_dispatch(args):
         print(item['id'])
     return 0
 
-
 def close_finding(args):
     """Close one finding with a fix commit, current retest check and independent closure record."""
     with locked(args.record) as path:
         task = load(path)
         if not is_v2(task):
             raise ValueError('Finding closure records require an explicitly selected v2 plan record')
-        entry = task.get('findings', {}).get(args.finding_id)
+        finding_id = finding_id_key(args.finding_id)
+        entry = task.get('findings', {}).get(finding_id)
         if not isinstance(entry, dict):
-            raise ValueError('Unknown finding id: ' + args.finding_id)
+            raise ValueError('Unknown finding id: ' + finding_id)
         if not args.reviewer_id.strip():
             raise ValueError('Finding closure needs an independent reviewer id')
         reviewer = normalize_reviewer_id(args.reviewer_id)
@@ -1881,7 +2068,7 @@ def close_finding(args):
         entry['status'] = 'closed'
         entry['closed_at'] = closure['at']
         save(path, task)
-    print('Finding closed: ' + args.finding_id)
+    print('Finding closed: ' + finding_id)
     return 0
 
 

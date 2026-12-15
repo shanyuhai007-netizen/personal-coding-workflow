@@ -1611,5 +1611,140 @@ class MergeGateTests(unittest.TestCase):
         self.assertIn('project documentation', changed.stderr)
 
 
+    def test_finding_id_whitespace_and_case_variants_cannot_bypass_reporter_exclusion(self):
+        self.review_task(max_attempts=12)
+        first = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                              findings=[{'id': 'F2', 'severity': 'P3', 'summary': 'Initial advice'}])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        for label, variant in (('padded', ' F2 '), ('tab', '\tF2'), ('case', 'f2')):
+            with self.subTest(variant=label):
+                finding = {'id': variant, 'severity': 'P2', 'summary': 'Now non-blocking',
+                           'owner': 'owner-1', 'disposition': 'follow-up ticket',
+                           'non_blocking_confirmation': {'reviewer_id': 'reviewer-a',
+                                                         'evidence': 'closure.md'}}
+                refused = self.complete('standards', 'code-review', reviewer='reviewer-b',
+                                        findings=[finding])
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('Finding id', refused.stderr)
+        entry = self.state()['findings']['F2']
+        self.assertEqual((entry['severity'], entry['kind'], entry['blocking']), ('P3', 'suggestion', False))
+        self.assertEqual(entry['reviewer_ids'], ['reviewer-a'])
+        self.record = self.root / 'task-case-duplicate.json'
+        self.review_task(max_attempts=12)
+        duplicate = self.complete('standards', 'code-review', reviewer='reviewer-a',
+                                  findings=[{'id': 'F3', 'severity': 'P3', 'summary': 'First'}])
+        self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+        same_report = self.complete('standards', 'code-review', reviewer='reviewer-b',
+                                    findings=[{'id': 'F4', 'severity': 'P3', 'summary': 'One'},
+                                              {'id': 'f4', 'severity': 'P3', 'summary': 'Two'}])
+        self.assertNotEqual(same_report.returncode, 0)
+        self.assertIn('case', same_report.stderr.lower())
+
+    def test_blocking_finding_reclassification_updates_latest_severity_kind_and_keeps_blocking(self):
+        self.review_task(max_attempts=12)
+        failed = self.complete('standards', 'code-review', reviewer='reviewer-a', verdict='fail',
+                               findings=[{'id': 'F1', 'severity': 'P1', 'summary': 'Defect'}])
+        self.assertNotEqual(failed.returncode, 0)
+        entry = self.state()['findings']['F1']
+        self.assertEqual((entry['severity'], entry['kind'], entry['blocking']), ('P1', 'blocking', True))
+        self.commit('downgrade-fix.txt', 'fixed\n')
+        self.accept()
+        passed = self.complete('standards', 'code-review', reviewer='reviewer-b',
+                               findings=[{'id': 'F1', 'severity': 'P3', 'summary': 'Downgraded advice'}])
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        entry = self.state()['findings']['F1']
+        self.assertEqual((entry['severity'], entry['kind'], entry['blocking']), ('P3', 'suggestion', True))
+        self.assertEqual([report['severity'] for report in entry['reports']], ['P1', 'P3'])
+        self.assertEqual([report['kind'] for report in entry['reports']], ['blocking', 'suggestion'])
+
+    def test_cross_record_coding_dispatch_intervals_reject_overlaps_in_both_orders(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+
+        def iso(delta):
+            return (now + delta).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        self.review_task()
+        record_a = self.record
+        record_b = self.root / 'task-cross-b.json'
+        self.record = record_b
+        self.assertEqual(self.plan(version=2, max_attempts=12).returncode, 0)
+        host_a = 'cross-active-first'
+        active = self.cli('dispatch', record_a, '--role', 'implement', '--main-session', 'm-a',
+                          '--child-session', 'c-a', '--host', host_a,
+                          '--started-at', iso(timedelta(hours=-1)))
+        self.assertEqual(active.returncode, 0, active.stderr)
+        closed = self.cli('dispatch', record_b, '--role', 'implement', '--main-session', 'm-b',
+                          '--child-session', 'c-b', '--host', host_a,
+                          '--started-at', iso(timedelta(hours=-2)),
+                          '--ended-at', iso(timedelta(hours=-0.5)))
+        self.assertNotEqual(closed.returncode, 0)
+        self.assertIn('overlap', closed.stderr.lower())
+        self.assertEqual(json.loads(record_b.read_text())['dispatches'], [])
+
+        host_b = 'cross-closed-first'
+        record_c = self.root / 'task-cross-c.json'
+        closed_first = self.cli('dispatch', record_b, '--role', 'implement', '--main-session', 'm-b2',
+                                '--child-session', 'c-b2', '--host', host_b,
+                                '--started-at', iso(timedelta(hours=-2)),
+                                '--ended-at', iso(timedelta(hours=-0.5)))
+        self.assertEqual(closed_first.returncode, 0, closed_first.stderr)
+        self.record = record_c
+        self.assertEqual(self.plan(version=2, max_attempts=12).returncode, 0)
+        active_later = self.cli('dispatch', record_c, '--role', 'implement', '--main-session', 'm-c',
+                                '--child-session', 'c-c', '--host', host_b,
+                                '--started-at', iso(timedelta(hours=-1)))
+        self.assertNotEqual(active_later.returncode, 0)
+        self.assertIn('overlap', active_later.stderr.lower())
+        self.assertEqual(json.loads(record_c.read_text())['dispatches'], [])
+
+        host_c = 'cross-sequential'
+        first = self.cli('dispatch', record_b, '--role', 'implement', '--main-session', 'm-s1',
+                         '--child-session', 'c-s1', '--host', host_c,
+                         '--started-at', iso(timedelta(hours=-6)),
+                         '--ended-at', iso(timedelta(hours=-5)))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.cli('dispatch', record_c, '--role', 'implement', '--main-session', 'm-s2',
+                          '--child-session', 'c-s2', '--host', host_c,
+                          '--started-at', iso(timedelta(hours=-5)),
+                          '--ended-at', iso(timedelta(hours=-4)))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        review = self.cli('dispatch', record_c, '--role', 'review', '--main-session', 'm-r',
+                          '--child-session', 'c-r', '--host', host_c,
+                          '--started-at', iso(timedelta(hours=-5.5)),
+                          '--ended-at', iso(timedelta(hours=-4.5)))
+        self.assertEqual(review.returncode, 0, review.stderr)
+        before = record_c.read_bytes()
+        future = self.cli('dispatch', record_c, '--role', 'implement', '--main-session', 'm-f',
+                          '--child-session', 'c-f', '--host', host_c,
+                          '--started-at', iso(timedelta(hours=-1)),
+                          '--ended-at', '2099-01-01T00:00:00Z')
+        self.assertNotEqual(future.returncode, 0)
+        self.assertIn('ended_at', future.stderr.lower())
+        self.assertEqual(record_c.read_bytes(), before)
+
+    def test_v1_reviewer_ids_keep_raw_byte_behavior(self):
+        self.review_task(version=None, max_attempts=12)
+        standards = self.complete('standards', 'code-review', reviewer=' reviewer-a ')
+        self.assertEqual(standards.returncode, 0, standards.stderr)
+        stage = self.stage_state('standards')
+        self.assertEqual(stage['last_review']['reviewer_id'], ' reviewer-a ')
+        self.assertEqual(json.loads(Path(stage['receipts'][0]).read_text())['reviewer_id'], ' reviewer-a ')
+        spec = self.complete('spec-review', 'code-review', reviewer='reviewer-a')
+        self.assertEqual(spec.returncode, 0, spec.stderr)
+        self.assertEqual(self.stage_state('spec-review')['last_review']['reviewer_id'], 'reviewer-a')
+
+    def test_review_identity_keys_share_one_module_constant(self):
+        sys.path.insert(0, str(self.script.parent))
+        import workflow
+        expected = ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
+        self.assertEqual(workflow.REVIEW_IDENTITY_KEYS, expected)
+        current = {key: 'value-' + key for key in expected}
+        receipt = {'input_identity': current, 'reviewer_id': ' reviewer-a '}
+        self.assertEqual(set(workflow.review_round_key(receipt)), set(expected) | {'reviewer_id'})
+        self.assertEqual(set(workflow.raw_review_round_key(receipt)), set(expected) | {'reviewer_id'})
+        self.assertEqual(workflow.review_identity_keys(current), list(expected))
+
+
 if __name__ == '__main__':
     unittest.main()

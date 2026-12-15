@@ -134,8 +134,12 @@ class V11DocContractTests(unittest.TestCase):
         self.assertNotIn('父需求是有独立用户验收的交付目标', flat(WORKFLOW))
         if GLOSSARY_PATH.is_file():
             self.assertIn('有独立用户验收的交付目标', flat(GLOSSARY))
-        self.assertIn('以仓库根目录 `GLOSSARY.md` 和 [WORKFLOW §4](../WORKFLOW.md#派工模板) 为唯一权威',
-                      flat(CONTEXT))
+        self.assertIn('术语定义以仓库根目录 [GLOSSARY.md](../GLOSSARY.md) 为唯一权威', flat(CONTEXT))
+        self.assertIn('到线处理规则以 [WORKFLOW §4](../WORKFLOW.md#派工模板) 为唯一权威', flat(CONTEXT))
+        if GLOSSARY_PATH.is_file():
+            self.assertIn('到线处理规则以 [WORKFLOW §4](WORKFLOW.md#派工模板) 的上下文与资源预算为唯一权威',
+                          flat(GLOSSARY))
+            self.assertNotIn('到线在最近安全边界封存票', flat(GLOSSARY))
 
     def test_internal_links_and_referenced_scripts_resolve(self):
         documents = [path for path in (ROOT / 'WORKFLOW.md', ROOT / 'ADAPTERS.md', GLOSSARY_PATH,
