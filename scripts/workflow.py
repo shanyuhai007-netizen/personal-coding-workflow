@@ -791,7 +791,7 @@ def verify_receipt(task, stage, receipt_path):
         tree = ev.code_tree(task['repo'])
         if is_v2(task):
             ev.verify_check(check_path, task['repo'], tree, head_value=ev.head(task['repo']),
-                            require_pipefail=True)
+                            require_trusted=True)
         else:
             check = read(check_path)
             if check['exit_code'] != 0 or check['tree_before'] != tree or check['tree_after'] != tree:
@@ -1034,7 +1034,7 @@ def closure_problems(task):
                 ev.verify_artifact(parent, closure.get('evidence'))
                 ev.verify_artifact(parent, closure.get('retest'))
                 retest = ev.resolve_file(parent, closure['retest']['path'])
-                ev.verify_check(retest, repo, tree, head_value=head_value, require_pipefail=True)
+                ev.verify_check(retest, repo, tree, head_value=head_value, require_trusted=True)
             except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
                 problems.append('finding ' + finding_id + ' closure invalid: ' + str(exc))
     return problems
@@ -2036,7 +2036,7 @@ def close_finding(args):
         head_value = ev.head(task['repo'])
         try:
             ev.verify_check(Path(args.retest).resolve(), task['repo'], tree, head_value=head_value,
-                            require_pipefail=True)
+                            require_trusted=True)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ValueError('Finding closure retest must pass on the current tree and commit: ' + str(exc))
         evidence = Path(args.evidence).resolve()

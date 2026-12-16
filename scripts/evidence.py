@@ -5,8 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -45,372 +43,236 @@ def is_ancestor(repo, ancestor, descendant='HEAD'):
 
 
 
-SHELLS = {'bash', 'sh', 'dash', 'zsh', 'ksh', 'mksh', 'ash', 'fish', 'csh', 'tcsh'}
-SHELL_WRAPPERS = {'env', 'command', 'exec', 'eval', 'source', '.', 'builtin'}
-LAUNCHER_WRAPPERS = {
-    'timeout', 'gtimeout', 'nice', 'nohup', 'stdbuf', 'setsid', 'ionice', 'taskset', 'chrt',
-    'flock', 'unbuffer', 'watch', 'xargs', 'parallel', 'chroot', 'sudo', 'doas', 'su',
-    'nsenter', 'unshare', 'time',
-}
-SHELL_RESERVED = {
-    'if', 'then', 'elif', 'else', 'fi', 'case', 'esac', 'for', 'select', 'while', 'until',
-    'do', 'done', 'in', 'function', 'time', 'coproc',
-}
-SHELL_STATE_BUILTINS = {
-    'set', 'shopt', 'trap', 'alias', 'unalias', 'enable', 'hash', 'declare', 'typeset',
-    'readonly', 'local', 'export', 'unset', 'return', 'break', 'continue',
-}
-ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(\+)?=')
-FIND_EXEC_OPTIONS = {'-exec', '-execdir', '-ok', '-okdir'}
-REWRITE_HINT = ("rewrite as direct argv (preferred, no shell) or as 'bash -o pipefail -c' "
-                "with a single simple command or pipeline")
+TRUSTED_CONFIG_NAME = 'trusted_executables.json'
+TRUSTED_STEP_GUIDANCE = (
+    "rewrite each check step as a direct argv list whose argv[0] is an exact absolute path "
+    "listed in trusted_executables.json (no command strings, shell interpretation, pipes, "
+    "redirection, globbing, variable expansion, or command substitution); commit the reviewed "
+    "trusted_executables.json at the repository root; subprogram-internal behavior is outside "
+    "this runner's gate"
+)
 
 
-class _SimpleShellError(ValueError):
-    """Shell text is outside the narrow v2 single-layer command/pipeline subset."""
-
-
-def _guard_message(detail):
-    if not detail.startswith('v2 pipefail guard'):
-        detail = 'v2 pipefail guard rejected: ' + detail
+def _trusted_message(detail):
+    if not detail.startswith('v2 trusted-executables guard rejected'):
+        detail = 'v2 trusted-executables guard rejected: ' + detail
     if 'direct argv' not in detail:
-        detail += '; ' + REWRITE_HINT
+        detail += '; ' + TRUSTED_STEP_GUIDANCE
+    if 'fail-closed' not in detail and 'fail closed' not in detail:
+        detail += '; fail-closed'
     return detail
 
 
-def _shebang_tokens(text):
-    try:
-        return shlex.split(text)
-    except ValueError:
-        return text.split()
+def _json_loads_strict(text):
+    def pairs_hook(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate JSON key: ' + key)
+            result[key] = value
+        return result
+    return json.loads(text, object_pairs_hook=pairs_hook)
 
 
-def _env_split_tokens(value):
-    try:
-        return shlex.split(value)
-    except ValueError:
-        return value.split()
-
-
-def _expand_env_args(args):
-    """Flatten args as env would see them, expanding -S/--split-string split strings."""
-    expanded = []
-    index = 0
-    while index < len(args):
-        token = args[index]
-        if token == '--':
-            expanded.extend(args[index + 1:])
-            break
-        if token.startswith('--split-string='):
-            expanded.extend(_env_split_tokens(token.split('=', 1)[1]))
-            index += 1
-            continue
-        if token == '--split-string':
-            if index + 1 < len(args):
-                expanded.extend(_env_split_tokens(args[index + 1]))
-                index += 2
-            else:
-                index += 1
-            continue
-        if token.startswith('--'):
-            if token in ('--unset', '--chdir', '--argv0') and index + 1 < len(args):
-                index += 2
-            else:
-                index += 1
-            continue
-        if token.startswith('-') and token != '-':
-            chars = token[1:]
-            position = 0
-            while position < len(chars):
-                char = chars[position]
-                if char in ('S', 'u', 'C'):
-                    attached = chars[position + 1:]
-                    if attached:
-                        value = attached
-                    elif index + 1 < len(args):
-                        index += 1
-                        value = args[index]
-                    else:
-                        value = ''
-                    if char == 'S' and value:
-                        expanded.extend(_env_split_tokens(value))
-                    break
-                position += 1
-            index += 1
-            continue
-        expanded.append(token)
-        index += 1
-    return expanded
-
-
-def _shebang_is_shell(line):
-    parts = _shebang_tokens(line)
-    if not parts:
+def _is_normalized_absolute_path(value):
+    if not isinstance(value, str) or not value:
         return False
-    first = Path(parts[0]).name
-    if first in SHELLS:
-        return True
-    if first != 'env':
+    if any(char in value for char in ('\x00', '\n', '\r')):
         return False
-    risky = SHELLS | SHELL_WRAPPERS | LAUNCHER_WRAPPERS
-    for token in _expand_env_args(parts[1:]):
-        if not token or token == '--' or token.startswith('-'):
-            continue
-        if ASSIGNMENT.match(token):
-            continue
-        return Path(token).name in risky or any(
-            Path(part).name in risky for part in _env_split_tokens(token))
-    return False
+    if not value.startswith('/') or value.endswith('/') or '//' in value:
+        return False
+    return all(part not in ('', '.', '..') for part in value.split('/')[1:])
 
 
-def _shell_shebang_file(path):
-    """Whether executing a file would run shell text (shebang shell or ENOEXEC text fallback)."""
+def load_trusted_config(repo):
+    """Load the checked repository's committed trusted_executables.json fail-closed."""
+    path = Path(repo).resolve() / TRUSTED_CONFIG_NAME
     try:
-        with path.open('rb') as handle:
-            first = handle.readline(512)
-    except OSError:
-        return False
-    if not first.startswith(b'#!'):
-        # Bash falls back to interpreting executable text files without a shebang as shell scripts.
-        return os.access(path, os.X_OK) and b'\x00' not in first
-    line = first[2:].decode('utf-8', 'replace').strip()
-    return _shebang_is_shell(line)
+        text = path.read_text(encoding='utf-8')
+    except OSError as exc:
+        raise ValueError(_trusted_message(
+            '%s is missing or unreadable at %s (fail-closed): %s' % (TRUSTED_CONFIG_NAME, path, exc)))
+    try:
+        config = _json_loads_strict(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(_trusted_message(
+            'invalid %s JSON (fail-closed): %s' % (TRUSTED_CONFIG_NAME, exc)))
+    if not isinstance(config, dict):
+        raise ValueError(_trusted_message('%s must be a JSON object (fail-closed)' % TRUSTED_CONFIG_NAME))
+    unknown = sorted(set(config) - {'trusted_executables', 'templates'})
+    if unknown:
+        raise ValueError(_trusted_message(
+            '%s has unknown keys %s (fail-closed)' % (TRUSTED_CONFIG_NAME, ', '.join(unknown))))
+    if 'trusted_executables' not in config:
+        raise ValueError(_trusted_message(
+            '%s must contain a trusted_executables list (fail-closed)' % TRUSTED_CONFIG_NAME))
+    executables = config['trusted_executables']
+    if not isinstance(executables, list) or not executables:
+        raise ValueError(_trusted_message(
+            'trusted_executables must be a non-empty list of normalized absolute executable paths (fail-closed)'))
+    trusted = set()
+    for item in executables:
+        if not isinstance(item, str) or not _is_normalized_absolute_path(item):
+            raise ValueError(_trusted_message(
+                'trusted_executables entry %r must be a normalized absolute executable path (fail-closed)' % (item,)))
+        if item in trusted:
+            raise ValueError(_trusted_message(
+                'trusted_executables contains duplicate entry %r (fail-closed)' % item))
+        trusted.add(item)
+    templates = {}
+    if 'templates' in config:
+        raw_templates = config['templates']
+        if not isinstance(raw_templates, dict):
+            raise ValueError(_trusted_message('templates must be a JSON object of fixed argv arrays (fail-closed)'))
+        for name, argv in raw_templates.items():
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ValueError(_trusted_message(
+                    'template names must be non-empty strings without padding (fail-closed)'))
+            if not isinstance(argv, list) or not argv or any(not isinstance(item, str) for item in argv):
+                raise ValueError(_trusted_message(
+                    'template %r must be a non-empty fixed argv list of strings (fail-closed)' % name))
+            if argv[0] not in trusted:
+                raise ValueError(_trusted_message(
+                    'template %r argv[0] %r must exactly match a trusted_executables entry (fail-closed)'
+                    % (name, argv[0])))
+            templates[name] = list(argv)
+    return trusted, templates
 
 
-def _is_shell_script(value, base):
-    path = Path(value)
-    if not path.is_absolute():
-        path = Path(base) / path
-    return path.is_file() and _shell_shebang_file(path)
-
-
-def _scan_simple_pipeline(body):
-    """Tokenize only a single simple command or pipeline; anything else fails closed."""
-    if not isinstance(body, str) or not body.strip():
-        raise _SimpleShellError('empty shell body is not a single simple command or pipeline')
-    if any(char in body for char in ('\x00', '\n', '\r')):
-        raise _SimpleShellError('multiline or NUL shell bodies are not a single-layer command or pipeline')
-    # Builtins such as let/printf -v/read evaluate array subscripts in their arguments,
-    # so hidden substitutions are refused even inside single quotes.
-    if '$' in body:
-        raise _SimpleShellError('command, parameter, or arithmetic expansion is not in the supported shell subset (including inside quotes)')
-    if '`' in body:
-        raise _SimpleShellError('backtick command substitution is not in the supported shell subset (including inside quotes)')
-    tokens = []
-    index = 0
-    length = len(body)
-    while index < length:
-        char = body[index]
-        if char in ' \t':
-            index += 1
-            continue
-        if char == '#':
-            break
-        if char == '|':
-            if index + 1 < length and body[index + 1] in '|&':
-                raise _SimpleShellError("compound list operator '||' or '|&' is not a single pipeline")
-            tokens.append(('pipe',))
-            index += 1
-            continue
-        if char in '<>':
-            raise _SimpleShellError('redirection, here-document/here-string, or process substitution is not in the supported shell subset')
-        if char in ';&':
-            raise _SimpleShellError("compound list/background operator ';' or '&' is not in the supported shell subset")
-        if char in '()':
-            raise _SimpleShellError('subshell, group, function definition, or extglob syntax is not in the supported shell subset')
-        if char == '`':
-            raise _SimpleShellError('backtick command substitution is not in the supported shell subset')
-        parts = []
-        quoted = False
-        while index < length:
-            char = body[index]
-            if char in ' \t|':
-                break
-            if char == "'":
-                quoted = True
-                end = body.find("'", index + 1)
-                if end < 0:
-                    raise _SimpleShellError('unterminated single quote in shell body')
-                parts.append(body[index + 1:end])
-                index = end + 1
-                continue
-            if char == '"':
-                quoted = True
-                index += 1
-                buffer = []
-                closed = False
-                while index < length:
-                    char = body[index]
-                    if char == '"':
-                        closed = True
-                        index += 1
-                        break
-                    if char == '\\':
-                        if index + 1 >= length:
-                            raise _SimpleShellError('dangling backslash in double-quoted shell word')
-                        following = body[index + 1]
-                        if following in '$`"\\':
-                            buffer.append(following)
-                        else:
-                            buffer.append('\\' + following)
-                        index += 2
-                        continue
-                    if char in '$`':
-                        raise _SimpleShellError('command/parameter/arithmetic expansion in double quotes is not in the supported shell subset')
-                    buffer.append(char)
-                    index += 1
-                if not closed:
-                    raise _SimpleShellError('unterminated double quote in shell body')
-                parts.append(''.join(buffer))
-                continue
-            if char == '\\':
-                if index + 1 >= length:
-                    raise _SimpleShellError('dangling backslash in shell word')
-                parts.append(body[index + 1])
-                index += 2
-                continue
-            if char == '$':
-                raise _SimpleShellError('command, parameter, or arithmetic expansion is not in the supported shell subset')
-            if char == '`':
-                raise _SimpleShellError('backtick command substitution is not in the supported shell subset')
-            if char in '<>':
-                raise _SimpleShellError('redirection, here-document/here-string, or process substitution is not in the supported shell subset')
-            if char in '; &()':
-                raise _SimpleShellError('compound list, control flow, subshell, or function syntax is not in the supported shell subset')
-            if char in '*?[]{}~':
-                raise _SimpleShellError('unquoted glob, brace, or tilde expansion is not in the supported shell subset')
-            if char == '!' and not parts and not quoted:
-                raise _SimpleShellError('pipeline negation/control operator is not in the supported shell subset')
-            if ord(char) < 32 and char != '\t':
-                raise _SimpleShellError('control characters are not allowed in a shell body')
-            parts.append(char)
-            index += 1
-        tokens.append(('word', ''.join(parts), quoted))
-    stages = []
-    current = []
-    for token in tokens:
-        if token[0] == 'pipe':
-            if not current:
-                raise _SimpleShellError('empty pipeline stage in shell body')
-            stages.append(current)
-            current = []
-        else:
-            current.append(token)
-    if not current:
-        raise _SimpleShellError('empty shell body or trailing pipe is not a single simple command or pipeline')
-    stages.append(current)
-    return stages
-
-
-def _command_word_problem(name, base):
-    """Why a command-position token is outside the supported subset, or None."""
-    if not name:
-        return 'empty command name in shell body'
-    if name in SHELL_RESERVED or name in ('!', '{', '}'):
-        return 'control flow, function definition, or compound command %r is not in the supported shell subset' % name
-    if ASSIGNMENT.match(name):
-        return 'shell variable assignment %r is not in the supported shell subset' % name
-    basename = Path(name).name
-    if name in SHELL_WRAPPERS or basename in SHELL_WRAPPERS:
-        return 'eval/source/exec/command/env wrapper %r is not in the supported shell subset' % name
-    if name in LAUNCHER_WRAPPERS or basename in LAUNCHER_WRAPPERS:
-        return 'launcher wrappers such as timeout/xargs (%r) are not in the supported shell subset' % name
-    if basename in SHELLS:
-        return 'nested shell invocation %r is not in the supported shell subset' % name
-    if name in SHELL_STATE_BUILTINS or basename in SHELL_STATE_BUILTINS:
-        return 'shell state/control builtin %r (including pipefail reset via set +o pipefail) is not in the supported shell subset' % name
-    if _is_shell_script(name, base):
-        return 'shell script execution %r is not in the supported shell subset' % name
-    return None
-
-
-def _argument_exec_problem(words, base, depth=0):
-    """Inspect argument-position nested command execution such as find -exec/xargs."""
-    if depth > 4 or not words or Path(words[0]).name not in ('find', 'gfind'):
-        return None
-    index = 1
-    while index < len(words):
-        if words[index] in FIND_EXEC_OPTIONS:
-            nested = []
-            cursor = index + 1
-            while cursor < len(words) and words[cursor] not in (';', '+'):
-                nested.append(words[cursor])
-                cursor += 1
-            if not nested:
-                return 'find %s requires a command and is not in the supported shell subset' % words[index]
-            problem = _command_word_problem(nested[0], base)
-            if problem:
-                return problem
-            problem = _argument_exec_problem(nested, base, depth + 1)
-            if problem:
-                return problem
-            index = cursor + 1
-            continue
-        index += 1
-    return None
-
-
-def _validate_simple_pipeline(body, base):
-    for stage in _scan_simple_pipeline(body):
-        words = [token[1] for token in stage]
-        problem = _command_word_problem(words[0], base)
-        if problem:
-            raise _SimpleShellError(problem)
-        problem = _argument_exec_problem(words, base)
-        if problem:
-            raise _SimpleShellError(problem)
-
-
-def shell_pipeline_problem(argv, base=None):
-    """v2 checks allow direct argv or one bash -o pipefail -c simple command/pipeline."""
-    if not argv:
-        return None
-    if not isinstance(argv, (list, tuple)) or any(not isinstance(item, str) for item in argv):
-        return _guard_message('argv must be a non-empty list of strings')
-    base = Path(base) if base is not None else Path.cwd()
+def _validate_argv(argv, trusted, label='argv'):
+    if not isinstance(argv, list) or not argv or any(not isinstance(item, str) for item in argv):
+        raise ValueError(_trusted_message('%s must be a non-empty argv list of strings' % label))
     first = argv[0]
-    if not first:
-        return _guard_message('empty executable in argv')
-    name = Path(first).name
-    if first in ('.', 'source') or name in SHELL_WRAPPERS:
-        return _guard_message('eval/source/exec/command/env wrapper invocation is not supported')
-    if name in LAUNCHER_WRAPPERS:
-        return _guard_message('launcher wrapper %r invocation is not supported' % name)
-    if name in SHELLS:
-        if name != 'bash':
-            return _guard_message('shell %r is not supported; only the exact form bash -o pipefail -c is accepted' % name)
-        if len(argv) != 5 or list(argv[1:4]) != ['-o', 'pipefail', '-c']:
-            return _guard_message("only the exact shell form 'bash -o pipefail -c <single simple command or pipeline>' is supported; shell scripts, stdin shells, extra options, nested shells, and other shells are rejected")
-        try:
-            _validate_simple_pipeline(argv[4], base)
-        except _SimpleShellError as exc:
-            return _guard_message(str(exc))
-        return None
-    if _is_shell_script(first, base):
-        return _guard_message('direct invocation of shell script %r is not supported' % first)
-    problem = _argument_exec_problem(list(argv), base)
-    if problem:
-        return _guard_message(problem)
-    return None
+    subject = 'argv[0]' if label == 'argv' else label + ' argv[0]'
+    if not first or not first.startswith('/'):
+        raise ValueError(_trusted_message(
+            '%s %r must be an exact absolute path listed in %s (bare names and relative paths are rejected)'
+            % (subject, first, TRUSTED_CONFIG_NAME)))
+    if first not in trusted:
+        raise ValueError(_trusted_message(
+            '%s %r is not listed in %s' % (subject, first, TRUSTED_CONFIG_NAME)))
+    return list(argv)
 
 
-def verify_check(result_path, repo, tree, head_value=None, require_pipefail=False):
+def validate_steps(steps, trusted, label='steps'):
+    if not isinstance(steps, list) or not steps:
+        raise ValueError(_trusted_message('%s must be a non-empty list of argv steps (fail-closed)' % label))
+    validated = []
+    for index, step in enumerate(steps, 1):
+        if isinstance(step, str):
+            raise ValueError(_trusted_message(
+                '%s step %d is a command string; command strings are not accepted' % (label, index)))
+        if not isinstance(step, list):
+            raise ValueError(_trusted_message(
+                '%s step %d must be an argv list of strings, not %s' % (label, index, type(step).__name__)))
+        validated.append(_validate_argv(step, trusted, '%s step %d' % (label, index)))
+    return validated
+
+
+def load_steps_file(path, trusted):
+    path = Path(path)
+    try:
+        text = path.read_text(encoding='utf-8')
+    except OSError as exc:
+        raise ValueError(_trusted_message('steps file %s is unreadable (fail-closed): %s' % (path, exc)))
+    try:
+        data = _json_loads_strict(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(_trusted_message('invalid steps file JSON %s (fail-closed): %s' % (path, exc)))
+    if not isinstance(data, dict):
+        raise ValueError(_trusted_message(
+            'steps file %s must be a JSON object with a steps list (fail-closed)' % path))
+    unknown = sorted(set(data) - {'steps'})
+    if unknown:
+        raise ValueError(_trusted_message(
+            'steps file %s has unknown keys %s (fail-closed)' % (path, ', '.join(unknown))))
+    if 'steps' not in data:
+        raise ValueError(_trusted_message('steps file %s must contain a steps list (fail-closed)' % path))
+    return validate_steps(data['steps'], trusted)
+
+
+def verify_check(result_path, repo, tree, head_value=None, require_trusted=False):
     """Verify a captured run result against the current tree and optional commit."""
     result_path = Path(result_path)
     result = json.loads(result_path.read_text())
-    if require_pipefail:
-        argv = result.get('argv')
-        if (not isinstance(argv, list) or not argv
-                or any(not isinstance(item, str) for item in argv)):
-            raise ValueError('Check result argv must be a non-empty list of strings for pipefail verification')
-        problem = shell_pipeline_problem(argv, result.get('cwd') or repo)
-        if problem:
-            raise ValueError(problem)
+    if require_trusted:
+        trusted, _ = load_trusted_config(repo)
+        if not isinstance(result, dict):
+            raise ValueError(_trusted_message('v2 check result must be a JSON object'))
+        allowed = {'version', 'cwd', 'head', 'tree_before', 'tree_after', 'exit_code',
+                   'started_at', 'duration_seconds', 'steps'}
+        if 'command' in result:
+            raise ValueError(_trusted_message(
+                'v2 check result uses a command string; command strings are not accepted'))
+        unknown = sorted(set(result) - allowed)
+        if unknown:
+            raise ValueError(_trusted_message(
+                'v2 check result has unsupported fields: ' + ', '.join(unknown)))
+        if result.get('version') != 2:
+            raise ValueError(_trusted_message('v2 check result must record version 2 steps schema'))
+        required = {'version', 'cwd', 'head', 'tree_before', 'tree_after', 'exit_code',
+                    'started_at', 'duration_seconds', 'steps'}
+        missing = sorted(required - set(result))
+        if missing:
+            raise ValueError(_trusted_message(
+                'v2 check result missing fields: ' + ', '.join(missing)))
+        if type(result.get('exit_code')) is not int:
+            raise ValueError(_trusted_message('v2 check result exit_code must be an integer'))
+        steps = result.get('steps')
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(_trusted_message(
+                'v2 check result steps must be a non-empty list of argv steps'))
+        allowed_step = {'index', 'argv', 'returncode', 'stdout', 'stderr', 'stdout_sha256',
+                        'stderr_sha256', 'started_at', 'duration_seconds', 'template'}
+        required_step = {'argv', 'returncode', 'stdout', 'stderr', 'stdout_sha256', 'stderr_sha256'}
+        for position, step in enumerate(steps, 1):
+            if isinstance(step, str):
+                raise ValueError(_trusted_message(
+                    'result step %d is a command string; command strings are not accepted' % position))
+            if not isinstance(step, dict):
+                raise ValueError(_trusted_message(
+                    'result step %d must be an object with an argv list' % position))
+            if 'command' in step:
+                raise ValueError(_trusted_message(
+                    'result step %d uses a command string; command strings are not accepted' % position))
+            unknown_step = sorted(set(step) - allowed_step)
+            if unknown_step:
+                raise ValueError(_trusted_message(
+                    'result step %d has unsupported fields: %s' % (position, ', '.join(unknown_step))))
+            missing_step = sorted(required_step - set(step))
+            if missing_step:
+                raise ValueError(_trusted_message(
+                    'result step %d missing fields: %s' % (position, ', '.join(missing_step))))
+            if 'index' in step and (type(step['index']) is not int or step['index'] != position):
+                raise ValueError(_trusted_message(
+                    'result step %d index must equal its sequence position' % position))
+            argv = step.get('argv')
+            if not isinstance(argv, list) or not argv or any(not isinstance(item, str) for item in argv):
+                raise ValueError(_trusted_message(
+                    'result step %d argv must be a non-empty list of strings' % position))
+            _validate_argv(argv, trusted, 'result step %d' % position)
+            returncode = step.get('returncode')
+            if type(returncode) is not int:
+                raise ValueError(_trusted_message(
+                    'result step %d returncode must be an integer' % position))
+            if returncode != 0:
+                raise ValueError('Failed verification step %d (returncode %d)' % (position, returncode))
+            for stream in ('stdout', 'stderr'):
+                name = step.get(stream)
+                digest = step.get(stream + '_sha256')
+                if not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..'):
+                    raise ValueError('Result %s file name is invalid for step %d' % (stream, position))
+                log_path = result_path.parent / name
+                if not log_path.is_file() or not isinstance(digest, str) or sha(log_path) != digest:
+                    raise ValueError('Check %s changed for step %d' % (stream, position))
+            if 'template' in step and (not isinstance(step['template'], str) or not step['template']):
+                raise ValueError(_trusted_message(
+                    'result step %d template must be a non-empty string' % position))
     if result['exit_code'] != 0 or result['tree_before'] != tree or result['tree_after'] != tree:
         raise ValueError('Failed or stale verification check')
     if head_value is not None and result.get('head') != head_value:
         raise ValueError('Stale verification check commit; re-run checks on the current HEAD')
-    if result['output_sha256'] != sha(result_path.parent / 'output.log'):
+    if not require_trusted and result['output_sha256'] != sha(result_path.parent / 'output.log'):
         raise ValueError('Check output changed')
     return result
 
@@ -464,35 +326,97 @@ def snapshot(repo, base, out):
     return 0
 
 
-def run_check(repo, out, argv, require_pipefail=False):
+def _run_trusted_steps(repo, out, plan):
     repo = outside_repo(repo, out)
-    if not argv:
-        raise ValueError('A command is required after --')
-    if require_pipefail:
-        problem = shell_pipeline_problem(argv, repo)
-        if problem:
-            raise ValueError(problem)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     before = code_tree(repo)
-    start = time.time()
-    # No shell wrapper: capture the command status rather than tail/tee status.
-    with (out / 'output.log').open('wb') as log:
-        try:
-            process = subprocess.run(argv, cwd=repo, stdout=log, stderr=subprocess.STDOUT)
-            status = process.returncode
-        except OSError as exc:
-            log.write(str(exc).encode())
-            status = 127
+    overall_start = time.time()
+    results = []
+    overall_exit = 0
+    for index, item in enumerate(plan, 1):
+        argv = item['argv']
+        stdout_name = 'step-%d.stdout.log' % index
+        stderr_name = 'step-%d.stderr.log' % index
+        stdout_path = out / stdout_name
+        stderr_path = out / stderr_name
+        started = time.time()
+        status = 0
+        # Direct exec of the configured absolute path: no shell, no PATH lookup.
+        with stdout_path.open('wb') as stdout_log, stderr_path.open('wb') as stderr_log:
+            try:
+                process = subprocess.run(argv, cwd=repo, stdout=stdout_log, stderr=stderr_log,
+                                         shell=False, executable=argv[0])
+                status = process.returncode
+            except OSError as exc:
+                stderr_log.write(str(exc).encode())
+                status = 127
+        entry = {
+            'index': index, 'argv': argv, 'returncode': status,
+            'stdout': stdout_name, 'stderr': stderr_name,
+            'stdout_sha256': sha(stdout_path), 'stderr_sha256': sha(stderr_path),
+            'started_at': started, 'duration_seconds': time.time() - started,
+        }
+        if item.get('template') is not None:
+            entry['template'] = item['template']
+        results.append(entry)
+        if overall_exit == 0 and status != 0:
+            overall_exit = status
     after = code_tree(repo)
     write_json(out / 'result.json', {
-        'argv': argv, 'cwd': str(repo), 'head': git(repo, 'rev-parse', 'HEAD'),
-        'tree_before': before, 'tree_after': after, 'exit_code': status,
-        'started_at': start, 'duration_seconds': time.time() - start,
-        'output_sha256': sha(out / 'output.log'),
+        'version': 2, 'cwd': str(repo), 'head': git(repo, 'rev-parse', 'HEAD'),
+        'tree_before': before, 'tree_after': after, 'exit_code': overall_exit,
+        'started_at': overall_start, 'duration_seconds': time.time() - overall_start,
+        'steps': results,
     })
     print(str(out / 'result.json'))
-    return status if status >= 0 else 128 - status
+    return overall_exit if overall_exit >= 0 else 128 - overall_exit
+
+
+def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, template=None):
+    if not require_trusted:
+        if steps_file is not None or template is not None:
+            raise ValueError('--steps and --template require --version 2')
+        repo = outside_repo(repo, out)
+        if not argv:
+            raise ValueError('A command is required after --')
+        out = Path(out).resolve()
+        out.mkdir(parents=True, exist_ok=False)
+        before = code_tree(repo)
+        start = time.time()
+        # No shell wrapper: capture the command status rather than tail/tee status.
+        with (out / 'output.log').open('wb') as log:
+            try:
+                process = subprocess.run(argv, cwd=repo, stdout=log, stderr=subprocess.STDOUT)
+                status = process.returncode
+            except OSError as exc:
+                log.write(str(exc).encode())
+                status = 127
+        after = code_tree(repo)
+        write_json(out / 'result.json', {
+            'argv': argv, 'cwd': str(repo), 'head': git(repo, 'rev-parse', 'HEAD'),
+            'tree_before': before, 'tree_after': after, 'exit_code': status,
+            'started_at': start, 'duration_seconds': time.time() - start,
+            'output_sha256': sha(out / 'output.log'),
+        })
+        print(str(out / 'result.json'))
+        return status if status >= 0 else 128 - status
+    argv = list(argv or [])
+    sources = [bool(argv), steps_file is not None, template is not None]
+    if sum(sources) != 1:
+        raise ValueError(_trusted_message(
+            'v2 run requires exactly one of: direct argv after --, --steps <file>, or --template <name>'))
+    trusted, templates = load_trusted_config(repo)
+    if template is not None:
+        if not isinstance(template, str) or template not in templates:
+            raise ValueError(_trusted_message(
+                'template %r is not defined in %s' % (template, TRUSTED_CONFIG_NAME)))
+        plan = [{'argv': list(templates[template]), 'template': template}]
+    elif steps_file is not None:
+        plan = [{'argv': argv_step} for argv_step in load_steps_file(steps_file, trusted)]
+    else:
+        plan = [{'argv': _validate_argv(argv, trusted, 'argv')}]
+    return _run_trusted_steps(repo, out, plan)
 
 
 def archive(out, files):
@@ -638,12 +562,20 @@ def add_evidence_parsers(sub, workflow=None):
     run = sub.add_parser('run', help='Save full output and original exit status')
     run.add_argument('--repo', default='.', help='Path to the project repository; needs an existing HEAD')
     run.add_argument('--out', required=True,
-                     help='New directory outside the repository for output.log and result.json')
+                     help='New directory outside the repository for output.log and result.json '
+                          '(v2 writes per-step stdout/stderr logs and result.json)')
     run.add_argument('--version', type=int, choices=(1, 2), default=None,
-                     help='Explicit workflow contract version for the check; only 2 enables the pipefail '
-                          'pipeline guard. Omitted keeps v1 behavior')
+                     help='Explicit workflow contract version for the check; only 2 enables v2 direct-exec '
+                          'argv steps validated against repo trusted_executables.json. Omitted keeps v1 behavior')
+    run.add_argument('--steps',
+                     help='v2 JSON steps file {"steps": [["/abs/executable", "arg"], ...]}; each step is an '
+                          'independent argv list validated against repo trusted_executables.json (v2 only)')
+    run.add_argument('--template',
+                     help='v2 fixed template name defined in repo trusted_executables.json; fixed argv array '
+                          'without variable expansion, cannot be combined with --steps or argv (v2 only)')
     run.add_argument('argv', nargs=argparse.REMAINDER,
-                     help='Command with its arguments to wrap, passed after --')
+                     help='Single-step argv list passed after -- (v2 requires argv[0] to be an absolute path '
+                          'listed in repo trusted_executables.json)')
     arc = sub.add_parser('archive', help='Copy selected files to durable evidence with hashes')
     arc.add_argument('--out', required=True,
                      help='New durable directory outside the repository for manifest.json and the copies')
@@ -691,7 +623,10 @@ def main():
             return snapshot(args.repo, args.base, args.out)
         if args.command == 'run':
             argv = args.argv[1:] if args.argv[:1] == ['--'] else args.argv
-            return run_check(args.repo, args.out, argv, require_pipefail=getattr(args, 'version', None) == 2)
+            return run_check(args.repo, args.out, argv,
+                             require_trusted=getattr(args, 'version', None) == 2,
+                             steps_file=getattr(args, 'steps', None),
+                             template=getattr(args, 'template', None))
         if args.command == 'archive':
             return archive(args.out, args.file)
         if args.command == 'verify-archive':

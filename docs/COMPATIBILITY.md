@@ -13,9 +13,11 @@
 
 官方机制参考：[Claude Code skills](https://code.claude.com/docs/en/skills)、[Codex skills](https://learn.chatgpt.com/docs/build-skills)。接入时按已装版本核对；目录约定不保证未来版本一致。没有原生 Skill 工具时，按当前环境允许方式读取并执行，记录 `read`。
 
-## Shell 语法执行边界
+## v2 证据命令执行边界
 
-- v2 的 pipefail 守卫（`scripts/evidence.py`）是纯 Python 3.10+ 标准库白名单校验，不依赖宿主机 shell 版本或平台：只接受直接 argv（首选，不经 shell）或唯一 shell 形式 `bash -o pipefail -c` 的单层简单命令/管道。受支持子集内的管道由 bash 自身启用 `pipefail`，失败前段保留非 0 退出码并原样记录在 `result.json`。
-- 其他 shell 语法一律 fail-closed 拒绝并给改写提示（优先改为直接 argv，或改写为受支持的 `bash -o pipefail -c` 单层简单命令/管道）：嵌套 shell、命令/进程替换（`$()`/`<>()`/反引号，含引号内）、heredoc、here-string/stdin 脚本、eval/source/exec/command/env 包装、函数定义、pipefail 重置（`set +o pipefail` 等）、sh/其他 shell、复合列表/控制流/扩展（重定向、`;`、`&&`、`||`、`&`、子 shell、括号组、变量赋值、glob/brace/tilde/参数/算术展开等），以及 shebang 或无 shebang 可执行文本脚本。受支持子集外的合法 shell 写法被拒属于可用性取舍（建议项），不是安全绕过；完整 shell 语法支持另开后续票（GitHub issue #12）。
-- 默认 `run`（v1）保持原行为不启用守卫；v2 `run --version 2` 与 v2 检查核验（`verify_check(... require_pipefail=True)`）共用同一白名单并拒绝缺失、空或非字符串列表的 `result.json` argv。
-- 方案 B 的 owner 裁决归属：事项 70 e1154（山屿海转达）；完整 shell 支持另开仓库后续票 `shanyuhai007-netizen/personal-coding-workflow` issue #12，不在本 PR（非 crypto-research issue #12）。
+- v2 不对证据命令做 shell 解释、不组合管道；每步成败由直接 exec 退出码确定，不存在吞错路径；子程序内部管道属该程序责任，不在本闸门范围。
+- 步骤 schema 为 argv 字符串数组（每步 `argv` 为 `list[str]`；不再接受 `command` 字符串；无管道、重定向、通配、变量展开、命令替换；多步 = 独立步骤列表，CLI 用 `--steps <json>` 传 `{"steps": [["/abs/exe", "arg"], ...]}`）；每步 `argv[0]` 必须精确等于被检仓库根 `trusted_executables.json` 中 `trusted_executables` 列出的绝对路径（字符串精确匹配，不经 PATH、不做路径解析；裸名、相对路径、未列路径、`bash -o pipefail -c` 等 shell 模板全部拒绝并给改写/配置指引）。
+- 仓库配置位于被检仓库根 `trusted_executables.json`，schema 为 `{"trusted_executables": ["/abs/exe", ...], "templates": {"name": ["/abs/exe", "arg", ...]}}`；`templates` 可选、为固定 argv 数组（`argv[0]` 精确命中白名单、不进行变量展开，`--template <name>` 使用）。配置随仓库提交并按代码审查，runner 不做沙箱也不把它当不可信输入；v2 无缺省白名单，缺失、空、格式错误、相对/非规范化路径、重复项或坏模板一律 fail-closed 拒绝。
+- 执行采用直接 execv/execve（不经 PATH、不经 shell、无 `shell=True`、无 `shutil.which`/子进程 shell 解析）；runner 自行逐步骤记录 stdout/stderr 与 returncode（`step-<n>.stdout.log`/`step-<n>.stderr.log` 与 `result.json` 的 `version: 2`/`steps`），某步退出码即该步成败，任何步骤非 0 则整个 run 失败并保留准确退出码。旧 round1–6 的 shell/launcher/shebang/ENOEXEC 识别器（env -S/--split-string、find -exec/-execdir、xargs、timeout、busybox/rbash/script/strace、symlink/PATH 脚本、jobs -x 等）已全部删除；这些旧绕过样例现在由 schema 或 argv[0] 白名单直接拒绝，不再做 shell 识别。审计范围只到 runner 自身行为：python3 等子程序内部自行起 shell/管道属该程序自身责任，其退出码即步骤退出码；需要管控另立静态检查或后续票 `shanyuhai007-netizen/personal-coding-workflow` issue #12。
+- 默认 `run`（v1）保持原行为，不读取 `trusted_executables.json`、不启用步骤约束；v2 `run --version 2` 与 v2 检查核验（`verify_check(... require_trusted=True)`）共用同一约束并拒绝缺失、空、`command` 字符串或畸形步骤的 `result.json`，同时复核每步 stdout/stderr hash 与 returncode=0。既有 v2 记录需迁移为直接 argv 加已提交的 `trusted_executables.json`；完整 shell 支持另开后续票（GitHub issue #12）。
+- 方案 A 的 owner 裁决归属：事项 70 e1222（山屿海转达），取代原方案 B 裁决（事项 70 e1154，山屿海转达）；完整 shell 支持另开仓库后续票 `shanyuhai007-netizen/personal-coding-workflow` issue #12，不在本 PR（非 crypto-research issue #12）。受支持范围外的合法 shell 写法被拒属于可用性收窄，不是安全绕过。

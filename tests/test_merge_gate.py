@@ -31,6 +31,8 @@ class MergeGateTests(unittest.TestCase):
         self.git('config', 'user.email', 'fixture@example.invalid')
         self.git('config', 'user.name', 'Fixture')
         (self.repo / 'app.txt').write_text('fixture\n')
+        (self.repo / 'trusted_executables.json').write_text(json.dumps({
+            'trusted_executables': [sys.executable]}))
         self.git('add', '.')
         self.git('commit', '-qm', 'fixture')
         self.record = self.root / 'task.json'
@@ -126,7 +128,8 @@ class MergeGateTests(unittest.TestCase):
             args += ['--check', options['check']]
         elif stage == 'verify':
             check = self.root / ('check-%d' % len(list(self.root.glob('check-*'))))
-            self.assertEqual(self.cli('run', '--out', check, '--',
+            command = ['run', '--version', '2'] if self.state().get('schema') == 2 else ['run']
+            self.assertEqual(self.cli(*command, '--out', check, '--',
                                       sys.executable, '-c', 'print("fixture verified")').returncode, 0)
             args += ['--check', check / 'result.json']
         if obligation != 'output':
@@ -198,7 +201,8 @@ class MergeGateTests(unittest.TestCase):
 
     def new_retest(self, name):
         out = self.root / name
-        result = self.cli('run', '--out', out, '--', sys.executable, '-c', 'print("retest passes")')
+        result = self.cli('run', '--version', '2', '--out', out, '--',
+                          sys.executable, '-c', 'print("retest passes")')
         self.assertEqual(result.returncode, 0, result.stderr)
         return out / 'result.json'
 
@@ -374,7 +378,7 @@ class MergeGateTests(unittest.TestCase):
         closure_doc = self.root / 'closure.md'
         closure_doc.write_text('Independent closure record: F1 verified fixed on the current commit.\n')
         retest = self.root / 'retest'
-        self.assertEqual(self.cli('run', '--out', retest, '--', sys.executable, '-c',
+        self.assertEqual(self.cli('run', '--version', '2', '--out', retest, '--', sys.executable, '-c',
                                   'print("retest passes")').returncode, 0)
         head = self.git('rev-parse', 'HEAD')
         same_reviewer = self.cli('finding-close', self.record, '--finding-id', 'F1', '--fix-commit', head,
@@ -497,32 +501,45 @@ class MergeGateTests(unittest.TestCase):
                 self.assertIn('Unsupported or changed rules', result.stderr)
         self.assertEqual(self.state()['status'], 'VERIFIED')
 
-    # A2: shell pipelines without pipefail cannot pass as green checks.
-    def test_pipeline_swallow_is_refused_and_pipefail_preserves_status(self):
+    # A2: v2 checks are direct-exec argv steps from repo trusted_executables.json; shell
+    # pipelines are rejected at the whitelist/schema and step exit codes are preserved.
+    def test_shell_pipeline_is_refused_and_step_exit_codes_are_preserved(self):
         unsafe = self.cli('run', '--version', '2', '--out', self.root / 'unsafe', '--', 'bash', '-c',
                           'exit 7 | cat')
         self.assertNotEqual(unsafe.returncode, 0)
-        self.assertIn('pipefail', unsafe.stderr)
+        for term in ('trusted_executables', 'direct argv'):
+            self.assertIn(term, unsafe.stderr)
         self.assertFalse((self.root / 'unsafe').exists())
-        safe = self.cli('run', '--version', '2', '--out', self.root / 'safe', '--', 'bash', '-o', 'pipefail', '-c',
-                        'exit 7 | cat')
-        self.assertEqual(safe.returncode, 7)
-        self.assertEqual(json.loads((self.root / 'safe/result.json').read_text())['exit_code'], 7)
-        ok = self.cli('run', '--version', '2', '--out', self.root / 'ok', '--', 'bash', '-o', 'pipefail', '-c',
-                      'printf "ok\\n" | cat')
+        safe = self.cli('run', '--version', '2', '--out', self.root / 'safe', '--',
+                        sys.executable, '-c', 'import sys; sys.exit(7)')
+        self.assertEqual(safe.returncode, 7, safe.stderr)
+        safe_record = json.loads((self.root / 'safe/result.json').read_text())
+        self.assertEqual(safe_record['exit_code'], 7)
+        self.assertEqual(safe_record['steps'][0]['returncode'], 7)
+        steps = self.root / 'steps.json'
+        steps.write_text(json.dumps({'steps': [
+            [sys.executable, '-c', 'print("first")'],
+            [sys.executable, '-c', 'import sys; sys.exit(7)']]}))
+        multi = self.cli('run', '--version', '2', '--out', self.root / 'multi', '--steps', steps)
+        self.assertEqual(multi.returncode, 7, multi.stderr)
+        multi_record = json.loads((self.root / 'multi/result.json').read_text())
+        self.assertEqual([step['returncode'] for step in multi_record['steps']], [0, 7])
+        ok = self.cli('run', '--version', '2', '--out', self.root / 'ok', '--',
+                      sys.executable, '-c', 'print("ok")')
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        # A manually stored result with a swallowing pipeline is refused by the v2 check gate too.
+        # A manually stored result with a shell/untracked argv is refused by the v2 check gate too.
         tree = json.loads((self.root / 'ok/result.json').read_text())['tree_after']
         head = self.git('rev-parse', 'HEAD')
         forged = self.root / 'forged-check'
         forged.mkdir()
-        log = forged / 'output.log'
-        log.write_text('looks green\n')
         (forged / 'result.json').write_text(json.dumps({
-            'argv': ['bash', '-c', 'exit 7 | cat'], 'cwd': str(self.repo), 'head': head,
+            'version': 2, 'cwd': str(self.repo), 'head': head,
             'tree_before': tree, 'tree_after': tree, 'exit_code': 0,
             'started_at': 0, 'duration_seconds': 0,
-            'output_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}))
+            'steps': [{'index': 1, 'argv': ['bash', '-c', 'exit 7 | cat'], 'returncode': 0,
+                       'stdout': 'step-1.stdout.log', 'stderr': 'step-1.stderr.log',
+                       'stdout_sha256': hashlib.sha256(b'').hexdigest(),
+                       'stderr_sha256': hashlib.sha256(b'').hexdigest()}]}))
         result = self.plan(version=2, intent='implement')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.complete('preflight').returncode, 0)
@@ -538,7 +555,7 @@ class MergeGateTests(unittest.TestCase):
         verified = self.cli('stage-complete', self.record, '--stage', 'verify',
                             '--receipt', out, '--cost', self.cost)
         self.assertNotEqual(verified.returncode, 0)
-        self.assertIn('pipefail', verified.stderr)
+        self.assertIn('trusted_executables', verified.stderr)
 
     # F1: fix commits must descend from the first-seen head and change the tree.
     def test_finding_closure_requires_newer_tree_changing_fix_commit(self):
@@ -677,51 +694,38 @@ class MergeGateTests(unittest.TestCase):
         gate = self.cli('merge-gate', self.record)
         self.assertEqual(gate.returncode, 0, gate.stderr)
 
-    # F3/STD-1/SPEC-2: robust v2 pipefail guard, while v1 run behavior stays unchanged.
-    def test_pipeline_guard_v2_rejects_bypasses_and_v1_run_is_unchanged(self):
+    # F3/Plan A: v2 trusted-executables steps reject old shell bypass shapes via schema or
+    # argv[0] whitelist, while v1 run behavior stays unchanged.
+    def test_trusted_steps_reject_bypasses_and_v1_run_is_unchanged(self):
         v1_out = self.root / 'v1-pipeline'
         v1 = self.cli('run', '--out', v1_out, '--', 'bash', '-c', 'exit 7 | cat')
         self.assertEqual(v1.returncode, 0, v1.stderr)
         self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
-        unsafe_script = self.root / 'unsafe-inner.sh'
-        unsafe_script.write_text('#!/bin/bash\nexit 7 | cat\n')
         direct_script = self.root / 'direct-unsafe.sh'
         direct_script.write_text('#!/bin/bash\nexit 7 | cat\n')
         direct_script.chmod(0o755)
-        safe_script = self.root / 'safe-inner.sh'
-        safe_script.write_text('set -o pipefail\nexit 7 | cat\n')
-        quoted_script = self.root / 'quoted-inner.sh'
-        quoted_script.write_text('printf "a|b\\n"\n')
         unsafe_cases = (
-            ('short-cluster-ec', ['bash', '-ec', 'exit 7 | cat']),
-            ('short-cluster-lc', ['bash', '-lc', 'exit 7 | cat']),
-            ('euo-cluster', ['bash', '-euo', 'pipefail', '-c', 'exit 7 | cat']),
+            ('shell-template', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat']),
+            ('bash-c', ['bash', '-c', 'exit 7 | cat']),
             ('env-wrapper', ['env', 'bash', '-c', 'exit 7 | cat']),
             ('env-options', ['env', '-i', 'FOO=bar', 'bash', '-ec', 'exit 7 | cat']),
-            ('set-before', ['bash', '-c', 'set -o pipefail; exit 7 | cat']),
-            ('set-after-pipe', ['bash', '-c', 'exit 7 | cat; set -o pipefail']),
-            ('quoted-set', ['bash', '-c', 'echo "set -o pipefail"; exit 7 | cat']),
-            ('comment-set', ['bash', '-c', 'exit 7 | cat # set -o pipefail']),
-            ('script-pipeline', ['bash', str(unsafe_script)]),
-            ('script-safe', ['bash', str(safe_script)]),
+            ('bare-python', ['python3', '-c', 'print(1)']),
+            ('relative-script', ['./direct-unsafe.sh']),
             ('direct-script', [str(direct_script)]),
-            ('quoted-script', ['bash', str(quoted_script)]),
+            ('unlisted-bash', ['/bin/bash', '-o', 'pipefail', '-c', 'exit 7 | cat']),
+            ('command-string', ['echo ok | cat']),
         )
         for label, argv in unsafe_cases:
             with self.subTest(case=label):
                 out = self.root / ('unsafe-' + label)
                 refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertNotEqual(refused.returncode, 0)
-                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+                for term in ('trusted_executables', 'direct argv'):
                     self.assertIn(term, refused.stderr)
                 self.assertFalse(out.exists())
         safe_cases = (
-            ('explicit-o', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
-            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
-            ('quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b"'], 0),
-            ('comment-pipe', ['bash', '-o', 'pipefail', '-c', 'echo "a|b" # comment | pipe'], 0),
-            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
-            ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
+            ('ok', [sys.executable, '-c', 'print("fixture okay")'], 0),
+            ('exit-7', [sys.executable, '-c', 'import sys; sys.exit(7)'], 7),
         )
         for label, argv, expected in safe_cases:
             with self.subTest(case=label):
@@ -1033,39 +1037,37 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertIn('head', self.state()['acceptance'])
 
-    def test_pipeline_guard_rejects_unsupported_shell_shapes_and_accepts_subset(self):
+    def test_trusted_steps_reject_shell_shapes_and_accept_argv_subset(self):
         (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
         unsafe_cases = (
             ('long-rcfile', ['bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat']),
             ('long-init-file', ['bash', '--init-file', '/dev/null', '-c', 'exit 7 | cat']),
-            ('c-dashdash', ['bash', '-c', '--', 'exit 7 | cat']),
-            ('c-e', ['bash', '-c', '-e', 'exit 7 | cat']),
-            ('c-x', ['bash', '-c', '-x', 'exit 7 | cat']),
-            ('sh-c-dashdash', ['sh', '-c', '--', 'exit 7 | cat']),
             ('nested-bash', ['bash', '-c', 'bash -c "exit 7 | cat"']),
             ('nested-sh', ['bash', '-c', "sh -c 'exit 7 | cat'"]),
             ('eval', ['bash', '-c', 'eval "exit 7 | cat"']),
             ('dot-source', ['bash', '-c', '. ./sourced.sh']),
-            ('source-builtin', ['bash', '-c', 'source ./sourced.sh']),
             ('cond-and-set', ['bash', '-c', 'false && set -o pipefail; exit 7 | cat']),
-            ('cond-or-set', ['bash', '-c', 'true || set -o pipefail; exit 7 | cat']),
             ('subshell-set', ['bash', '-c', '(set -o pipefail); exit 7 | cat']),
             ('if-false-set', ['bash', '-c', 'if false; then set -o pipefail; fi; exit 7 | cat']),
+            ('env-split', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
+            ('find-exec', ['find', '.', '-exec', 'bash', '-c', 'exit 7 | cat', ';']),
+            ('xargs', ['xargs', 'bash', '-c', 'exit 7 | cat']),
+            ('timeout', ['timeout', '5', 'bash', '-c', 'exit 7 | cat']),
+            ('script', ['bash', str(self.repo / 'sourced.sh')]),
+            ('unlisted-script', [str(self.repo / 'sourced.sh')]),
         )
         for label, argv in unsafe_cases:
             with self.subTest(case=label):
                 out = self.root / ('guard-unsafe-' + label)
                 refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertNotEqual(refused.returncode, 0)
-                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+                for term in ('trusted_executables', 'direct argv'):
                     self.assertIn(term, refused.stderr)
                 self.assertFalse(out.exists())
         safe_cases = (
             ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
-            ('explicit-o', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
-            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
-            ('quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b\\n"'], 0),
-            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
+            ('exit-7', [sys.executable, '-c', 'import sys; sys.exit(7)'], 7),
+            ('metachar-args', [sys.executable, '-c', 'import sys; print(sys.argv[1])', 'a|b;$(x)'], 0),
         )
         for label, argv, expected in safe_cases:
             with self.subTest(case=label):
@@ -1356,16 +1358,15 @@ class MergeGateTests(unittest.TestCase):
         self.assertIn('v1 keeps the old flow', gate.stderr)
 
 
-    # STD-1/STD-2/SPEC-1/SPEC-4/STD-4/STD-5: Plan B guard rejects wrapper/eval/stdin/array/expansion
-    # shapes fail-closed and accepts only direct argv or bash -o pipefail -c simple command/pipeline.
-    def test_pipeline_guard_rejects_wrappers_eval_and_stdin_bypasses(self):
+    # Plan A: wrapper/eval/stdin/expansion bypass samples are rejected directly by the step
+    # schema or argv[0] whitelist; trusted argv steps run via direct exec; forged results fail.
+    def test_trusted_steps_reject_wrappers_eval_and_stdin_bypasses(self):
         (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
         unsafe = (
             ('array-assign', ['bash', '-c', 'arr=(x); exit 7 | cat'], None),
             ('command-eval', ['bash', '-c', 'command eval "exit 7 | cat"'], None),
             ('builtin-eval', ['bash', '-c', 'builtin eval "exit 7 | cat"'], None),
             ('command-dot', ['bash', '-c', 'command . ./sourced.sh'], None),
-            ('builtin-dot', ['bash', '-c', 'builtin . ./sourced.sh'], None),
             ('builtin-source', ['bash', '-c', 'builtin source ./sourced.sh'], None),
             ('eval-var-dq', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"'], None),
             ('eval-var-bare', ['bash', '-c', 'x="exit 7 | cat"; eval $x'], None),
@@ -1383,15 +1384,13 @@ class MergeGateTests(unittest.TestCase):
                 refused = self.cli_stdin(stdin, 'run', '--version', '2', '--out', out, '--', *argv) if stdin else \
                     self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertNotEqual(refused.returncode, 0)
-                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+                for term in ('trusted_executables', 'direct argv'):
                     self.assertIn(term, refused.stderr)
                 self.assertFalse(out.exists())
         safe = (
             ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
-            ('explicit-o', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
-            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
-            ('quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b\\n"'], 0),
-            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
+            ('exit-7', [sys.executable, '-c', 'import sys; sys.exit(7)'], 7),
+            ('metachar-args', [sys.executable, '-c', 'import sys; print(sys.argv[1])', 'a|b;$(x)'], 0),
         )
         for label, argv, expected in safe:
             with self.subTest(case=label):
@@ -1399,35 +1398,39 @@ class MergeGateTests(unittest.TestCase):
                 allowed = self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertEqual(allowed.returncode, expected, allowed.stderr)
                 self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
-        # v1 keeps recording the real swallowing exit status (0) for the same shapes.
+        # v1 keeps recording the real subprocess exit status for the same shapes.
         v1_out = self.root / 'guard2-v1-eval'
         v1 = self.cli('run', '--out', v1_out, '--', 'bash', '-c', 'command eval "exit 7 | cat"')
         self.assertEqual(v1.returncode, 0, v1.stderr)
         self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
-        # Forged results for bypasses are refused by v2 verify_check directly.
+        # Forged v2 results for bypasses are refused by v2 verify_check directly.
         tree = self.git('rev-parse', 'HEAD^{tree}')
         head = self.git('rev-parse', 'HEAD')
         for label, argv in (('array', ['bash', '-c', 'arr=(x); exit 7 | cat']),
                             ('eval-var', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"']),
-                            ('arith', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))'])):
+                            ('arith', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))']),
+                            ('shell-template', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'])):
             with self.subTest(verify=label):
                 forged = self.root / ('forged-' + label)
                 forged.mkdir()
-                log = forged / 'output.log'
+                log = forged / 'step-1.stdout.log'
                 log.write_text('looks green\n')
                 (forged / 'result.json').write_text(json.dumps({
-                    'argv': argv, 'cwd': str(self.repo), 'head': head,
+                    'version': 2, 'cwd': str(self.repo), 'head': head,
                     'tree_before': tree, 'tree_after': tree, 'exit_code': 0,
                     'started_at': 0, 'duration_seconds': 0,
-                    'output_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}))
+                    'steps': [{'index': 1, 'argv': argv, 'returncode': 0,
+                               'stdout': 'step-1.stdout.log', 'stderr': 'step-1.stderr.log',
+                               'stdout_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
+                               'stderr_sha256': hashlib.sha256(b'').hexdigest()}]}))
                 checked = subprocess.run(
                     [sys.executable, '-c',
                      'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
-                     'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], require_pipefail=True)',
+                     'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], require_trusted=True)',
                      str(self.script.parent), str(forged / 'result.json'), str(self.repo), tree, head],
                     capture_output=True, text=True)
                 self.assertNotEqual(checked.returncode, 0)
-                self.assertIn('pipefail', checked.stderr)
+                self.assertIn('trusted_executables', checked.stderr)
 
     # STD-4: unused duplicate lock-release helper must not linger; close-dispatch releases inline.
     def test_dispatch_close_releases_lock_without_dead_release_helper(self):

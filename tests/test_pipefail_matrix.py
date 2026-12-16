@@ -1,9 +1,16 @@
-"""Plan B v2 pipefail guard matrix: direct argv and one bash -o pipefail -c command/pipeline only."""
+"""Plan A v2 trusted-executables step matrix.
+
+Each v2 step is an argv list of strings whose argv[0] exactly matches an absolute path in the
+checked repository's committed trusted_executables.json. No command strings, shell templates,
+PATH lookup, pipes, redirection, globbing, variable expansion or command substitution are
+accepted; steps run via direct exec and per-step stdout/stderr/returncode are recorded by the
+runner. Old round1-6 shell/launcher bypass samples are rejected directly by schema or by the
+argv[0] whitelist, not by shell recognizers.
+"""
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,9 +18,19 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts' / 'evidence.py'
+CONFIG = 'trusted_executables.json'
+OLD_RECOGNIZER_TOKENS = (
+    'shell_pipeline_problem', '_scan_simple_pipeline', '_shell_shebang_file',
+    '_shebang_is_shell', '_shebang_tokens', '_env_split_tokens', '_expand_env_args',
+    '_is_shell_script', '_command_word_problem', '_argument_exec_problem',
+    '_validate_simple_pipeline', '_SimpleShellError', '_guard_message', 'REWRITE_HINT',
+    'SHELLS', 'SHELL_WRAPPERS', 'LAUNCHER_WRAPPERS', 'SHELL_RESERVED',
+    'SHELL_STATE_BUILTINS', 'FIND_EXEC_OPTIONS', 'ASSIGNMENT', 'shutil.which',
+    'shell=True', 'import shlex', 'require_pipefail',
+)
 
 
-class PipefailMatrixTests(unittest.TestCase):
+class TrustedExecMatrixTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -24,21 +41,33 @@ class PipefailMatrixTests(unittest.TestCase):
         self.git('config', 'user.email', 'fixture@example.invalid')
         self.git('config', 'user.name', 'Fixture')
         (self.repo / 'app.txt').write_text('fixture\n')
-        (self.repo / 'unsafe.sh').write_text('#!/bin/bash\nexit 7 | cat\n')
-        (self.repo / 'safe.sh').write_text('#!/bin/bash\nset -o pipefail\nexit 7 | cat\n')
-        (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
-        (self.repo / 'direct-unsafe.sh').write_text('#!/bin/bash\nexit 7 | cat\n')
-        (self.repo / 'direct-unsafe.sh').chmod(0o755)
+        (self.repo / 'untrusted.sh').write_text('#!/bin/bash\nexit 7 | cat\n')
+        (self.repo / 'untrusted.sh').chmod(0o755)
         (self.repo / 'noshebang').write_text('exit 7 | cat\n')
         (self.repo / 'noshebang').chmod(0o755)
-        (self.repo / 'safe_python.py').write_text('#!/usr/bin/env python3\nprint("ok")\n')
-        (self.repo / 'safe_python.py').chmod(0o755)
+        (self.repo / 'symlink-unsafe').symlink_to(self.repo / 'untrusted.sh')
+        self.trusted_config = {
+            'trusted_executables': [sys.executable],
+            'templates': {
+                'ok': [sys.executable, '-c', 'print("template ok")'],
+                'fails': [sys.executable, '-c',
+                          'import sys; print("template out"); print("template err", file=sys.stderr); '
+                          'sys.exit(7)'],
+                'literal': [sys.executable, '-c', 'import sys; print("|".join(sys.argv[1:]))',
+                            '$HOME', '{x}', 'a|b;$(x)'],
+            },
+        }
+        self.write_config(self.trusted_config)
         self.git('add', '.')
         self.git('commit', '-qm', 'fixture')
         self.counter = 0
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.repo), *args]).decode().strip()
+
+    def write_config(self, value):
+        path = self.repo / CONFIG
+        path.write_text(value if isinstance(value, str) else json.dumps(value))
 
     def cli(self, *args, stdin=None):
         env = {**os.environ, 'PERSONAL_CODING_ALLOW_VOLATILE_RECORD': '1'}
@@ -50,53 +79,226 @@ class PipefailMatrixTests(unittest.TestCase):
         self.counter += 1
         return self.root / ('out-%d-%s' % (self.counter, label))
 
-    def assert_refused(self, label, argv, stdin=None):
+    def steps_file(self, value, raw=False):
+        self.counter += 1
+        path = self.root / ('steps-%d.json' % self.counter)
+        path.write_text(value if raw or isinstance(value, str) else json.dumps(value))
+        return path
+
+    def assert_refused(self, label, argv=None, steps=None, template=None, stdin=None,
+                       terms=('trusted_executables', 'direct argv')):
         out = self.next_out(label)
-        result = self.cli('run', '--version', '2', '--out', out, '--', *argv, stdin=stdin)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
-            self.assertIn(term, result.stderr, label)
+        args = ['run', '--version', '2', '--out', out]
+        if steps is not None:
+            args += ['--steps', self.steps_file(steps, raw=isinstance(steps, str))]
+        elif template is not None:
+            args += ['--template', template]
+        else:
+            args += ['--', *(argv or [])]
+        result = self.cli(*args, stdin=stdin)
+        self.assertNotEqual(result.returncode, 0, label + ' :: ' + result.stdout + result.stderr)
+        for term in terms:
+            self.assertIn(term, result.stderr, label + ' :: ' + result.stderr)
         self.assertFalse(out.exists(), label)
+        return result
 
-    def assert_allowed(self, label, argv, expected):
+    def assert_allowed(self, label, argv=None, steps=None, template=None, expected=0):
         out = self.next_out(label)
-        result = self.cli('run', '--version', '2', '--out', out, '--', *argv)
-        self.assertEqual(result.returncode, expected, result.stderr)
-        self.assertEqual(result.stderr, '', label)
+        args = ['run', '--version', '2', '--out', out]
+        if steps is not None:
+            args += ['--steps', self.steps_file(steps)]
+        elif template is not None:
+            args += ['--template', template]
+        else:
+            args += ['--', *(argv or [])]
+        result = self.cli(*args)
+        self.assertEqual(result.returncode, expected, label + ' :: ' + result.stderr)
         self.assertTrue((out / 'result.json').exists(), label)
-        self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
+        record = json.loads((out / 'result.json').read_text())
+        self.assertEqual(record['version'], 2)
+        self.assertEqual(record['exit_code'], expected)
+        self.assertEqual(record['tree_before'], record['tree_after'])
+        return out, record
 
-    def test_supported_direct_argv_accepts_and_records_exit_codes(self):
-        cases = (
-            ('direct-ok', [sys.executable, '-c', 'print("ok")'], 0),
-            ('direct-exit3', [sys.executable, '-c', 'import sys; sys.exit(3)'], 3),
-            ('direct-metachar-arg', [sys.executable, '-c',
-                                     'import sys; print("a|b;$(x)"); sys.exit(0)'], 0),
-            ('direct-python-script', [str(self.repo / 'safe_python.py')], 0),
+    def forge(self, label, record, files=()):
+        folder = self.root / ('forged-' + label)
+        folder.mkdir()
+        for name, content in files:
+            (folder / name).write_bytes(content if isinstance(content, bytes) else content.encode())
+        (folder / 'result.json').write_text(json.dumps(record))
+        return folder
+
+    def verify(self, folder):
+        tree = self.git('rev-parse', 'HEAD^{tree}')
+        head = self.git('rev-parse', 'HEAD')
+        return subprocess.run(
+            [sys.executable, '-c',
+             'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
+             'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], '
+             'require_trusted=True)',
+             str(SCRIPT.parent), str(folder / 'result.json'), str(self.repo), tree, head],
+            capture_output=True, text=True)
+
+    # Positive cases: trusted argv steps, multi-step lists, fixed templates.
+    def test_trusted_argv_single_step_records_stdout_stderr_and_returncode(self):
+        out, record = self.assert_allowed(
+            'stdout-stderr',
+            [sys.executable, '-c', 'import sys; print("out-line"); print("err-line", file=sys.stderr)'])
+        step, = record['steps']
+        self.assertEqual(step['argv'][0], sys.executable)
+        self.assertEqual(step['returncode'], 0)
+        self.assertEqual((out / step['stdout']).read_text(), 'out-line\n')
+        self.assertEqual((out / step['stderr']).read_text(), 'err-line\n')
+        self.assertEqual(step['stdout_sha256'], hashlib.sha256((out / step['stdout']).read_bytes()).hexdigest())
+        self.assertEqual(step['stderr_sha256'], hashlib.sha256((out / step['stderr']).read_bytes()).hexdigest())
+        self.assertNotEqual(step['stdout'], step['stderr'])
+
+        out, record = self.assert_allowed('exit-three', [sys.executable, '-c', 'import sys; sys.exit(3)'], expected=3)
+        step, = record['steps']
+        self.assertEqual(step['returncode'], 3)
+        self.assertEqual(record['exit_code'], 3)
+
+        out, record = self.assert_allowed(
+            'literal-metachars',
+            [sys.executable, '-c', 'import sys; print(sys.argv[1])', 'a|b;$(x)* `echo` $HOME'])
+        self.assertEqual((out / record['steps'][0]['stdout']).read_text(), 'a|b;$(x)* `echo` $HOME\n')
+
+    def test_multistep_steps_file_runs_independently_and_preserves_failure_codes(self):
+        ok = lambda text: [sys.executable, '-c', 'print(%r)' % text]
+        out, record = self.assert_allowed('two-ok', steps={'steps': [ok('one'), ok('two')]})
+        self.assertEqual(len(record['steps']), 2)
+        self.assertEqual([step['index'] for step in record['steps']], [1, 2])
+        self.assertEqual((out / record['steps'][0]['stdout']).read_text(), 'one\n')
+        self.assertEqual((out / record['steps'][1]['stdout']).read_text(), 'two\n')
+        self.assertEqual([step['returncode'] for step in record['steps']], [0, 0])
+
+        out, record = self.assert_allowed(
+            'second-fails', steps={'steps': [ok('one'), [sys.executable, '-c', 'import sys; sys.exit(7)']]},
+            expected=7)
+        self.assertEqual([step['returncode'] for step in record['steps']], [0, 7])
+        self.assertEqual(record['exit_code'], 7)
+
+        out, record = self.assert_allowed(
+            'first-fails', steps={'steps': [[sys.executable, '-c', 'import sys; sys.exit(7)'], ok('two')]},
+            expected=7)
+        self.assertEqual([step['returncode'] for step in record['steps']], [7, 0])
+        self.assertEqual((out / record['steps'][1]['stdout']).read_text(), 'two\n')
+
+        out, record = self.assert_allowed(
+            'two-failures',
+            steps={'steps': [[sys.executable, '-c', 'import sys; sys.exit(7)'],
+                             [sys.executable, '-c', 'import sys; sys.exit(3)']]},
+            expected=7)
+        self.assertEqual([step['returncode'] for step in record['steps']], [7, 3])
+        self.assertEqual(record['exit_code'], 7)
+
+    def test_fixed_templates_use_trusted_config_without_expansion(self):
+        out, record = self.assert_allowed('template-ok', template='ok')
+        step, = record['steps']
+        self.assertEqual(step['template'], 'ok')
+        self.assertEqual(step['argv'], self.trusted_config['templates']['ok'])
+        self.assertEqual((out / step['stdout']).read_text(), 'template ok\n')
+
+        out, record = self.assert_allowed('template-fails', template='fails', expected=7)
+        step, = record['steps']
+        self.assertEqual(step['returncode'], 7)
+        self.assertEqual((out / step['stderr']).read_text(), 'template err\n')
+
+        out, record = self.assert_allowed('template-literal', template='literal')
+        self.assertEqual((out / record['steps'][0]['stdout']).read_text(),
+                         '$HOME|{x}|a|b;$(x)\n')
+
+        self.assert_refused('unknown-template', template='missing')
+        out = self.next_out('template-with-extra')
+        result = self.cli('run', '--version', '2', '--out', out, '--template', 'ok', 'extra')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+        out = self.next_out('template-and-argv')
+        result = self.cli('run', '--version', '2', '--out', out, '--template', 'ok',
+                          '--', sys.executable, '-c', 'print(1)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+        out = self.next_out('template-and-steps')
+        result = self.cli('run', '--version', '2', '--out', out, '--template', 'ok',
+                          '--steps', self.steps_file({'steps': [[sys.executable, '-c', 'print(1)']]}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+
+        # Templates are fixed argv arrays: untrusted executable, wrong types and malformed sets are rejected.
+        bad_templates = (
+            {'trusted_executables': [sys.executable], 'templates': {'bad': ['/bin/sh', '-c', 'exit 7']}},
+            {'trusted_executables': [sys.executable], 'templates': {'bad': []}},
+            {'trusted_executables': [sys.executable], 'templates': {'bad': '/bin/sh -c true'}},
+            {'trusted_executables': [sys.executable], 'templates': {'bad': [sys.executable, 7]}},
+            {'trusted_executables': [sys.executable], 'templates': []},
+            {'trusted_executables': [sys.executable], 'templates': {'': [sys.executable, '-c', 'print(1)']}},
         )
-        for label, argv, expected in cases:
-            with self.subTest(case=label):
-                self.assert_allowed(label, argv, expected)
+        for index, config in enumerate(bad_templates):
+            with self.subTest(bad_template=index):
+                self.write_config(config)
+                self.assert_refused('bad-template-%d' % index, template='bad')
+        self.write_config(self.trusted_config)
 
-    def test_supported_bash_pipefail_simple_command_and_pipeline_preserves_status(self):
-        bash = shutil.which('bash') or 'bash'
+    # Negative cases: command strings, relative/unlisted paths, shell templates, old bypasses.
+    def test_command_strings_relative_unlisted_paths_and_shell_templates_rejected(self):
         cases = (
-            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
-            ('exit-pipeline', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
-            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
-            ('three-stage-failure', ['bash', '-o', 'pipefail', '-c', 'false | true | cat'], 1),
-            ('success-pipeline', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n" | cat'], 0),
-            ('double-quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b\\n"'], 0),
-            ('single-quoted-pipe', ['bash', '-o', 'pipefail', '-c', "printf 'a|b\\n'"], 0),
-            ('comment-after-command', ['bash', '-o', 'pipefail', '-c', 'echo ok # comment | ignored'], 0),
-            ('escaped-pipe', ['bash', '-o', 'pipefail', '-c', 'printf a\\|b'], 0),
-            ('absolute-bash-path', [bash, '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
+            ('command-string-single-arg', [sys.executable + ' -c print(1)']),
+            ('command-string-shell', ['bash -o pipefail -c "exit 7 | cat"']),
+            ('command-string-python', ['python3 -c "print(1)"']),
+            ('bare-python', ['python3', '-c', 'print(1)']),
+            ('bare-bash', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat']),
+            ('relative-script', ['./untrusted.sh']),
+            ('relative-python', ['./python3', '-c', 'print(1)']),
+            ('unlisted-absolute', ['/bin/sh', '-c', 'exit 7 | cat']),
+            ('unlisted-absolute-bash-template', ['/bin/bash', '-o', 'pipefail', '-c', 'exit 7 | cat']),
+            ('unlisted-absolute-bash-c', ['/bin/bash', '-c', 'exit 7 | cat']),
+            ('unlisted-repo-script', [str(self.repo / 'untrusted.sh')]),
+            ('unlisted-no-shebang', [str(self.repo / 'noshebang')]),
+            ('unlisted-symlink', [str(self.repo / 'symlink-unsafe')]),
+            ('bare-script-name', ['untrusted.sh']),
+            ('busybox-sh', ['busybox', 'sh', '-c', 'exit 7 | cat']),
+            ('rbash-c', ['rbash', '-c', 'exit 7 | cat']),
+            ('script-c', ['script', '-qec', 'exit 7 | cat', '/dev/null']),
+            ('strace-f', ['strace', '-f', 'bash', '-c', 'exit 7 | cat']),
+            ('jobs-x', ['jobs', '-x', 'bash', '-c', 'exit 7 | cat']),
+            ('non-normalized-absolute', ['/usr/bin/../bin/bash', '-c', 'exit 7 | cat']),
         )
-        for label, argv, expected in cases:
+        for label, argv in cases:
             with self.subTest(case=label):
-                self.assert_allowed(label, argv, expected)
+                self.assert_refused(label, argv=argv)
 
-    def test_round1_to_3_wrapper_env_heredoc_case_and_loop_bypasses_rejected(self):
+    def test_steps_schema_rejects_command_strings_and_malformed_step_lists(self):
+        bad_steps = (
+            ('string-step', {'steps': ['python3 -c "print(1)"']}),
+            ('shell-string-step', {'steps': ['bash -o pipefail -c "exit 7 | cat"']}),
+            ('command-object-step', {'steps': [{'command': '/usr/bin/python3 -c "print(1)"'}]}),
+            ('argv-object-step', {'steps': [{'argv': [sys.executable, '-c', 'print(1)']}]}),
+            ('empty-steps', {'steps': []}),
+            ('missing-steps', {}),
+            ('unknown-key', {'steps': [[sys.executable, '-c', 'print(1)']], 'extra': 1}),
+            ('empty-argv', {'steps': [[]]}),
+            ('non-string-arg', {'steps': [[sys.executable, 7]]}),
+            ('steps-not-list', {'steps': 'python3 -c "print(1)"'}),
+            ('top-level-list', [[sys.executable, '-c', 'print(1)']]),
+            ('malformed-json', '{"steps": ['),
+        )
+        for label, value in bad_steps:
+            with self.subTest(case=label):
+                self.assert_refused(label, steps=value, terms=('trusted_executables', 'direct argv'))
+        out = self.next_out('missing-steps-file')
+        result = self.cli('run', '--version', '2', '--out', out, '--steps', self.root / 'nope.json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+        out = self.next_out('steps-and-argv')
+        result = self.cli('run', '--version', '2', '--out', out,
+                          '--steps', self.steps_file({'steps': [[sys.executable, '-c', 'print(1)']]}),
+                          '--', sys.executable, '-c', 'print(2)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+
+    def test_old_round1_to_6_shell_and_launcher_bypass_samples_rejected_directly(self):
+        # Round1-6 bypass samples: all are rejected by the argv[0] whitelist or step schema,
+        # without any shell/launcher/shebang/ENOEXEC recognizer in the runner.
         refused = (
             ('env-iS', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
             ('env-iS-attached', ['env', '-iSbash -c "exit 7 | cat"']),
@@ -124,13 +326,6 @@ class PipefailMatrixTests(unittest.TestCase):
             ('while-continue', ['bash', '-c', 'while true; do continue; set -o pipefail; done; exit 7 | cat']),
             ('conditional-break', ['bash', '-c', 'for i in a; do [ -f app.txt ] && break; set -o pipefail; done; exit 7 | cat']),
             ('if-continue', ['bash', '-c', 'while true; do if true; then continue; fi; set -o pipefail; done; exit 7 | cat']),
-        )
-        for label, argv in refused:
-            with self.subTest(case=label):
-                self.assert_refused(label, argv)
-
-    def test_shell_forms_options_scripts_stdin_and_nested_shells_rejected(self):
-        refused = (
             ('bash-c', ['bash', '-c', 'exit 7 | cat']),
             ('bash-ec', ['bash', '-ec', 'exit 7 | cat']),
             ('bash-lc', ['bash', '-lc', 'exit 7 | cat']),
@@ -143,8 +338,8 @@ class PipefailMatrixTests(unittest.TestCase):
             ('bash-extra-arg', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat', 'extra']),
             ('bash-missing-body', ['bash', '-o', 'pipefail', '-c']),
             ('bash-o-pipefail-no-c', ['bash', '-o', 'pipefail']),
-            ('bash-script', ['bash', 'unsafe.sh']),
-            ('bash-safe-script', ['bash', 'safe.sh']),
+            ('bash-script', ['bash', 'untrusted.sh']),
+            ('bash-safe-script', ['bash', 'app.txt']),
             ('sh-c', ['sh', '-c', 'exit 7 | cat']),
             ('sh-c-dashdash', ['sh', '-c', '--', 'exit 7 | cat']),
             ('dash-c', ['dash', '-c', 'exit 7 | cat']),
@@ -158,24 +353,16 @@ class PipefailMatrixTests(unittest.TestCase):
             ('nested-herestring', ['bash', '-c', "bash <<< 'set -o pipefail; exit 7 | cat'"]),
             ('nested-heredoc', ['bash', '-c', 'bash <<EOF\nexit 7 | cat\nEOF']),
             ('eval-nested', ['bash', '-c', 'eval "exit 7 | cat"']),
-            ('dot-source', ['bash', '-c', '. ./sourced.sh']),
-            ('source-builtin', ['bash', '-c', 'source ./sourced.sh']),
+            ('dot-source', ['bash', '-c', '. ./untrusted.sh']),
+            ('source-builtin', ['bash', '-c', 'source ./untrusted.sh']),
             ('eval-var-dq', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"']),
             ('eval-var-bare', ['bash', '-c', 'x="exit 7 | cat"; eval $x']),
             ('nested-sh-var', ['bash', '-c', 'x="exit 7 | cat"; sh -c "$x"']),
-        )
-        for label, argv in refused:
-            with self.subTest(case=label):
-                stdin = 'exit 7 | cat\n' if label == 'bash-stdin' else None
-                self.assert_refused(label, argv, stdin=stdin)
-
-    def test_substitution_expansion_control_flow_and_extension_bypasses_rejected(self):
-        refused = (
             ('dollar-paren-substitution', ['bash', '-c', 'echo $(exit 7 | cat)']),
             ('case-in-substitution', ['bash', '-c', 'false $(case x in x) echo ok;; esac) | cat']),
             ('case-body-in-substitution', ['bash', '-c', 'x=$(case x in x) exit 7 | cat;; esac)']),
             ('backtick-substitution', ['bash', '-c', 'echo `exit 7 | cat`']),
-            ('process-substitution-script', ['bash', '-c', 'bash <(cat unsafe.sh)']),
+            ('process-substitution-script', ['bash', '-c', 'bash <(cat untrusted.sh)']),
             ('process-substitution-pipeline', ['bash', '-c', 'cat <(exit 7 | cat)']),
             ('arithmetic-substitution', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))']),
             ('brace-substitution', ['bash', '-c', 'echo ${x:-$(exit 7 | cat)}']),
@@ -184,7 +371,7 @@ class PipefailMatrixTests(unittest.TestCase):
             ('unclosed-backtick', ['bash', '-c', 'echo `unterminated']),
             ('extglob-option', ['bash', '-O', 'extglob', '-c', 'false @(a|b) | cat']),
             ('extglob-default', ['bash', '-c', 'false @(a|b) | cat']),
-            ('eval-process-substitution', ['bash', '-c', 'eval <(cat unsafe.sh)']),
+            ('eval-process-substitution', ['bash', '-c', 'eval <(cat untrusted.sh)']),
             ('compound-semicolon', ['bash', '-o', 'pipefail', '-c', 'false; true']),
             ('compound-and', ['bash', '-o', 'pipefail', '-c', 'true && false']),
             ('compound-or', ['bash', '-o', 'pipefail', '-c', 'false || true']),
@@ -212,13 +399,6 @@ class PipefailMatrixTests(unittest.TestCase):
             ('printf-v-quoted-subscript', ['bash', '-o', 'pipefail', '-c', "printf -v 'a[$(exit 7 | cat)]' y"]),
             ('read-quoted-subscript', ['bash', '-o', 'pipefail', '-c', "read -r 'a[$(exit 7 | cat)]'"]),
             ('quoted-backtick', ['bash', '-o', 'pipefail', '-c', "echo '`exit 7 | cat`' | cat"]),
-        )
-        for label, argv in refused:
-            with self.subTest(case=label):
-                self.assert_refused(label, argv)
-
-    def test_subshells_redirects_function_shadow_and_pipefail_reset_rejected(self):
-        refused = (
             ('subshell-set', ['bash', '-c', '(set -o pipefail); exit 7 | cat']),
             ('subshell-pipeline', ['bash', '-c', '(exit 7) | cat']),
             ('subshell-terminate', ['bash', '-c', '(exit 0); exit 7 | cat']),
@@ -242,12 +422,48 @@ class PipefailMatrixTests(unittest.TestCase):
             ('pipefail-set-body', ['bash', '-o', 'pipefail', '-c', 'set -o pipefail; false | true']),
             ('shopt-body', ['bash', '-o', 'pipefail', '-c', 'shopt -s xpg_echo | cat']),
             ('trap-body', ['bash', '-o', 'pipefail', '-c', "trap 'set +o pipefail' DEBUG | cat"]),
+            ('find-exec-bash', ['find', '.', '-exec', 'bash', '-c', 'exit 7 | cat', ';']),
+            ('find-exec-sh', ['find', '.', '-exec', 'sh', '-c', 'exit 7 | cat', ';']),
+            ('find-exec-script', ['find', '.', '-exec', str(self.repo / 'untrusted.sh'), ';']),
+            ('find-execdir-timeout', ['find', '.', '-execdir', 'timeout', '5', 'bash', '-c', 'exit 7 | cat', '+']),
+            ('xargs-bash', ['xargs', 'bash', '-c', 'exit 7 | cat']),
+            ('xargs-env', ['xargs', 'env', 'bash', '-c', 'exit 7 | cat']),
+            ('timeout-bash', ['timeout', '5', 'bash', '-c', 'exit 7 | cat']),
+            ('timeout-script', ['timeout', '5', str(self.repo / 'untrusted.sh')]),
+            ('nice-bash', ['nice', 'bash', '-c', 'exit 7 | cat']),
+            ('nohup-bash', ['nohup', 'bash', '-c', 'exit 7 | cat']),
+            ('bash-timeout', ['bash', '-o', 'pipefail', '-c', "timeout 5 bash -c 'exit 7 | cat'"]),
+            ('bash-xargs', ['bash', '-o', 'pipefail', '-c', "xargs bash -c 'exit 7 | cat'"]),
+            ('bash-find-exec', ['bash', '-o', 'pipefail', '-c', "find . -exec bash -c 'exit 7 | cat' \\;"]),
+            ('bash-find-execdir', ['bash', '-o', 'pipefail', '-c', "find . -execdir bash -c 'exit 7 | cat' \\;"]),
+            ('assignment-prefix-bash', ['bash', '-o', 'pipefail', '-c', "A+=1 bash -c 'exit 7 | cat'"]),
+            ('assignment-prefix-eval', ['bash', '-o', 'pipefail', '-c', "A+=1 eval 'exit 7 | cat'"]),
+            ('assignment-prefix-env', ['bash', '-o', 'pipefail', '-c', "A+=1 env bash -c 'exit 7 | cat'"]),
+            ('assignment-prefix-set', ['bash', '-o', 'pipefail', '-c', 'A+=1 set +o pipefail']),
+            ('assignment-prefix-command', ['bash', '-o', 'pipefail', '-c', "A+=1 command bash -c 'exit 7 | cat'"]),
+            ('assignment-pipe-stage', ['bash', '-o', 'pipefail', '-c', 'printf ok | A+=1 false']),
+            ('assignment-quoted-name', ['bash', '-o', 'pipefail', '-c', "A'+'=1 bash -c 'exit 7 | cat'"]),
+            ('jobs-x-body', ['bash', '-c', 'jobs -x exit 7 | cat']),
+            ('legal-set-pipefail', ['bash', '-c', 'set -o pipefail; exit 7 | cat']),
+            ('legal-option-cluster', ['bash', '-euo', 'pipefail', '-c', 'exit 7 | cat']),
+            ('legal-c-before-o', ['bash', '-c', '-o', 'pipefail', 'exit 7 | cat']),
+            ('legal-script-file', ['bash', str(self.repo / 'untrusted.sh')]),
+            ('legal-case-branch', ['bash', '-c', 'case x in a|b) echo ok;; esac']),
+            ('legal-arithmetic-pipe', ['bash', '-c', 'echo $((1 | 2))']),
+            ('legal-heredoc-data', ['bash', '-c', 'cat <<EOF\nfoo | bar\nEOF']),
+            ('legal-if-true-set', ['bash', '-c', 'if true; then set -o pipefail; fi; exit 7 | cat']),
+            ('legal-brace-set', ['bash', '-c', '{ set -o pipefail; }; exit 7 | cat']),
+            ('legal-command-set', ['bash', '-c', 'command set -o pipefail; exit 7 | cat']),
+            ('legal-eval-pipefail', ['bash', '-c', 'eval "set -o pipefail; exit 7 | cat"']),
+            ('legal-dot-source', ['bash', '-c', '. ./untrusted.sh']),
+            ('legal-quoted-dollar', ['bash', '-o', 'pipefail', '-c', "printf '%s\\n' 'cost $5'"]),
+            ('direct-shebang-script', [str(self.repo / 'untrusted.sh')]),
+            ('direct-no-shebang-text', [str(self.repo / 'noshebang')]),
         )
         for label, argv in refused:
             with self.subTest(case=label):
-                self.assert_refused(label, argv)
-
-    def test_env_split_string_shebang_scripts_rejected_directly_and_in_body(self):
+                self.assert_refused(label, argv=argv)
+        # Old env -S shebang script fixtures are rejected as unlisted argv paths; no shebang parser exists.
         scripts = {
             'env-S-attached': '#!/usr/bin/env -Sbash\nexit 7 | cat\n',
             'env-S-space': '#!/usr/bin/env -S bash\nexit 7 | cat\n',
@@ -255,175 +471,186 @@ class PipefailMatrixTests(unittest.TestCase):
             'env-iS': '#!/usr/bin/env -iS bash\nexit 7 | cat\n',
             'env-S-command': "#!/usr/bin/env -Sbash -c 'printf ok'\n",
             'bin-sh': '#!/bin/sh\nexit 7 | cat\n',
+            'env-S-assignment': '#!/usr/bin/env -S "FOO=1 bash -c \'exit 7 | cat\'"\n',
+            'malformed-shebang': '#!\nexit 7 | cat\n',
+            'env-S-no-arg': '#!/usr/bin/env -S\n',
         }
         for name, content in scripts.items():
-            script = self.repo / name
-            script.write_text(content)
-            script.chmod(0o755)
-        for label in scripts:
-            for kind, argv in (
-                ('direct', [str(self.repo / label)]),
-                ('body', ['bash', '-o', 'pipefail', '-c', './' + label + ' | cat']),
-            ):
-                with self.subTest(case=label, kind=kind):
-                    self.assert_refused(kind + '-' + label, argv)
-        # An assignment prefix inside an env -S split string is also a shell script.
-        # Check through forged verify_check so a buggy guard cannot execute the fixture.
-        assignment = self.repo / 'env-S-assignment'
-        assignment.write_text('#!/usr/bin/env -S "FOO=1 bash -c \'exit 7 | cat\'"\n')
-        assignment.chmod(0o755)
-        tree = self.git('rev-parse', 'HEAD^{tree}')
-        head = self.git('rev-parse', 'HEAD')
-        log_bytes = b'forged\n'
-        for kind, argv in (('direct', [str(assignment)]),
-                           ('body', ['bash', '-o', 'pipefail', '-c', './env-S-assignment | cat'])):
-            with self.subTest(case='env-S-assignment', kind=kind):
-                folder = self.root / ('forged-env-S-assignment-' + kind)
-                folder.mkdir()
-                (folder / 'output.log').write_bytes(log_bytes)
-                (folder / 'result.json').write_text(json.dumps({
-                    'argv': argv, 'cwd': str(self.repo), 'head': head, 'tree_before': tree,
-                    'tree_after': tree, 'exit_code': 0,
-                    'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
-                checked = subprocess.run(
-                    [sys.executable, '-c',
-                     'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
-                     'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], require_pipefail=True)',
-                     str(SCRIPT.parent), str(folder / 'result.json'), str(self.repo), tree, head],
-                    capture_output=True, text=True)
-                self.assertNotEqual(checked.returncode, 0)
-                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
-                    self.assertIn(term, checked.stderr)
+            path = self.repo / name
+            path.write_text(content)
+            path.chmod(0o755)
+            with self.subTest(case='env-shebang-' + name):
+                self.assert_refused('direct-' + name, argv=[str(path)])
+        # Launcher-looking argument text remains plain data when argv[0] is a trusted executable.
+        self.assert_allowed(
+            'launcher-text-as-data',
+            [sys.executable, '-c', 'import sys; print(" ".join(sys.argv[1:]))',
+             'find', '-exec', 'timeout', 'bash', '-c', 'exit 7 | cat'],
+            expected=0)
 
-    def test_argument_position_nested_shell_and_launcher_wrappers_rejected(self):
-        shell_script = self.repo / 'find-exec-unsafe.sh'
-        shell_script.write_text('#!/bin/sh\nexit 7 | cat\n')
-        shell_script.chmod(0o755)
-        refused = (
-            ('direct-find-exec-bash', ['find', '.', '-exec', 'bash', '-c', 'exit 7 | cat', ';']),
-            ('direct-find-exec-sh', ['find', '.', '-exec', 'sh', '-c', 'exit 7 | cat', ';']),
-            ('direct-find-exec-script', ['find', '.', '-exec', str(shell_script), ';']),
-            ('direct-find-execdir-timeout', ['find', '.', '-execdir', 'timeout', '5', 'bash', '-c', 'exit 7 | cat', '+']),
-            ('direct-xargs-bash', ['xargs', 'bash', '-c', 'exit 7 | cat']),
-            ('direct-xargs-env', ['xargs', 'env', 'bash', '-c', 'exit 7 | cat']),
-            ('direct-timeout-bash', ['timeout', '5', 'bash', '-c', 'exit 7 | cat']),
-            ('direct-timeout-script', ['timeout', '5', str(shell_script)]),
-            ('direct-nice-bash', ['nice', 'bash', '-c', 'exit 7 | cat']),
-            ('direct-nohup-bash', ['nohup', 'bash', '-c', 'exit 7 | cat']),
-            ('body-find-exec-bash', ['bash', '-o', 'pipefail', '-c', "find . -exec bash -c 'exit 7 | cat' \\;"]),
-            ('body-find-exec-sh', ['bash', '-o', 'pipefail', '-c', "find . -exec sh -c 'exit 7 | cat' +"]),
-            ('body-find-exec-script', ['bash', '-o', 'pipefail', '-c', 'find . -exec ./find-exec-unsafe.sh \\;']),
-            ('body-find-execdir-bash', ['bash', '-o', 'pipefail', '-c', "find . -execdir bash -c 'exit 7 | cat' \\;"]),
-            ('body-find-exec-timeout', ['bash', '-o', 'pipefail', '-c', "find . -exec timeout 5 bash -c 'exit 7 | cat' \\;"]),
-            ('body-xargs-bash', ['bash', '-o', 'pipefail', '-c', "xargs bash -c 'exit 7 | cat'"]),
-            ('body-timeout-bash', ['bash', '-o', 'pipefail', '-c', "timeout 5 bash -c 'exit 7 | cat'"]),
-            ('body-timeout-script', ['bash', '-o', 'pipefail', '-c', 'timeout 5 ./find-exec-unsafe.sh']),
-            ('body-nice-bash', ['bash', '-o', 'pipefail', '-c', "nice bash -c 'exit 7 | cat'"]),
+    def test_trusted_config_missing_and_malformed_fail_closed(self):
+        path = self.repo / CONFIG
+        bad_configs = (
+            ('empty-file', ''),
+            ('malformed-json', '{"trusted_executables": ['),
+            ('not-object', '[]'),
+            ('duplicate-json-key',
+             '{"trusted_executables": ["/bin/sh"], "trusted_executables": [%s]}' % json.dumps(sys.executable)),
         )
-        for label, argv in refused:
+        for label, raw in bad_configs:
             with self.subTest(case=label):
-                self.assert_refused(label, argv)
-        # The same launcher names/arguments remain accepted when they are plain data for a non-launcher.
-        self.assert_allowed('direct-find-name', [sys.executable, '-c', 'print("find -exec timeout")'], 0)
-        self.assert_allowed('body-echo-timeout', ['bash', '-o', 'pipefail', '-c', 'printf "%s\\n" timeout'], 0)
+                self.write_config(raw)
+                self.assert_refused(label, argv=[sys.executable, '-c', 'print(1)'])
+                with self.subTest(case=label + '-verify'):
+                    out = self.root / ('config-valid-' + label)
+                    self.write_config(self.trusted_config)
+                    # Build a valid result once, then remove/break config and verify fail-closed.
+                    ok = self.cli('run', '--version', '2', '--out', out, '--', sys.executable, '-c', 'print(1)')
+                    self.assertEqual(ok.returncode, 0, ok.stderr)
+                    self.write_config(raw)
+                    checked = self.verify(out)
+                    self.assertNotEqual(checked.returncode, 0)
+                    self.assertIn('trusted_executables', checked.stderr)
+        self.write_config(self.trusted_config)
+        out = self.root / 'config-valid-missing'
+        self.assertEqual(self.cli('run', '--version', '2', '--out', out, '--',
+                                  sys.executable, '-c', 'print(1)').returncode, 0)
+        path.unlink()
+        with self.subTest(case='missing-config'):
+            self.assert_refused('missing-config', argv=[sys.executable, '-c', 'print(1)'])
+            checked = self.verify(out)
+            self.assertNotEqual(checked.returncode, 0)
+            self.assertIn('trusted_executables', checked.stderr)
+            # v1 run never reads the trusted config and keeps working without it.
+            v1 = self.cli('run', '--out', self.root / 'v1-no-config', '--', 'bash', '-c', 'exit 7 | cat')
+            self.assertEqual(v1.returncode, 0, v1.stderr)
+        self.write_config(self.trusted_config)
+        # An explicitly empty templates object is valid.
+        self.write_config({'trusted_executables': [sys.executable], 'templates': {}})
+        out, record = self.assert_allowed('empty-templates', argv=[sys.executable, '-c', 'print("ok")'])
+        self.assertEqual(len(record['steps']), 1)
 
-    def test_assignment_prefix_append_and_nested_command_bypasses_rejected(self):
-        refused = (
-            ('bash', ['bash', '-o', 'pipefail', '-c', "A+=1 bash -c 'exit 7 | cat'"]),
-            ('eval', ['bash', '-o', 'pipefail', '-c', "A+=1 eval 'exit 7 | cat'"]),
-            ('env', ['bash', '-o', 'pipefail', '-c', "A+=1 env bash -c 'exit 7 | cat'"]),
-            ('set-reset', ['bash', '-o', 'pipefail', '-c', 'A+=1 set +o pipefail']),
-            ('command-wrapper', ['bash', '-o', 'pipefail', '-c', "A+=1 command bash -c 'exit 7 | cat'"]),
-            ('pipe-stage', ['bash', '-o', 'pipefail', '-c', 'printf ok | A+=1 false']),
-            ('quoted-name', ['bash', '-o', 'pipefail', '-c', "A'+'=1 bash -c 'exit 7 | cat'"]),
+    def test_trusted_config_schema_rejects_bad_entries_and_keys(self):
+        bad_configs = (
+            ('missing-key', '{}'),
+            ('empty-list', json.dumps({'trusted_executables': []})),
+            ('not-list', json.dumps({'trusted_executables': sys.executable})),
+            ('non-string-entry', json.dumps({'trusted_executables': [sys.executable, 7]})),
+            ('empty-string-entry', json.dumps({'trusted_executables': ['']})),
+            ('relative-entry', json.dumps({'trusted_executables': ['python3']})),
+            ('dot-relative-entry', json.dumps({'trusted_executables': ['./python3']})),
+            ('dotdot-entry', json.dumps({'trusted_executables': ['/usr/bin/../bin/python3']})),
+            ('double-slash-entry', json.dumps({'trusted_executables': ['//usr/bin/python3']})),
+            ('trailing-slash-entry', json.dumps({'trusted_executables': ['/usr/bin/']})),
+            ('duplicate-entry', json.dumps({'trusted_executables': [sys.executable, sys.executable]})),
+            ('unknown-key', json.dumps({'trusted_executables': [sys.executable], 'extra': 1})),
         )
-        for label, argv in refused:
+        for label, raw in bad_configs:
             with self.subTest(case=label):
-                self.assert_refused(label, argv)
+                self.write_config(raw)
+                self.assert_refused(label, argv=[sys.executable, '-c', 'print(1)'])
+        self.write_config(self.trusted_config)
 
-    def test_shell_scripts_shebang_and_no_shebang_text_fallbacks_rejected(self):
-        cases = (
-            ('direct-shebang-script', [str(self.repo / 'direct-unsafe.sh')]),
-            ('body-shebang-script', ['bash', '-o', 'pipefail', '-c', './unsafe.sh | cat']),
-            ('direct-no-shebang-text', [str(self.repo / 'noshebang')]),
-            ('body-no-shebang-text', ['bash', '-o', 'pipefail', '-c', './noshebang | cat']),
+    def test_run_source_exclusivity_and_output_location_are_fail_closed(self):
+        out = self.next_out('v2-no-source')
+        result = self.cli('run', '--version', '2', '--out', out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('direct argv', result.stderr)
+        self.assertFalse(out.exists())
+        inside = self.repo / 'inside-out'
+        result = self.cli('run', '--version', '2', '--out', inside, '--',
+                          sys.executable, '-c', 'print(1)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('outside the repository', result.stderr)
+        self.assertFalse(inside.exists())
+
+    def test_verify_check_validates_v2_steps_schema_trusted_config_and_hashes(self):
+        out, record = self.assert_allowed('valid-result', [sys.executable, '-c', 'print("ok")'])
+        checked = self.verify(out)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+        step = record['steps'][0]
+        stdout_bytes = (out / step['stdout']).read_bytes()
+        stderr_bytes = (out / step['stderr']).read_bytes()
+        base_files = ((step['stdout'], stdout_bytes), (step['stderr'], stderr_bytes))
+
+        def clone(**changes):
+            data = json.loads(json.dumps(record))
+            data.update(changes)
+            return data
+
+        def clone_step(**changes):
+            data = json.loads(json.dumps(record))
+            data['steps'][0].update(changes)
+            return data
+
+        malformed = (
+            ('missing-version', clone(version=None), 'version'),
+            ('wrong-version', clone(version=1), 'version'),
+            ('missing-steps', clone(steps=None), 'steps'),
+            ('empty-steps', clone(steps=[]), 'steps'),
+            ('steps-string', clone(steps='python3 -c "print(1)"'), 'steps'),
+            ('step-string', clone(steps=['python3 -c "print(1)"']), 'command string'),
+            ('step-command-field', clone(steps=[{'command': sys.executable + ' -c print(1)'}]), 'command'),
+            ('step-empty-argv', clone_step(argv=[]), 'argv'),
+            ('step-string-argv', clone_step(argv=' '.join(step['argv'])), 'argv'),
+            ('step-non-string-arg', clone_step(argv=[sys.executable, 7]), 'argv'),
+            ('step-bare-exec', clone_step(argv=['python3', '-c', 'print(1)']), 'trusted_executables'),
+            ('step-relative-exec', clone_step(argv=['./untrusted.sh']), 'trusted_executables'),
+            ('step-unlisted-exec', clone_step(argv=['/bin/bash', '-c', 'exit 7 | cat']), 'trusted_executables'),
+            ('step-shell-template', clone_step(argv=['bash', '-o', 'pipefail', '-c', 'exit 7 | cat']), 'trusted_executables'),
+            ('step-unknown-field', clone_step(extra=1), 'unsupported'),
+            ('step-nonzero', clone_step(returncode=7), 'Failed verification step'),
+            ('step-stdout-missing', clone_step(stdout='missing.log'), 'stdout'),
+            ('step-stderr-missing', clone_step(stderr='missing.log'), 'stderr'),
+            ('step-stdout-traversal', clone_step(stdout='../result.json'), 'stdout'),
+            ('step-stdout-hash', clone_step(stdout_sha256='0' * 64), 'stdout'),
+            ('step-stderr-hash', clone_step(stderr_sha256='0' * 64), 'stderr'),
+            ('result-exit-nonzero', clone(exit_code=3), 'Failed'),
+            ('unknown-top-field', clone(extra=1), 'unsupported'),
         )
-        for label, argv in cases:
+        for label, data, term in malformed:
             with self.subTest(case=label):
-                self.assert_refused(label, argv)
+                if data.get('version') is None:
+                    data.pop('version', None)
+                if data.get('steps') is None:
+                    data.pop('steps', None)
+                folder = self.forge(label, data, base_files)
+                result = self.verify(folder)
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertIn(term, result.stderr, label + ' :: ' + result.stderr)
 
-    def test_legal_forms_outside_the_narrow_subset_rejected_with_rewrite_hint(self):
-        # These worked under the old broad static parser; Plan B intentionally rejects them fail-closed
-        # and points to direct argv or the single bash -o pipefail -c simple command/pipeline form.
-        outside = (
-            ('body-set-pipefail', ['bash', '-c', 'set -o pipefail; exit 7 | cat']),
-            ('option-cluster', ['bash', '-euo', 'pipefail', '-c', 'exit 7 | cat']),
-            ('c-before-o', ['bash', '-c', '-o', 'pipefail', 'exit 7 | cat']),
-            ('shell-script-file', ['bash', str(self.repo / 'safe.sh')]),
-            ('case-branch', ['bash', '-c', 'case x in a|b) echo ok;; esac']),
-            ('arithmetic-pipe', ['bash', '-c', 'echo $((1 | 2))']),
-            ('heredoc-data', ['bash', '-c', 'cat <<EOF\nfoo | bar\nEOF']),
-            ('if-true-set', ['bash', '-c', 'if true; then set -o pipefail; fi; exit 7 | cat']),
-            ('brace-set', ['bash', '-c', '{ set -o pipefail; }; exit 7 | cat']),
-            ('command-set', ['bash', '-c', 'command set -o pipefail; exit 7 | cat']),
-            ('eval-pipefail', ['bash', '-c', 'eval "set -o pipefail; exit 7 | cat"']),
-            ('dot-source-safe', ['bash', '-c', '. ./safe.sh']),
-            ('quoted-dollar-text', ['bash', '-o', 'pipefail', '-c', "printf '%s\\n' 'cost $5'"]),
-        )
-        for label, argv in outside:
-            with self.subTest(case=label):
-                self.assert_refused(label, argv)
+        forged = clone()
+        forged['steps'][0]['stdout'] = 'step-1.stdout.log'
+        forged['steps'][0]['stderr'] = 'step-1.stderr.log'
+        folder = self.forge('manual-valid', forged, base_files)
+        self.assertEqual(self.verify(folder).returncode, 0)
 
-    def test_verify_check_rejects_malformed_and_unsupported_argv_and_accepts_subset(self):
-        sys.path.insert(0, str(SCRIPT.parent))
-        import evidence
-        tree = self.git('rev-parse', 'HEAD^{tree}')
-        head = self.git('rev-parse', 'HEAD')
-        log_bytes = b'looks green\n'
-        for label, argv in (('missing', None), ('empty', []),
-                            ('string', "bash -c 'exit 7 | cat'"), ('non-string', ['bash', 7])):
-            with self.subTest(case=label):
-                folder = self.root / ('forged-' + label)
-                folder.mkdir()
-                (folder / 'output.log').write_bytes(log_bytes)
-                result = {'cwd': str(self.repo), 'head': head, 'tree_before': tree,
-                          'tree_after': tree, 'exit_code': 0,
-                          'output_sha256': hashlib.sha256(log_bytes).hexdigest()}
-                if argv is not None:
-                    result['argv'] = argv
-                (folder / 'result.json').write_text(json.dumps(result))
-                with self.assertRaisesRegex(ValueError, 'argv'):
-                    evidence.verify_check(folder / 'result.json', self.repo, tree,
-                                          head_value=head, require_pipefail=True)
-        for label, argv in (
-                ('unsafe-bash-c', ['bash', '-c', 'exit 7 | cat']),
-                ('unsafe-env', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
-                ('unsafe-reset', ['bash', '-o', 'pipefail', '-c', 'set +o pipefail']),
-                ('unsafe-redirect', ['bash', '-o', 'pipefail', '-c', 'false | true > out.log'])):
-            with self.subTest(case=label):
-                folder = self.root / ('forged-' + label)
-                folder.mkdir()
-                (folder / 'output.log').write_bytes(log_bytes)
-                (folder / 'result.json').write_text(json.dumps({
-                    'argv': argv, 'cwd': str(self.repo), 'head': head, 'tree_before': tree,
-                    'tree_after': tree, 'exit_code': 0,
-                    'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
-                with self.assertRaisesRegex(ValueError, 'pipefail'):
-                    evidence.verify_check(folder / 'result.json', self.repo, tree,
-                                          head_value=head, require_pipefail=True)
-        for label, argv in (
-                ('direct', [sys.executable, '-c', 'print(1)']),
-                ('bash-pipefail', ['bash', '-o', 'pipefail', '-c', 'exit 0'])):
-            with self.subTest(valid=label):
-                folder = self.root / ('valid-' + label)
-                folder.mkdir()
-                (folder / 'output.log').write_bytes(log_bytes)
-                (folder / 'result.json').write_text(json.dumps({
-                    'argv': argv, 'cwd': str(self.repo), 'head': head, 'tree_before': tree,
-                    'tree_after': tree, 'exit_code': 0,
-                    'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
-                self.assertEqual(evidence.verify_check(folder / 'result.json', self.repo, tree,
-                                                       head_value=head, require_pipefail=True)['exit_code'], 0)
+    def test_subprogram_internal_shell_behavior_is_outside_gate_and_exit_code_is_recorded(self):
+        # The runner only checks argv[0] and executes directly; anything the trusted subprogram
+        # does internally (including spawning shells or swallowing a pipeline) is its own behavior.
+        internal_zero = (
+            'import subprocess, sys\n'
+            'status = subprocess.run("exit 7 | cat", shell=True).returncode\n'
+            'print("internal", status)\n'
+            'sys.exit(status)\n')
+        out, record = self.assert_allowed('subprogram-internal-zero',
+                                          [sys.executable, '-c', internal_zero], expected=0)
+        self.assertEqual(record['steps'][0]['returncode'], 0)
+        self.assertIn('internal 0', (out / record['steps'][0]['stdout']).read_text())
+        internal_fail = (
+            'import subprocess, sys\n'
+            'status = subprocess.run("set -o pipefail; exit 7 | cat", shell=True, executable="/bin/bash").returncode\n'
+            'sys.exit(status)\n')
+        out, record = self.assert_allowed('subprogram-internal-fail',
+                                          [sys.executable, '-c', internal_fail], expected=7)
+        self.assertEqual(record['steps'][0]['returncode'], 7)
+        # Shell-looking text in an argument of a trusted executable is plain data, not runner shell use.
+        out, record = self.assert_allowed(
+            'trusted-exec-shell-looking-arg',
+            [sys.executable, '-c', 'import sys; print(sys.argv[1])', "bash -o pipefail -c 'exit 7 | cat'"])
+        self.assertEqual((out / record['steps'][0]['stdout']).read_text(),
+                         "bash -o pipefail -c 'exit 7 | cat'\n")
 
     def test_v1_run_behavior_stays_unchanged_for_default_and_explicit_version_one(self):
         for label, extra in (('default', []), ('version-one', ['--version', '1'])):
@@ -431,7 +658,34 @@ class PipefailMatrixTests(unittest.TestCase):
                 out = self.next_out('v1-' + label)
                 result = self.cli('run', *extra, '--out', out, '--', 'bash', '-c', 'exit 7 | cat')
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], 0)
+                record = json.loads((out / 'result.json').read_text())
+                self.assertEqual(record['exit_code'], 0)
+                self.assertEqual(record['argv'], ['bash', '-c', 'exit 7 | cat'])
+                self.assertNotIn('steps', record)
+                self.assertNotIn('version', record)
+                self.assertTrue((out / 'output.log').exists())
+                self.assertEqual(record['output_sha256'],
+                                 hashlib.sha256((out / 'output.log').read_bytes()).hexdigest())
+        # --steps and --template are v2-only; v1 rejects them without executing anything.
+        out = self.next_out('v1-steps')
+        result = self.cli('run', '--version', '1', '--out', out, '--steps',
+                          self.steps_file({'steps': [[sys.executable, '-c', 'print(1)']]}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+        out = self.next_out('v1-template')
+        result = self.cli('run', '--out', out, '--template', 'ok')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+
+    def test_old_recognizer_code_and_shell_execution_surface_removed(self):
+        source = (ROOT / 'scripts' / 'evidence.py').read_text(encoding='utf-8')
+        for token in OLD_RECOGNIZER_TOKENS:
+            with self.subTest(token=token):
+                self.assertNotIn(token, source)
+        self.assertIn(CONFIG, source)
+        self.assertIn('trusted_executables', source)
+        workflow_source = (ROOT / 'scripts' / 'workflow.py').read_text(encoding='utf-8')
+        self.assertNotIn('require_pipefail', workflow_source)
 
 
 if __name__ == '__main__':
