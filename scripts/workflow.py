@@ -1,6 +1,7 @@
 """Task-scoped cooperative workflow guards; not an execution attestation system."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,6 +19,15 @@ import evidence as ev
 import acceptance as ac
 
 RULES = Path(__file__).with_name('workflow_rules.json')
+
+
+def is_v2(task):
+    """Only records that explicitly selected the v2 contract take the merge gate rules."""
+    return ev.is_v2(task)
+
+
+def now_iso():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
 def read(path):
@@ -35,6 +47,33 @@ def save(path, value):
         os.fsync(out.fileno())
         temporary = out.name
     os.replace(temporary, path)
+
+
+def normalize_reviewer_id(value, field='reviewer_id'):
+    """Canonical reviewer identity: whitespace runs collapse and surrounding whitespace is removed."""
+    if not isinstance(value, str):
+        raise ValueError(field.capitalize() + ' must be a nonempty string')
+    normalized = ' '.join(value.split())
+    if not normalized:
+        raise ValueError(field.capitalize() + ' must be nonempty')
+    return normalized
+
+
+def reviewer_key(value):
+    """Comparison key for a reviewer identity, including legacy padded values."""
+    return ' '.join(value.split()) if isinstance(value, str) else ''
+
+
+def finding_id_key(value):
+    """Canonical finding id: a stable non-empty token without padding or whitespace variants."""
+    if not isinstance(value, str) or not value:
+        raise ValueError('Finding needs a stable non-empty id')
+    if value != value.strip() or any(character.isspace() for character in value):
+        raise ValueError('Finding id must not contain whitespace or padding: ' + repr(value))
+    return value
+
+
+REVIEW_IDENTITY_KEYS = ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
 
 
 @contextmanager
@@ -94,6 +133,17 @@ def plan(args):
     source = read(args.facts)
     rules = read(RULES)
     review_round_limit(rules)
+    version = getattr(args, 'version', None)
+    source_version = source.get('version')
+    if source_version is not None:
+        if version is not None and source_version != version:
+            raise ValueError('Conflicting workflow versions in facts and command line')
+        version = source_version
+    explicit_version = version is not None
+    if version is None:
+        version = 1
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError('Workflow version must be 1 or 2')
     facts = source['facts']
     if set(facts) - set(rules['facts']) - {'intent'}:
         raise ValueError('Unknown facts; revise the rule source explicitly')
@@ -124,6 +174,11 @@ def plan(args):
             old = load(path, root)
             if old['task_id'] != source['task_id']:
                 raise ValueError('Cannot replace another task')
+            old_version = 2 if is_v2(old) else 1
+            if not explicit_version:
+                version = old_version
+            elif old_version != version:
+                raise ValueError('Cannot change workflow version on an existing task; create a new record')
             if not args.reason:
                 raise ValueError('Plan revision needs a reason')
             previous = {s['id']: s for s in old['stages']}
@@ -143,14 +198,20 @@ def plan(args):
                 preflight['recheck_required'] = True
             revisions = old['revisions'] + [{'reason': args.reason, 'goal': source['goal'], 'facts': facts, 'conditions': conditions, 'at': time.time()}]
             task = old
+            if changed_plan_facts and is_v2(task) and task.get('closeout'):
+                task.setdefault('closeout_history', []).append(task.pop('closeout'))
             task.update(stages=stages, revisions=revisions, facts=facts, goal=source['goal'], status='IN_PROGRESS')
         else:
-            task = {'schema': 1, 'task_id': source['task_id'], 'repo': str(root), 'goal': source['goal'],
-                    'facts': facts, 'stages': stages, 'status': 'IN_PROGRESS',
+            task = {'schema': version, 'task_id': source['task_id'], 'repo': str(root),
+                    'goal': source['goal'], 'facts': facts, 'stages': stages, 'status': 'IN_PROGRESS',
                     'revisions': [{'reason': 'initial', 'goal': source['goal'], 'facts': facts, 'conditions': conditions, 'at': time.time()}],
                     'max_attempts': budget, 'events': [], 'external_actions': {},
                     'component_sources': source.get('component_sources', {}),
                     'rules_hash': ev.sha(RULES), 'host': {'status': 'not_observed'}}
+            if version == 2:
+                task.update(version=2, base=ev.head(root),
+                            parent=source.get('parent', ''),
+                            dispatches=[], retrospectives=[], findings={})
         task['component_sources'] = {**task.get('component_sources', {}), **source.get('component_sources', {})}
         task['conditions'] = conditions
         task['rules_hash'] = ev.sha(RULES)
@@ -162,7 +223,7 @@ def plan(args):
 
 def load(path, repo=None):
     task = read(path)
-    if task['schema'] != 1 or task['rules_hash'] != ev.sha(RULES):
+    if task.get('schema') not in (1, 2) or task['rules_hash'] != ev.sha(RULES):
         raise ValueError('Unsupported or changed rules; explicitly revise plan')
     if repo is not None and Path(task['repo']).resolve() != Path(repo).resolve():
         raise ValueError('Task repository identity mismatch')
@@ -203,6 +264,8 @@ def identity(task, stage, inputs, pinned=None):
         value['pinned'] = pinned
     if stage.get('scope') == 'tree':
         value['tree'] = ev.code_tree(task['repo'])
+    if is_v2(task) and (stage.get('scope') == 'tree' or stage['id'] in ('standards', 'spec-review', 'close')):
+        value['head'] = ev.head(task['repo'])
     if stage['id'] in ('standards', 'spec-review', 'close'):
         value['acceptance'] = digest(task.get('acceptance'))
         value['acceptance_revision'] = len(task.get('acceptance_history', []))
@@ -221,6 +284,8 @@ def verify_identity(task, value):
             raise ValueError('Pinned input snapshot missing or changed: ' + path)
     if 'tree' in value and ev.code_tree(task['repo']) != value['tree']:
         raise ValueError('Changed code tree')
+    if 'head' in value and ev.head(task['repo']) != value['head']:
+        raise ValueError('Changed code commit; re-sign checks and review on the current HEAD')
     for key in ('conditions', 'acceptance'):
         if key in value and value[key] != digest(task.get(key)):
             raise ValueError('Changed ' + key + '; recheck review/closure inputs')
@@ -257,16 +322,23 @@ def review_input(task, stage):
     errors = ac.problems(task)
     if errors:
         raise ValueError('Record current acceptance before review: ' + '; '.join(errors))
-    return {'task_id': task['task_id'], 'stage_id': stage['id'],
-            'tree': task['acceptance']['tree'], 'acceptance': digest(task['acceptance']),
-            'acceptance_revision': len(task.get('acceptance_history', [])),
-            'conditions': digest(task['conditions'])}
+    value = {'task_id': task['task_id'], 'stage_id': stage['id'],
+             'tree': task['acceptance']['tree'], 'acceptance': digest(task['acceptance']),
+             'acceptance_revision': len(task.get('acceptance_history', [])),
+             'conditions': digest(task['conditions'])}
+    if is_v2(task):
+        value['head'] = ev.head(task['repo'])
+    return value
+
+
+def review_identity_keys(record):
+    return [key for key in REVIEW_IDENTITY_KEYS if key in record]
 
 
 def dispatch_round(stage, reviewed, void_reason):
     """Bookkeep one review-round dispatch on the stage; returns (stderr notes, record changed?)."""
     rounds = stage.setdefault('review_rounds', [])
-    identity = {key: reviewed[key] for key in ('tree', 'acceptance', 'acceptance_revision', 'conditions')}
+    identity = {key: reviewed[key] for key in review_identity_keys(reviewed)}
     latest = rounds[-1] if rounds else None
     if void_reason is not None:
         if not void_reason.strip():
@@ -288,9 +360,41 @@ def dispatch_round(stage, reviewed, void_reason):
 class ReviewRoundFailed(ValueError):
     """A report bound to the current inputs whose matching reviewer returned a failing verdict."""
 
-    def __init__(self, message, counts):
+    def __init__(self, message, counts, findings=None, report=None, review_key=None):
         super().__init__(message)
         self.counts = counts
+        self.findings = findings or []
+        self.report = report
+        self.review_key = review_key
+
+
+class BlockingFindingsError(ValueError):
+    """A passing verdict carrying blocking findings; the round stays pending."""
+
+    def __init__(self, message, counts, findings=None, report=None, review_key=None):
+        super().__init__(message)
+        self.counts = counts
+        self.findings = findings or []
+        self.report = report
+        self.review_key = review_key
+
+
+class DuplicateReviewRound(ValueError):
+    """The same delivery tree and reviewer already consumed a review round."""
+
+
+V2_SEVERITIES = {'P0', 'P1', 'P2', 'P3', 'blocking', 'suggestion'}
+SENSITIVE_FINDING_CATEGORIES = {'security', 'data', 'data-risk', 'sensitive-data', 'sensitive'}
+VIOLATING_FINDING_CATEGORIES = {
+    'acceptance', 'acceptance-violation', 'violating-acceptance', 'violates-acceptance',
+    'acceptance-violating',
+}
+NEUTRAL_FINDING_CATEGORIES = {
+    'bug', 'correctness', 'style', 'performance', 'maintainability', 'documentation',
+    'docs', 'testing', 'tests', 'process', 'other', 'suggestion',
+}
+ALLOWED_FINDING_CATEGORIES = (SENSITIVE_FINDING_CATEGORIES | VIOLATING_FINDING_CATEGORIES
+                              | NEUTRAL_FINDING_CATEGORIES)
 
 
 def findings_counts(report):
@@ -304,6 +408,224 @@ def findings_counts(report):
                               if isinstance(item, dict) and item.get('severity') == 'suggestion')}
 
 
+def collected_finding_reporters(task):
+    """Accumulated reporters/reopeners per finding id, used to exclude self-confirmation across rounds."""
+    collected = {}
+    for finding_id, entry in (task.get('findings') or {}).items():
+        if isinstance(entry, dict):
+            canonical = finding_id_key(finding_id) if isinstance(finding_id, str) and finding_id else finding_id
+            collected[canonical] = finding_reporters(entry)
+    return collected
+
+
+def v2_finding(reviewer_id, item, prior_reporters=()):
+    """Normalize one v2 finding; missing ids, severities or dispositions are refused, never ignored."""
+    if not isinstance(item, dict):
+        raise ValueError('Finding must be a JSON object')
+    finding_id = finding_id_key(item.get('id'))
+    severity = item.get('severity')
+    if severity not in V2_SEVERITIES:
+        raise ValueError('Finding ' + finding_id + ' has missing or unknown severity: ' + repr(severity))
+    raw_category = item.get('category', '')
+    if raw_category is None:
+        raw_category = ''
+    if not isinstance(raw_category, str):
+        raise ValueError('Finding ' + finding_id + ' category must be a string')
+    category = re.sub(r'[\s_]+', '-', raw_category.strip().lower()).strip('-')
+    if category and category not in ALLOWED_FINDING_CATEGORIES:
+        raise ValueError('Finding ' + finding_id + ' has unknown category: ' + repr(raw_category))
+    sensitive = (item.get('security') is True or item.get('data_risk') is True
+                 or item.get('data-risk') is True or item.get('security_risk') is True
+                 or category in SENSITIVE_FINDING_CATEGORIES)
+    violates = (item.get('violates_acceptance') is True or item.get('violating_acceptance') is True
+                or item.get('acceptance') is True or category in VIOLATING_FINDING_CATEGORIES)
+    confirmation = item.get('non_blocking_confirmation')
+    confirmed_by = None
+    confirmation_evidence = None
+    if isinstance(confirmation, dict):
+        candidate = confirmation.get('reviewer_id')
+        if isinstance(candidate, str) and candidate.strip():
+            confirmed_by = normalize_reviewer_id(candidate, 'non_blocking_confirmation reviewer_id')
+        evidence = confirmation.get('evidence')
+        if isinstance(evidence, str) and evidence.strip():
+            confirmation_evidence = evidence
+        elif isinstance(evidence, (list, dict)) and evidence:
+            confirmation_evidence = evidence
+    owner = item.get('owner')
+    disposition = item.get('disposition')
+    prior_keys = {reviewer_key(name) for name in prior_reporters if reviewer_key(name)}
+    disposition_ok = (isinstance(owner, str) and owner.strip()
+                      and isinstance(disposition, str) and disposition.strip()
+                      and confirmed_by is not None
+                      and reviewer_key(confirmed_by) != reviewer_key(reviewer_id)
+                      and reviewer_key(confirmed_by) not in prior_keys
+                      and confirmation_evidence is not None)
+    if severity in ('P0', 'P1', 'blocking'):
+        blocking, kind = True, 'blocking'
+    elif severity == 'P2':
+        if sensitive or violates or not disposition_ok:
+            blocking, kind = True, 'blocking'
+        else:
+            blocking, kind = False, 'conditional'
+    else:
+        blocking, kind = False, 'suggestion'
+    summary = item.get('summary', item.get('description', item.get('title', '')))
+    return {'id': finding_id, 'severity': severity, 'blocking': blocking, 'kind': kind,
+            'summary': summary if isinstance(summary, str) else ''}
+
+
+def validate_v2_report(report, reviewer_id, prior_reporters=None):
+    """Require an explicit findings list and known severity on every entry; return findings and counts."""
+    if not isinstance(report, dict):
+        raise ValueError('Reviewer report must be a JSON object')
+    verdict = report.get('verdict')
+    if verdict not in ('pass', 'fail'):
+        raise ValueError('Reviewer report needs a pass or fail verdict')
+    if not isinstance(report.get('assessment'), str) or not report['assessment'].strip():
+        raise ValueError('Reviewer report needs a nonempty assessment')
+    if 'findings' not in report:
+        raise ValueError('Reviewer report needs an explicit findings list, including an empty list')
+    findings = report.get('findings')
+    if not isinstance(findings, list):
+        raise ValueError('Reviewer report findings must be a list')
+    normalized = []
+    seen = {}
+    seen_folds = {}
+    prior_reporters = prior_reporters or {}
+    canonical_prior = {}
+    prior_folds = {}
+    for key, value in prior_reporters.items():
+        try:
+            canonical = finding_id_key(key)
+        except ValueError:
+            canonical = str(key).strip()
+        canonical_prior[canonical] = value
+        prior_folds.setdefault(canonical.casefold(), canonical)
+    for item in findings:
+        raw_id = item.get('id') if isinstance(item, dict) else None
+        canonical_id = finding_id_key(raw_id)
+        known = prior_folds.get(canonical_id.casefold())
+        if known is not None and known != canonical_id:
+            raise ValueError('Finding id ' + repr(canonical_id) +
+                             ' differs only by case from existing finding ' + repr(known))
+        seen_known = seen_folds.get(canonical_id.casefold())
+        if seen_known is not None and seen_known != canonical_id:
+            raise ValueError('Finding id ' + repr(canonical_id) +
+                             ' differs only by case from another finding in this report: ' + repr(seen_known))
+        prior = canonical_prior.get(canonical_id, ())
+        finding = v2_finding(reviewer_id, item, prior)
+        if finding['id'] in seen:
+            raise ValueError('Duplicate finding id in one report: ' + finding['id'])
+        seen[finding['id']] = finding['id']
+        seen_folds[finding['id'].casefold()] = finding['id']
+        normalized.append(finding)
+    counts = {'blocking': sum(1 for f in normalized if f['kind'] == 'blocking'),
+              'conditional': sum(1 for f in normalized if f['kind'] == 'conditional'),
+              'suggestion': sum(1 for f in normalized if f['kind'] == 'suggestion')}
+    return normalized, counts
+
+
+def review_round_key(receipt):
+    """Identity of one review round on one axis: tree, commit, acceptance and reviewer."""
+    current = receipt['input_identity']
+    key = {name: current.get(name) for name in REVIEW_IDENTITY_KEYS if name in current}
+    key['reviewer_id'] = reviewer_key(receipt['reviewer_id'])
+    return key
+
+
+def raw_review_round_key(receipt):
+    """Round identity readable before full receipt verification for early duplicate refusal."""
+    if not isinstance(receipt, dict):
+        return None
+    current = receipt.get('input_identity')
+    reviewer_id = receipt.get('reviewer_id')
+    required = set(REVIEW_IDENTITY_KEYS)
+    if (not isinstance(current, dict) or not required <= set(current)
+            or not isinstance(reviewer_id, str) or not reviewer_id.strip()):
+        return None
+    key = {name: current.get(name) for name in REVIEW_IDENTITY_KEYS}
+    key['reviewer_id'] = reviewer_key(reviewer_id)
+    return key
+
+
+def duplicate_review_round(stage, key):
+    return any(all(existing.get(name) == key.get(name) for name in key)
+               for existing in stage.get('round_keys', []))
+
+
+def submitted_review_keys(task, stage, receipt_paths):
+    keys = []
+    for receipt_path in receipt_paths:
+        try:
+            receipt = read(receipt_path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(receipt, dict):
+            continue
+        if (receipt.get('task_id'), receipt.get('stage_id')) != (task['task_id'], stage['id']):
+            continue
+        key = raw_review_round_key(receipt)
+        if key is not None:
+            keys.append(key)
+    return keys
+
+
+def finding_reporters(entry):
+    """Every reviewer recorded as raising or reopening a finding, oldest first."""
+    names = []
+    candidates = [entry.get('reviewer_id'), *entry.get('reviewer_ids', []), entry.get('reopened_by')]
+    candidates.extend(report.get('reviewer_id') for report in entry.get('reports', [])
+                      if isinstance(report, dict))
+    for value in candidates:
+        canonical = reviewer_key(value)
+        if canonical and canonical not in names:
+            names.append(canonical)
+    return names
+
+
+def record_findings(task, stage, findings, report, reviewer_id):
+    """Accumulate stable finding ids across rounds; omissions never clear an earlier finding."""
+    ledger = task.setdefault('findings', {})
+    reviewer_id = reviewer_key(reviewer_id)
+    reviewed = report.get('reviewed', {}) if isinstance(report, dict) else {}
+    for item in findings:
+        seen = {'tree': reviewed.get('tree'), 'head': reviewed.get('head'),
+                'acceptance': reviewed.get('acceptance'),
+                'acceptance_revision': reviewed.get('acceptance_revision'),
+                'conditions': reviewed.get('conditions'), 'reviewer_id': reviewer_id,
+                'verdict': report.get('verdict') if isinstance(report, dict) else None,
+                'severity': item['severity'], 'blocking': item['blocking'], 'kind': item['kind'],
+                'stage_id': stage['id'], 'at': time.time()}
+        entry = ledger.get(item['id'])
+        if entry is None:
+            entry = {'id': item['id'], 'severity': item['severity'], 'blocking': item['blocking'],
+                     'kind': item['kind'], 'summary': item.get('summary', ''), 'stage_id': stage['id'],
+                     'reviewer_id': reviewer_id, 'reviewer_ids': [reviewer_id],
+                     'latest_reviewer_id': reviewer_id, 'status': 'open', 'first_seen': seen,
+                     'reports': [seen], 'reopen_count': 0}
+        else:
+            entry.setdefault('reports', []).append(seen)
+            reporters = finding_reporters(entry)
+            if reviewer_id and reviewer_id not in reporters:
+                reporters.append(reviewer_id)
+            entry['reviewer_ids'] = reporters
+            entry['latest_reviewer_id'] = reviewer_id
+            if entry.get('status') == 'closed':
+                entry.setdefault('closure_history', []).append(entry.pop('closure', None))
+                entry['closure_history'] = [item for item in entry['closure_history'] if item is not None]
+                entry['status'] = 'open'
+                entry['reopen_count'] = entry.get('reopen_count', 0) + 1
+                entry['reopened_at'] = time.time()
+                entry['reopened_by'] = reviewer_id
+            if item['blocking']:
+                entry['blocking'] = True
+            entry['severity'] = item['severity']
+            entry['kind'] = item['kind']
+            if item.get('summary'):
+                entry['summary'] = item['summary']
+        ledger[item['id']] = entry
+
+
 def settle_round(stage, status, counts):
     """Write the outcome onto the stage's latest dispatched round; legacy stages without rounds stay as they are."""
     rounds = stage.get('review_rounds')
@@ -315,6 +637,11 @@ def settle_round(stage, status, counts):
 def verify_review(task, stage, receipt, parent):
     if not receipt.get('review'):
         raise ValueError('Independent reviewer report required; pass --review with the reviewer output')
+    if is_v2(task):
+        reviewer_id = normalize_reviewer_id(receipt.get('reviewer_id'))
+        receipt['reviewer_id'] = reviewer_id
+    else:
+        reviewer_id = receipt.get('reviewer_id')
     ref = receipt['review']
     ev.verify_artifact(parent, ref)
     report = read(ev.resolve_file(parent, ref['path']))
@@ -323,24 +650,50 @@ def verify_review(task, stage, receipt, parent):
         raise ValueError('Reviewer report must be a JSON object')
     if (report.get('reviewed') != current
             or any(receipt['input_identity'].get(key) != current[key]
-                   for key in ('tree', 'acceptance', 'acceptance_revision', 'conditions'))):
+                   for key in REVIEW_IDENTITY_KEYS if key in current)):
         raise ValueError('Reviewer report does not bind current review inputs; request an independent recheck')
-    if report.get('reviewer_id') != receipt['reviewer_id']:
+    if is_v2(task):
+        try:
+            report_reviewer = normalize_reviewer_id(report.get('reviewer_id'))
+        except ValueError:
+            report_reviewer = report.get('reviewer_id')
+        if report_reviewer != reviewer_id:
+            raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
+    elif report.get('reviewer_id') != reviewer_id:
         raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
-    counts = findings_counts(report)
-    if report.get('verdict') == 'fail':
-        raise ReviewRoundFailed('Reviewer report carries a failing verdict; the round registers as failed', counts)
-    if (report.get('verdict') != 'pass'
-            or not isinstance(report.get('assessment'), str) or not report['assessment'].strip()):
-        raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
-    if counts.get('blocking'):
-        raise ValueError('Report claims a passing verdict with ' + str(counts['blocking']) +
-                         ' blocking findings still open; necessary findings must be cleared before the verdict is pass')
+    if is_v2(task):
+        findings, counts = validate_v2_report(report, reviewer_id, collected_finding_reporters(task))
+        review_key = {key: receipt['input_identity'].get(key)
+                      for key in REVIEW_IDENTITY_KEYS if key in current}
+        review_key['reviewer_id'] = reviewer_id
+        if report.get('verdict') == 'fail':
+            raise ReviewRoundFailed('Reviewer report carries a failing verdict; the round registers as failed',
+                                    counts, findings, report, review_key)
+        if counts.get('blocking'):
+            raise BlockingFindingsError('Report claims a passing verdict with ' + str(counts['blocking']) +
+                                        ' blocking findings still open; necessary findings must be cleared before the verdict is pass',
+                                        counts, findings, report, review_key)
+    else:
+        findings, counts = None, findings_counts(report)
+        if report.get('verdict') == 'fail':
+            raise ReviewRoundFailed('Reviewer report carries a failing verdict; the round registers as failed', counts)
+        if (report.get('verdict') != 'pass'
+                or not isinstance(report.get('assessment'), str) or not report['assessment'].strip()):
+            raise ValueError('Reviewer report needs the matching reviewer identity, passing verdict, and assessment')
+        if counts.get('blocking'):
+            raise ValueError('Report claims a passing verdict with ' + str(counts['blocking']) +
+                             ' blocking findings still open; necessary findings must be cleared before the verdict is pass')
     prior = stage.get('last_review', {})
+    if is_v2(task):
+        prior_reviewer = reviewer_key(prior.get('reviewer_id'))
+        report_identity = reviewer_id
+    else:
+        prior_reviewer = prior.get('reviewer_id')
+        report_identity = report.get('reviewer_id')
     if (prior.get('tree') == report['reviewed']['tree']
             and (prior.get('acceptance') != current['acceptance']
                  or prior.get('acceptance_revision') != current['acceptance_revision'])
-            and prior.get('reviewer_id') != report['reviewer_id']):
+            and prior_reviewer != report_identity):
         reason = report.get('replacement_reason')
         if not isinstance(reason, str) or not reason.strip() or report.get('scope') != 'full':
             raise ValueError('Acceptance-only changes need the original reviewer or a documented full replacement review')
@@ -435,12 +788,16 @@ def verify_receipt(task, stage, receipt_path):
     for check_ref in receipt.get('checks', []):
         ev.verify_artifact(receipt_path.parent, check_ref)
         check_path = ev.resolve_file(receipt_path.parent, check_ref['path'])
-        check = read(check_path)
         tree = ev.code_tree(task['repo'])
-        if check['exit_code'] != 0 or check['tree_before'] != tree or check['tree_after'] != tree:
-            raise ValueError('Failed or stale verification check')
-        if check['output_sha256'] != ev.sha(check_path.parent / 'output.log'):
-            raise ValueError('Check output changed')
+        if is_v2(task):
+            ev.verify_check(check_path, task['repo'], tree, head_value=ev.head(task['repo']),
+                            require_trusted=True)
+        else:
+            check = read(check_path)
+            if check['exit_code'] != 0 or check['tree_before'] != tree or check['tree_after'] != tree:
+                raise ValueError('Failed or stale verification check')
+            if check['output_sha256'] != ev.sha(check_path.parent / 'output.log'):
+                raise ValueError('Check output changed')
     if not receipt['artifacts'] and not receipt.get('review'):
         raise ValueError('Verified stage needs output artifacts')
     if receipt['obligation_id'] != 'output':
@@ -454,8 +811,14 @@ def verify_receipt(task, stage, receipt_path):
             if event.get('source_hash') not in {source['sha256'] for source in receipt['sources']
                                                 if str(ev.resolve_file(receipt_path.parent, source['path']).resolve()) == str(Path(expected).resolve())}:
                 raise ValueError('Component event source hash differs from captured source')
-    if stage.get('independent') and (receipt['independent'] is not True or not receipt['reviewer_id'].strip()):
-        raise ValueError('Independent reviewer required')
+    if stage.get('independent'):
+        if (receipt['independent'] is not True
+                or not isinstance(receipt.get('reviewer_id'), str)
+                or (not reviewer_key(receipt.get('reviewer_id')) if is_v2(task)
+                    else not receipt.get('reviewer_id').strip())):
+            raise ValueError('Independent reviewer required')
+        if is_v2(task):
+            receipt['reviewer_id'] = normalize_reviewer_id(receipt.get('reviewer_id'))
     if stage['id'] in REVIEW_AXES:
         receipt['review_report'] = verify_review(task, stage, receipt, receipt_path.parent)
     elif receipt.get('review'):
@@ -477,7 +840,13 @@ def receipt_problems(task, stage):
         if stage.get('independent'):
             others = [read(p) for s in task['stages'] if s['id'] in ('standards', 'spec-review')
                       and s['id'] != stage['id'] and s['status'] == 'passed' for p in s['receipts']]
-            if any(a['reviewer_id'] == b['reviewer_id'] for a in receipts for b in others):
+            if is_v2(task):
+                same_reviewer = any(reviewer_key(a.get('reviewer_id')) == reviewer_key(b.get('reviewer_id'))
+                                    for a in receipts for b in others)
+            else:
+                same_reviewer = any(a.get('reviewer_id') == b.get('reviewer_id')
+                                    for a in receipts for b in others)
+            if same_reviewer:
                 raise ValueError('Standards and Spec require separate reviewers')
         return []
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -600,6 +969,280 @@ def child_peak_cost(paths):
             'basis': 'max of ' + str(len(readable)) + ' child readings; ' + peak['basis']}
 
 
+def resolve_commit(repo, value):
+    return ev.git(repo, 'rev-parse', '--verify', str(value) + '^{commit}')
+
+
+def commit_changes_tree(repo, commit):
+    """False for an empty/no-op commit whose tree matches every parent."""
+    line = ev.git(repo, 'rev-list', '--parents', '-n', '1', commit)
+    parts = line.split()
+    if len(parts) < 2:
+        return True
+    tree = ev.commit_tree(repo, commit)
+    return any(ev.commit_tree(repo, parent) != tree for parent in parts[1:])
+
+
+def validate_fix_commit(repo, entry, raw_commit):
+    """The closure fix commit must descend from the first-seen head and change the tree."""
+    if not isinstance(raw_commit, str) or not raw_commit.strip():
+        raise ValueError('closure needs a fix commit')
+    try:
+        fix_commit = resolve_commit(repo, raw_commit.strip())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError('Finding closure needs an existing fix commit: ' + str(exc))
+    if not ev.is_ancestor(repo, fix_commit, 'HEAD'):
+        raise ValueError('Fix commit is not part of the current HEAD')
+    first_seen = entry.get('first_seen') if isinstance(entry.get('first_seen'), dict) else {}
+    baseline = first_seen.get('head')
+    if not isinstance(baseline, str) or not baseline.strip():
+        raise ValueError('Finding has no recorded first-seen head; cannot validate its fix commit')
+    try:
+        baseline_commit = resolve_commit(repo, baseline.strip())
+    except (OSError, subprocess.CalledProcessError):
+        raise ValueError('Finding first-seen head is not a real commit')
+    if fix_commit == baseline_commit or not ev.is_ancestor(repo, baseline_commit, fix_commit):
+        raise ValueError('Fix commit must be a later commit than the finding first-seen head')
+    if ev.commit_tree(repo, fix_commit) == ev.commit_tree(repo, baseline_commit):
+        raise ValueError('Fix commit does not change the code tree from the finding first-seen head')
+    if not commit_changes_tree(repo, fix_commit):
+        raise ValueError('Fix commit does not change the code tree; a no-op commit cannot close a finding')
+    return fix_commit
+
+
+def closure_problems(task):
+    """Every open blocking finding must carry a valid independent closure on the current commit."""
+    if not is_v2(task):
+        return []
+    problems = []
+    repo = task['repo']
+    parent = Path(task['record_path']).parent
+    tree = ev.code_tree(repo)
+    head_value = ev.head(repo)
+    for finding_id, entry in sorted(task.get('findings', {}).items()):
+        if entry.get('blocking') and entry.get('status') != 'closed':
+            problems.append('open blocking finding ' + finding_id + ' (' + str(entry.get('severity')) + ')')
+        if entry.get('status') == 'closed':
+            closure = entry.get('closure')
+            try:
+                if not isinstance(closure, dict) or closure.get('status') != 'closed':
+                    raise ValueError('closure record is missing')
+                reviewer = normalize_reviewer_id(closure.get('reviewer_id'))
+                if reviewer in finding_reporters(entry):
+                    raise ValueError('closure reviewer must differ from the reviewers who raised or reopened the finding')
+                validate_fix_commit(repo, entry, closure.get('fix_commit'))
+                ev.verify_artifact(parent, closure.get('evidence'))
+                ev.verify_artifact(parent, closure.get('retest'))
+                retest = ev.resolve_file(parent, closure['retest']['path'])
+                ev.verify_check(retest, repo, tree, head_value=head_value, require_trusted=True)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+                problems.append('finding ' + finding_id + ' closure invalid: ' + str(exc))
+    return problems
+
+
+def review_records(task):
+    """Review records derived from current receipts and their archived reports, never null verdicts."""
+    reviews = []
+    for stage in task['stages']:
+        if stage['id'] not in REVIEW_AXES:
+            continue
+        for receipt_path in stage.get('receipts', []):
+            receipt = read(receipt_path)
+            verdict = None
+            ref = receipt.get('review')
+            if isinstance(ref, dict):
+                ev.verify_artifact(Path(receipt_path).parent, ref)
+                report = read(ev.resolve_file(Path(receipt_path).parent, ref['path']))
+                if not isinstance(report, dict):
+                    raise ValueError('Reviewer report must be a JSON object')
+                verdict = report.get('verdict')
+            reviews.append({'stage': stage['id'], 'reviewer_id': reviewer_key(receipt.get('reviewer_id')),
+                            'report': ref, 'verdict': verdict,
+                            'tree': receipt.get('input_identity', {}).get('tree'),
+                            'head': receipt.get('input_identity', {}).get('head')})
+    return reviews
+
+
+def finding_records(task):
+    findings = {}
+    for finding_id, entry in sorted(task.get('findings', {}).items()):
+        findings[finding_id] = {'severity': entry.get('severity'), 'blocking': entry.get('blocking'),
+                                'kind': entry.get('kind'), 'status': entry.get('status'),
+                                'reopen_count': entry.get('reopen_count', 0),
+                                'closure': entry.get('closure') if entry.get('status') == 'closed' else None}
+    return findings
+
+
+PR_PATTERN = re.compile(r'^(?:\d+|#\d+|[\w.-]+/[\w.-]+#\d+|https?://\S+/pull/\d+)$')
+
+
+def closeout_mapping_problems(repo, head, base, pr, ci_sha, ci_parent, require_remote=True):
+    """Validate recorded PR/base/CI mapping against real commits and the current HEAD."""
+    problems = []
+    base_canonical = None
+    if not isinstance(base, str) or not base.strip():
+        problems.append('closeout base commit is missing')
+    else:
+        try:
+            base_canonical = resolve_commit(repo, base.strip())
+        except (OSError, subprocess.CalledProcessError):
+            problems.append('closeout base is not a real commit: ' + base)
+        else:
+            if not ev.is_ancestor(repo, base_canonical, head):
+                problems.append('closeout base is not an ancestor of current HEAD')
+    if pr is None or (isinstance(pr, str) and not pr.strip()):
+        if require_remote:
+            problems.append('closeout PR identifier is missing')
+    elif not isinstance(pr, str) or not PR_PATTERN.match(pr.strip()):
+        problems.append('closeout PR identifier is malformed: ' + repr(pr))
+    if isinstance(ci_sha, str):
+        ci_sha = ci_sha.strip() or None
+    if isinstance(ci_parent, str):
+        ci_parent = ci_parent.strip() or None
+    if require_remote and ci_sha is None:
+        problems.append('closeout ci_sha (CI-tested commit) is missing')
+    if ci_parent is not None and ci_sha is None:
+        problems.append('closeout ci_parent requires ci_sha')
+    if ci_sha is not None:
+        if not isinstance(ci_sha, str):
+            problems.append('closeout ci_sha must be a commit string: ' + repr(ci_sha))
+        else:
+            try:
+                ci_canonical = resolve_commit(repo, ci_sha)
+            except (OSError, subprocess.CalledProcessError):
+                problems.append('closeout ci_sha is not a real commit: ' + ci_sha)
+            else:
+                parent_canonical = None
+                if ci_parent is not None:
+                    try:
+                        parent_canonical = resolve_commit(repo, str(ci_parent))
+                    except (OSError, subprocess.CalledProcessError):
+                        problems.append('closeout ci_parent is not a real commit: ' + str(ci_parent))
+                parents = ev.git(repo, 'rev-list', '--parents', '-n', '1', ci_canonical).split()[1:]
+                if ci_canonical == head:
+                    if parent_canonical is not None and parent_canonical not in parents:
+                        problems.append('closeout ci_parent is not a consistent parent of ci_sha')
+                elif parent_canonical is None:
+                    problems.append('closeout ci_sha differs from current HEAD and needs ci_parent mapping to HEAD')
+                elif parent_canonical != head:
+                    problems.append('closeout ci_parent does not map ci_sha to current HEAD')
+                else:
+                    if head not in parents:
+                        problems.append('closeout ci_parent is not a parent of ci_sha')
+                    if base_canonical is not None and base_canonical not in parents:
+                        problems.append('closeout base is not a parent of ci_sha')
+    return problems
+
+
+def project_docs_fingerprint(repo):
+    """Digest of the repository Markdown project documentation baseline (outside .git)."""
+    root = Path(repo)
+    files = []
+    for path in sorted(root.rglob('*.md')):
+        if '.git' in path.parts or path.is_symlink() or not path.is_file():
+            continue
+        files.append({'path': str(path.relative_to(root)), 'sha256': ev.sha(path)})
+    payload = json.dumps(files, sort_keys=True, ensure_ascii=False).encode()
+    return {'scope': 'repository markdown files (*.md) outside .git', 'files': files,
+            'digest': hashlib.sha256(payload).hexdigest()}
+
+
+def closeout_record(task, args=None):
+    """Closure record: final commit, acceptance summary, independent review evidence and finding status."""
+    repo = task['repo']
+    head_value = ev.head(repo)
+    tree = ev.code_tree(repo)
+    previous = task.get('closeout') if isinstance(task.get('closeout'), dict) else {}
+    if not previous:
+        for archived in reversed(task.get('closeout_history') or []):
+            if isinstance(archived, dict):
+                previous = archived
+                break
+
+    def supplied(attribute):
+        value = getattr(args, attribute, None) if args is not None else None
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    explicit = {key: supplied(key) for key in ('pr', 'base', 'ci_sha', 'ci_parent')}
+    explicit_remote = any(explicit[key] is not None for key in explicit)
+    local_only_arg = bool(getattr(args, 'local_only', False)) if args is not None else False
+    if local_only_arg and explicit_remote:
+        raise ValueError('--local-only cannot be combined with explicit PR/base/CI mapping fields')
+    if local_only_arg:
+        local_only = True
+    elif explicit_remote:
+        local_only = False
+    else:
+        local_only = previous.get('local_only') is True
+    if local_only and any(previous.get(key) for key in ('pr', 'ci_sha', 'ci_parent')):
+        raise ValueError('Local-only closeout cannot erase recorded PR/CI mapping; supply remote mapping fields')
+    if explicit['pr'] is not None:
+        tracked = explicit['pr']
+    elif local_only:
+        tracked = ''
+    else:
+        tracked = previous.get('pr') or ''
+    base_input = explicit['base'] or previous.get('base') or task.get('base')
+    if explicit['ci_sha'] is not None:
+        ci_sha_input = explicit['ci_sha']
+    elif local_only:
+        ci_sha_input = ''
+    else:
+        ci_sha_input = previous.get('ci_sha') or ''
+    if explicit['ci_parent'] is not None:
+        ci_parent_input = explicit['ci_parent']
+    elif local_only:
+        ci_parent_input = ''
+    elif (explicit['ci_sha'] is not None
+          and str(explicit['ci_sha']).strip() != str(previous.get('ci_sha') or '').strip()):
+        ci_parent_input = ''
+    else:
+        ci_parent_input = previous.get('ci_parent') or ''
+    mapping_errors = closeout_mapping_problems(repo, head_value, base_input, tracked,
+                                               ci_sha_input, ci_parent_input,
+                                               require_remote=not local_only)
+    if mapping_errors:
+        raise ValueError('Invalid closeout mapping: ' + '; '.join(mapping_errors))
+    base_value = resolve_commit(repo, base_input.strip())
+    ci_sha_value = (resolve_commit(repo, ci_sha_input.strip())
+                    if isinstance(ci_sha_input, str) and ci_sha_input.strip() else '')
+    ci_parent_value = (resolve_commit(repo, ci_parent_input.strip())
+                       if isinstance(ci_parent_input, str) and ci_parent_input.strip() else '')
+    acceptance = task.get('acceptance') or {}
+    evidence = []
+    for stage in task['stages']:
+        for receipt_path in stage.get('receipts', []):
+            receipt = read(receipt_path)
+            if receipt.get('review'):
+                evidence.append(receipt['review'])
+            evidence.extend(receipt.get('checks', []))
+            evidence.extend(receipt.get('artifacts', []))
+    for observation in acceptance.get('observations', []):
+        evidence.extend(observation.get('evidence', []))
+    reviews = review_records(task)
+    findings = finding_records(task)
+    trusted_binding = ev.trusted_config_binding(repo)
+    record = {'at': time.time(), 'repo': repo, 'pr': tracked, 'base': base_value,
+              'head': head_value, 'tree': tree,
+              'repo_root': trusted_binding['repo_root'],
+              'trusted_config': trusted_binding['trusted_config'],
+              'ci_sha': ci_sha_value, 'ci_parent': ci_parent_value,
+              'acceptance': {'report': acceptance.get('report'), 'digest': digest(acceptance),
+                             'revision': len(task.get('acceptance_history', [])),
+                             'tree': acceptance.get('tree'), 'head': acceptance.get('head'),
+                             'conditions': [{'id': c['id'], 'requirement': c['requirement'], 'target': c['target']}
+                                            for c in task.get('conditions', [])],
+                             'observations': [{'id': o['id'], 'status': o['status']}
+                                              for o in acceptance.get('observations', [])]},
+              'rules_hash': ev.sha(RULES), 'rules_version': read(RULES).get('version'),
+              'project_docs': project_docs_fingerprint(repo),
+              'reviews': reviews, 'findings': findings, 'evidence': evidence,
+              'attestation': 'caller-declared records checked for identity and hashes; semantic quality needs review'}
+    if local_only:
+        record['local_only'] = True
+    return record
+
+
 def operate(args):
     with locked(args.record) as path:
         task = load(path)
@@ -617,15 +1260,27 @@ def operate(args):
             if args.follow_ups:
                 task['follow_ups'] = capture_follow_ups(args.follow_ups)
             missing = (ac.problems(task) if task['stages'] else []) + ['operation ' + k + ' remains unknown; reconcile before retry' for k, v in task.get('operations', {}).items() if v['status'] == 'unknown'] + [p for s in task['stages'] for p in problems(task, s)]
+            if is_v2(task) and task['stages']:
+                if ev.commit_tree(task['repo']) != ev.code_tree(task['repo']):
+                    missing.append('final commit does not contain the delivered tree; commit the delivered changes first')
+                missing.extend(closure_problems(task))
+                missing.extend(dispatch_problems(task))
+                missing.extend(retrospective_problems(task, Path(path).parent))
             if missing:
                 save(path, task)
                 raise ValueError('Missing requirements; complete/verify: ' + '; '.join(missing))
             if task['status'] != 'VERIFIED':
                 task.pop('delivery_read', None)
             task['status'] = 'VERIFIED' if task['stages'] else 'ANSWER_ONLY'
+            if is_v2(task) and task['stages']:
+                task['closeout'] = closeout_record(task, args)
             save(path, task)
             print(task['status'] + ': record consistency only; external actions require separate authorization')
             print(ac.summary(task))
+            if is_v2(task) and task.get('closeout'):
+                closeout = task['closeout']
+                print('Closeout: commit ' + closeout['head'] + ' tree ' + closeout['tree'] +
+                      ' acceptance revision ' + str(closeout['acceptance']['revision']))
             for item in task.get('follow_ups', []):
                 print(f"Follow-up {item['id']} | {item['summary']} | " + follow_up_status(task, item))
             return 0
@@ -659,10 +1314,28 @@ def operate(args):
             raise ValueError('Dependencies unmet: ' + ', '.join(s['id'] for s in deps if s['status'] != 'passed'))
         old_receipts = stage['receipts'][:]
         try:
+            if is_v2(task) and stage['id'] in REVIEW_AXES:
+                try:
+                    current_inputs = review_input(task, stage)
+                except ValueError:
+                    current_inputs = None
+                if current_inputs is not None:
+                    for key in submitted_review_keys(task, stage, args.receipt):
+                        if (all(key.get(name) == current_inputs.get(name) for name in REVIEW_IDENTITY_KEYS)
+                                and duplicate_review_round(stage, key)):
+                            raise DuplicateReviewRound('Duplicate review round on ' + stage['id'] +
+                                                       ': the same tree, commit, acceptance and reviewer already '
+                                                       'recorded a round; it does not consume another round')
             receipts = [verify_receipt(task, stage, p) for p in args.receipt]
             failures = obligation_failures(stage, receipts)
             if failures:
                 raise ValueError('Stage obligation set mismatch: ' + '; '.join(failures))
+            if is_v2(task) and stage['id'] in REVIEW_AXES:
+                key = review_round_key(receipts[0])
+                if duplicate_review_round(stage, key):
+                    raise DuplicateReviewRound('Duplicate review round on ' + stage['id'] +
+                                               ': the same tree, commit, acceptance and reviewer already '
+                                               'recorded a round; it does not consume another round')
             stage.update(status='passed', receipts=[str(Path(p).resolve()) for p in args.receipt])
             errors = problems(task, stage)
             if errors:
@@ -671,10 +1344,18 @@ def operate(args):
             completion = {'at': time.time()}
             if stage['id'] in REVIEW_AXES:
                 reviewed = receipts[0]
-                stage['last_review'] = {key: reviewed['input_identity'][key]
-                                        for key in ('tree', 'acceptance', 'acceptance_revision')}
+                review_keys = ['tree', 'acceptance', 'acceptance_revision']
+                if 'head' in reviewed['input_identity']:
+                    review_keys.append('head')
+                stage['last_review'] = {key: reviewed['input_identity'][key] for key in review_keys}
                 stage['last_review']['reviewer_id'] = reviewed['reviewer_id']
-                counts = findings_counts(reviewed.get('review_report'))
+                if is_v2(task):
+                    findings, counts = validate_v2_report(reviewed['review_report'], reviewed['reviewer_id'],
+                                                          collected_finding_reporters(task))
+                    record_findings(task, stage, findings, reviewed['review_report'], reviewed['reviewer_id'])
+                    stage.setdefault('round_keys', []).append(review_round_key(reviewed))
+                else:
+                    counts = findings_counts(reviewed.get('review_report'))
                 completion.update(counts)
                 settle_round(stage, 'passed', counts)
             stage.setdefault('completions', []).append(completion)
@@ -683,8 +1364,14 @@ def operate(args):
                                                   **({'child_peak': peak} if peak is not None else {})})
             # One completion can recover dependencies; cascade revalidation immediately.
             refresh(task)
+        except DuplicateReviewRound:
+            stage['receipts'] = old_receipts
+            raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
             stage['receipts'] = old_receipts
+            if is_v2(task) and stage['id'] in REVIEW_AXES and getattr(exc, 'findings', None):
+                report = getattr(exc, 'report', None) or {}
+                record_findings(task, stage, exc.findings, report, reviewer_key(report.get('reviewer_id', '')))
             stage['attempts'] += 1
             stage.setdefault('attempt_history', []).append({'attempt': stage['attempts'], 'error': str(exc),
                                                            'at': time.time()})
@@ -694,6 +1381,9 @@ def operate(args):
             if isinstance(exc, ReviewRoundFailed):
                 # The report bound the current inputs and the reviewer matched; only the verdict failed.
                 settle_round(stage, 'failed', exc.counts)
+            if is_v2(task) and stage['id'] in REVIEW_AXES and getattr(exc, 'review_key', None):
+                if not duplicate_review_round(stage, exc.review_key):
+                    stage.setdefault('round_keys', []).append(exc.review_key)
             save(path, task)
             raise
         save(path, task)
@@ -777,7 +1467,9 @@ def receipt(args):
             'checks': [ev.artifact(p) for p in args.check] +
                       ([{**ev.artifact(args.doctor_check), 'role': 'doctor'}] if args.doctor_check else []),
             'observed_event_ref': event_ref, 'artifacts': [ev.artifact(p) for p in args.artifact],
-            'independent': args.independent, 'reviewer_id': args.reviewer_id,
+            'independent': args.independent,
+            'reviewer_id': ((normalize_reviewer_id(args.reviewer_id) if args.reviewer_id.strip() else '')
+                            if is_v2(task) else args.reviewer_id),
             'at': time.time(),
             'attestation': 'caller-declared; source/event hashes do not prove method quality'}
     if args.reuse_check:
@@ -972,6 +1664,586 @@ def acceptance(args):
     return 0
 
 
+CODING_ROLE_MARKERS = {'implement', 'implementer', 'implementation', 'coding', 'worker',
+                       'fix', 'fixer', 'repair', 'developer', 'dev', 'author', 'build', 'builder', 'engineer'}
+NONCODING_ROLE_MARKERS = {'review', 'reviewer', 'standards', 'spec', 'specification', 'coordinator',
+                          'commander', 'planner', 'plan', 'research', 'triage', 'integrate', 'integrator',
+                          'doc', 'docs', 'observer', 'interrogate', 'critic', 'orchestrator'}
+
+
+def dispatch_role_kind(role):
+    """Classify a dispatch role into coding or non-coding; unknown roles are refused."""
+    if not isinstance(role, str) or not role.strip():
+        raise ValueError('Dispatch needs a role')
+    normalized = re.sub(r'[^a-z0-9]+', '-', role.strip().lower()).strip('-')
+    tokens = {token for token in normalized.split('-') if token and not token.isdigit()}
+    if not normalized or not tokens:
+        raise ValueError('Unknown dispatch role: ' + role)
+    coding = bool(tokens & CODING_ROLE_MARKERS)
+    noncoding = bool(tokens & NONCODING_ROLE_MARKERS)
+    if coding and noncoding:
+        raise ValueError('Ambiguous dispatch role mixes coding and non-coding markers: ' + role)
+    if coding:
+        return 'coding'
+    if noncoding:
+        return 'noncoding'
+    raise ValueError('Unknown dispatch role: ' + role +
+                     '; use a coding worker role (implement/fix) or a review/coordinator role')
+
+
+def parse_dispatch_time(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('Dispatch ' + field + ' needs a timestamp')
+    text = value.strip()
+    normalized = text[:-1] + '+00:00' if text.endswith(('Z', 'z')) else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        raise ValueError('Dispatch ' + field + ' must be an ISO-8601 timestamp: ' + text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def dispatch_state_root():
+    override = os.environ.get('PERSONAL_CODING_STATE_ROOT')
+    return Path(override) if override else Path.home() / '.local' / 'state' / 'personal-coding'
+
+
+def host_dispatch_lock_path(host):
+    return dispatch_state_root() / 'locks' / ('dispatch-' + digest({'host': host})[:24] + '.json')
+
+
+def active_host_dispatch_lock(lock_path):
+    if not lock_path.exists():
+        return None
+    try:
+        data = read(lock_path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    record_path = data.get('record')
+    if not isinstance(record_path, str):
+        return None
+    try:
+        other = read(record_path)
+    except (OSError, ValueError):
+        return None
+    match = next((item for item in other.get('dispatches', [])
+                  if isinstance(item, dict) and item.get('id') == data.get('dispatch_id')), None)
+    if not match:
+        return None
+    if match.get('ended_at'):
+        try:
+            ended = parse_dispatch_time(match.get('ended_at'), 'ended_at')
+        except ValueError:
+            return data  # Malformed end must not silently release the host lock.
+        if ended <= datetime.now(timezone.utc):
+            return None
+    try:
+        kind = dispatch_role_kind(str(match.get('role', '')))
+    except ValueError:
+        kind = 'coding'
+    if kind != 'coding':
+        return None
+    return data
+
+
+def host_dispatch_intervals_path(host):
+    return dispatch_state_root() / 'locks' / ('dispatch-' + digest({'host': host})[:24] + '-intervals.json')
+
+
+def dispatch_interval_overlaps(start, end, other_start, other_end):
+    return (end is None or other_start < end) and (other_end is None or start < other_end)
+
+
+def read_dispatch_intervals(intervals_path, host):
+    """Read the per-host coding interval registry; malformed state fails closed."""
+    if not intervals_path.exists():
+        return [], False
+    try:
+        data = read(intervals_path)
+    except (OSError, ValueError) as exc:
+        raise ValueError('Dispatch interval registry unreadable for host ' + host + ': ' + str(exc))
+    if not isinstance(data, dict) or not isinstance(data.get('intervals'), list):
+        raise ValueError('Dispatch interval registry malformed for host ' + host)
+    entries = []
+    for item in data['intervals']:
+        if not isinstance(item, dict):
+            raise ValueError('Dispatch interval registry entry malformed for host ' + host)
+        entries.append(item)
+    return entries, True
+
+
+def prune_dispatch_intervals(entries):
+    """Drop stale active entries whose dispatch row was never persisted (crashed save)."""
+    kept = []
+    for item in entries:
+        if not item.get('ended_at'):
+            record_path = item.get('record')
+            dispatch_id = item.get('dispatch_id')
+            row = None
+            try:
+                other = read(record_path)
+                row = next((candidate for candidate in other.get('dispatches', [])
+                            if isinstance(candidate, dict) and candidate.get('id') == dispatch_id), None)
+            except (OSError, ValueError, TypeError, AttributeError):
+                row = None
+            if row is None:
+                continue
+        kept.append(item)
+    return kept
+
+
+def save_dispatch_intervals(intervals_path, host, entries):
+    save(intervals_path, {'host': host, 'intervals': entries})
+
+
+def restore_dispatch_intervals(intervals_path, host, had_file, entries):
+    if had_file:
+        save_dispatch_intervals(intervals_path, host, entries)
+    else:
+        try:
+            intervals_path.unlink()
+        except OSError:
+            pass
+
+
+def upsert_dispatch_interval(entries, entry):
+    result = []
+    replaced = False
+    for item in entries:
+        if (item.get('record') == entry['record']
+                and item.get('dispatch_id') == entry['dispatch_id']):
+            if not replaced:
+                result.append(entry)
+                replaced = True
+        else:
+            result.append(item)
+    if not replaced:
+        result.append(entry)
+    return result
+
+
+def dispatch_overlap_problem(host, record_ref, dispatch_id, started, ended, entries, active_lock):
+    """Check one coding interval against cross-record intervals and the active host lock."""
+    if active_lock is not None:
+        active_record = active_lock.get('record')
+        active_id = active_lock.get('dispatch_id')
+        if not (active_record == record_ref and active_id == dispatch_id):
+            try:
+                active_start = parse_dispatch_time(active_lock.get('started_at'), 'started_at')
+            except ValueError:
+                raise ValueError('Active dispatch lock on host ' + host +
+                                 ' has an invalid interval; reconcile before dispatch')
+            if dispatch_interval_overlaps(started, ended, active_start, None):
+                return ('Coding dispatch interval overlap with active coding worker on host ' + host +
+                        ' (' + str(active_id) + '); keep one active coding worker per host')
+    for item in entries:
+        if item.get('record') == record_ref and item.get('dispatch_id') == dispatch_id:
+            continue
+        try:
+            other_start = parse_dispatch_time(item.get('started_at'), 'started_at')
+            other_end = None
+            if item.get('ended_at'):
+                other_end = parse_dispatch_time(item.get('ended_at'), 'ended_at')
+        except ValueError as exc:
+            raise ValueError('Dispatch interval registry entry on host ' + host + ' is invalid: ' + str(exc))
+        if dispatch_interval_overlaps(started, ended, other_start, other_end):
+            return ('Coding dispatch interval overlap with worker on host ' + host + ' (' +
+                    str(item.get('dispatch_id')) + '); keep one active coding worker per host')
+    return None
+
+
+def record_dispatch(args):
+    """Record one dispatch/ticket-to-session association, or close its ownership interval."""
+    with locked(args.record) as path:
+        task = load(path)
+        if not is_v2(task):
+            raise ValueError('Dispatch records require an explicitly selected v2 plan record')
+        dispatches = task.setdefault('dispatches', [])
+        record_ref = str(Path(path).resolve())
+        if args.dispatch_id:
+            existing = next((item for item in dispatches if item.get('id') == args.dispatch_id), None)
+            if existing is None:
+                raise ValueError('Unknown dispatch id: ' + args.dispatch_id)
+            if existing.get('ended_at'):
+                raise ValueError('Dispatch interval already closed')
+            if not args.ended_at or not args.ended_at.strip():
+                raise ValueError('Closing a dispatch needs --ended-at with --dispatch-id')
+            ended_raw = args.ended_at.strip()
+            started = parse_dispatch_time(existing.get('started_at'), 'started_at')
+            ended = parse_dispatch_time(ended_raw, 'ended_at')
+            if ended < started:
+                raise ValueError('Dispatch ended_at cannot precede started_at')
+            if ended > datetime.now(timezone.utc):
+                raise ValueError('Dispatch ended_at cannot be in the future')
+            try:
+                kind = dispatch_role_kind(str(existing.get('role', '')))
+            except ValueError:
+                kind = 'coding'
+            if kind == 'coding':
+                host = str(existing.get('host', ''))
+                lock_path = host_dispatch_lock_path(host)
+                intervals_path = host_dispatch_intervals_path(host)
+                with locked(lock_path) as host_lock:
+                    entries, had_file = read_dispatch_intervals(intervals_path, host)
+                    entries = prune_dispatch_intervals(entries)
+                    old_entries = list(entries)
+                    active = active_host_dispatch_lock(host_lock)
+                    problem = dispatch_overlap_problem(host, record_ref, existing['id'], started, ended,
+                                                       entries, active)
+                    if problem:
+                        raise ValueError(problem)
+                    entry = {'host': host, 'record': record_ref, 'dispatch_id': existing['id'],
+                             'role': existing.get('role', ''), 'started_at': existing.get('started_at'),
+                             'ended_at': ended_raw}
+                    new_entries = upsert_dispatch_interval(entries, entry)
+                    existing['ended_at'] = ended_raw
+                    try:
+                        save_dispatch_intervals(intervals_path, host, new_entries)
+                        save(path, task)
+                    except BaseException:
+                        restore_dispatch_intervals(intervals_path, host, had_file, old_entries)
+                        raise
+                    try:
+                        current = read(host_lock)
+                    except (OSError, ValueError):
+                        current = None
+                    if (isinstance(current, dict) and current.get('record') == record_ref
+                            and current.get('dispatch_id') == existing['id']):
+                        try:
+                            host_lock.unlink()
+                        except OSError:
+                            pass
+                print(existing['id'])
+                return 0
+            existing['ended_at'] = ended_raw
+            save(path, task)
+            print(existing['id'])
+            return 0
+        role = args.role.strip()
+        if not role:
+            raise ValueError('Dispatch needs a role')
+        kind = dispatch_role_kind(role)
+        main_session = args.main_session.strip()
+        if not main_session:
+            raise ValueError('Dispatch needs a main session')
+        child_session = args.child_session.strip() if args.child_session else ''
+        if not child_session:
+            raise ValueError('Dispatch needs a non-empty child session for the dispatched worker')
+        parent = (args.parent or task.get('parent') or task['goal']).strip()
+        ticket = (args.ticket or task['task_id']).strip()
+        host = (args.host or socket.gethostname()).strip()
+        experiment_group = (args.experiment_group or 'unset').strip()
+        if not all((parent, ticket, host, experiment_group)):
+            raise ValueError('Dispatch needs parent, ticket, host and experiment group')
+        started_raw = args.started_at.strip() if args.started_at else now_iso()
+        started = parse_dispatch_time(started_raw, 'started_at')
+        ended_raw = args.ended_at.strip() if args.ended_at else None
+        ended = None
+        if ended_raw:
+            ended = parse_dispatch_time(ended_raw, 'ended_at')
+            if ended < started:
+                raise ValueError('Dispatch ended_at cannot precede started_at')
+            if ended > datetime.now(timezone.utc):
+                raise ValueError('Dispatch ended_at cannot be in the future')
+        item = {'id': 'dispatch-' + str(len(dispatches) + 1), 'parent': parent, 'ticket': ticket,
+                'role': role, 'host': host, 'main_session': main_session, 'child_session': child_session,
+                'started_at': started_raw, 'ended_at': ended_raw,
+                'experiment_group': experiment_group, 'at': time.time()}
+        if kind == 'coding':
+            lock_path = host_dispatch_lock_path(host)
+            intervals_path = host_dispatch_intervals_path(host)
+            with locked(lock_path) as host_lock:
+                entries, had_file = read_dispatch_intervals(intervals_path, host)
+                entries = prune_dispatch_intervals(entries)
+                old_entries = list(entries)
+                active = active_host_dispatch_lock(host_lock)
+                problem = dispatch_overlap_problem(host, record_ref, item['id'], started, ended,
+                                                   entries, active)
+                if problem is None:
+                    for existing in dispatches:
+                        if existing.get('id') == item['id'] or existing.get('host') != host:
+                            continue
+                        try:
+                            existing_kind = dispatch_role_kind(str(existing.get('role', '')))
+                        except ValueError:
+                            existing_kind = 'coding'
+                        if existing_kind != 'coding':
+                            continue
+                        try:
+                            existing_start = parse_dispatch_time(existing.get('started_at'), 'started_at')
+                            existing_end = None
+                            if existing.get('ended_at'):
+                                existing_end = parse_dispatch_time(existing.get('ended_at'), 'ended_at')
+                        except ValueError as exc:
+                            raise ValueError('Recorded dispatch interval on host ' + host + ' is invalid: ' + str(exc))
+                        if dispatch_interval_overlaps(started, ended, existing_start, existing_end):
+                            problem = ('Coding dispatch interval overlap with worker on host ' + host + ' (' +
+                                       str(existing.get('id')) + '); keep one active coding worker per host')
+                            break
+                if problem:
+                    raise ValueError(problem)
+                if ended_raw is None:
+                    save(host_lock, {'host': host, 'record': record_ref,
+                                     'dispatch_id': item['id'], 'ticket': item['ticket'],
+                                     'parent': item['parent'], 'role': item['role'],
+                                     'started_at': item['started_at'], 'at': time.time()})
+                entry = {'host': host, 'record': record_ref, 'dispatch_id': item['id'],
+                         'role': role, 'started_at': started_raw, 'ended_at': ended_raw}
+                new_entries = upsert_dispatch_interval(entries, entry)
+                try:
+                    save_dispatch_intervals(intervals_path, host, new_entries)
+                    dispatches.append(item)
+                    save(path, task)
+                except BaseException:
+                    restore_dispatch_intervals(intervals_path, host, had_file, old_entries)
+                    if ended_raw is None:
+                        try:
+                            current = read(host_lock)
+                        except (OSError, ValueError):
+                            current = None
+                        if (isinstance(current, dict) and current.get('record') == record_ref
+                                and current.get('dispatch_id') == item['id']):
+                            try:
+                                host_lock.unlink()
+                            except OSError:
+                                pass
+                    raise
+            print(item['id'])
+            return 0
+        dispatches.append(item)
+        save(path, task)
+        print(item['id'])
+    return 0
+
+def close_finding(args):
+    """Close one finding with a fix commit, current retest check and independent closure record."""
+    with locked(args.record) as path:
+        task = load(path)
+        if not is_v2(task):
+            raise ValueError('Finding closure records require an explicitly selected v2 plan record')
+        finding_id = finding_id_key(args.finding_id)
+        entry = task.get('findings', {}).get(finding_id)
+        if not isinstance(entry, dict):
+            raise ValueError('Unknown finding id: ' + finding_id)
+        if not args.reviewer_id.strip():
+            raise ValueError('Finding closure needs an independent reviewer id')
+        reviewer = normalize_reviewer_id(args.reviewer_id)
+        if reviewer in finding_reporters(entry):
+            raise ValueError('Finding closure reviewer must differ from the reviewer who raised or reopened the finding')
+        fix_commit = validate_fix_commit(task['repo'], entry, args.fix_commit)
+        tree = ev.code_tree(task['repo'])
+        head_value = ev.head(task['repo'])
+        try:
+            ev.verify_check(Path(args.retest).resolve(), task['repo'], tree, head_value=head_value,
+                            require_trusted=True)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError('Finding closure retest must pass on the current tree and commit: ' + str(exc))
+        evidence = Path(args.evidence).resolve()
+        if not evidence.is_file() or not evidence.stat().st_size:
+            raise ValueError('Finding closure needs a nonempty independent closure record')
+        closure = {'status': 'closed', 'fix_commit': fix_commit,
+                   'retest': ev.artifact(Path(args.retest).resolve()),
+                   'reviewer_id': reviewer, 'evidence': ev.artifact(evidence),
+                   'note': args.note.strip() if args.note else '', 'at': time.time()}
+        if entry.get('closure'):
+            entry.setdefault('closure_history', []).append(entry['closure'])
+        entry['closure'] = closure
+        entry['status'] = 'closed'
+        entry['closed_at'] = closure['at']
+        save(path, task)
+    print('Finding closed: ' + finding_id)
+    return 0
+
+
+def record_retrospective(args):
+    """Append the minimal retrospective record: confirmed-fixed findings, reopenings, human interventions."""
+    with locked(args.record) as path:
+        task = load(path)
+        if not is_v2(task):
+            raise ValueError('Retrospective records require an explicitly selected v2 plan record')
+        report_path = Path(args.report).resolve()
+        data = read(report_path)
+        if not isinstance(data, dict):
+            raise ValueError('Retrospective report must be a JSON object')
+        fields = ('confirmed_fixed_findings', 'reopened_findings', 'human_interventions')
+        for key in fields:
+            if key in data and not isinstance(data[key], list):
+                raise ValueError('Retrospective field ' + key + ' must be a list')
+        if not any(key in data for key in fields):
+            raise ValueError('Retrospective report needs confirmed_fixed_findings, reopened_findings '
+                             'or human_interventions')
+        entry = {'at': time.time(), 'report': ev.artifact(report_path)}
+        for key in fields:
+            entry[key] = data.get(key, [])
+        if 'notes' in data:
+            if not isinstance(data['notes'], str):
+                raise ValueError('Retrospective notes must be a string')
+            entry['notes'] = data['notes']
+        task.setdefault('retrospectives', []).append(entry)
+        save(path, task)
+    print('Retrospective recorded')
+    return 0
+
+
+def dispatch_problems(task):
+    """Validate any recorded v2 dispatch rows for completeness, role and interval ordering."""
+    problems = []
+    dispatches = task.get('dispatches', [])
+    if not isinstance(dispatches, list):
+        return ['dispatches record must be a list']
+    seen = set()
+    for index, item in enumerate(dispatches):
+        label = item.get('id') if isinstance(item, dict) and item.get('id') else '#' + str(index + 1)
+        if not isinstance(item, dict):
+            problems.append('dispatch ' + label + ' must be an object')
+            continue
+        if item.get('id') in seen:
+            problems.append('dispatch ' + str(label) + ' duplicates an existing id')
+        if isinstance(item.get('id'), str):
+            seen.add(item['id'])
+        for key in ('id', 'parent', 'ticket', 'role', 'host', 'main_session', 'child_session',
+                    'started_at', 'experiment_group'):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip():
+                problems.append('dispatch ' + str(label) + ' is missing ' + key)
+        try:
+            dispatch_role_kind(item.get('role', ''))
+        except ValueError as exc:
+            problems.append('dispatch ' + str(label) + ': ' + str(exc))
+        try:
+            started = parse_dispatch_time(item.get('started_at'), 'started_at')
+            if item.get('ended_at'):
+                ended = parse_dispatch_time(item.get('ended_at'), 'ended_at')
+                if ended < started:
+                    problems.append('dispatch ' + str(label) + ' ended_at precedes started_at')
+                if ended > datetime.now(timezone.utc):
+                    problems.append('dispatch ' + str(label) + ' ended_at is in the future')
+        except ValueError as exc:
+            problems.append('dispatch ' + str(label) + ': ' + str(exc))
+    return problems
+
+
+def retrospective_problems(task, parent):
+    problems = []
+    entries = task.get('retrospectives', [])
+    if not isinstance(entries, list):
+        return ['retrospectives record must be a list']
+    fields = ('confirmed_fixed_findings', 'reopened_findings', 'human_interventions')
+    for index, entry in enumerate(entries):
+        label = '#' + str(index + 1)
+        if not isinstance(entry, dict):
+            problems.append('retrospective ' + label + ' must be an object')
+            continue
+        if not any(key in entry for key in fields):
+            problems.append('retrospective ' + label + ' has no recorded field')
+        for key in fields:
+            if key in entry and not isinstance(entry[key], list):
+                problems.append('retrospective ' + label + ' field ' + key + ' must be a list')
+        try:
+            ev.verify_artifact(parent, entry.get('report'))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            problems.append('retrospective ' + label + ' report missing or changed: ' + str(exc))
+    return problems
+
+
+def merge_gate(args):
+    """Allow merge only when the closure record matches the current committed tree and evidence."""
+    with locked(args.record) as path:
+        task = load(path)
+        if not is_v2(task):
+            raise ValueError('Merge gate applies only to an explicitly selected v2 record; v1 keeps the old flow')
+        refresh(task)
+        missing = []
+        if task['stages']:
+            missing.extend(ac.problems(task))
+            missing.extend('operation ' + key + ' remains unknown; reconcile before retry'
+                           for key, value in task.get('operations', {}).items() if value['status'] == 'unknown')
+            missing.extend(problem for stage in task['stages'] for problem in problems(task, stage))
+            tree = ev.code_tree(task['repo'])
+            head_value = ev.head(task['repo'])
+            if ev.commit_tree(task['repo']) != tree:
+                missing.append('final commit does not contain the delivered tree')
+            missing.extend(closure_problems(task))
+            missing.extend(dispatch_problems(task))
+            missing.extend(retrospective_problems(task, path.parent))
+            closeout = task.get('closeout')
+            if not isinstance(closeout, dict):
+                missing.append('closure record missing; run finish')
+            else:
+                if closeout.get('head') != head_value:
+                    missing.append('closure commit differs from current HEAD')
+                if closeout.get('tree') != tree:
+                    missing.append('closure tree differs from current code tree')
+                if closeout.get('rules_hash') != ev.sha(RULES):
+                    missing.append('closure rules version changed')
+                if closeout.get('project_docs') != project_docs_fingerprint(task['repo']):
+                    missing.append('closure project documentation fingerprint differs from current project docs')
+                try:
+                    trusted_binding = ev.trusted_config_binding(task['repo'])
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    missing.append('closure trusted_executables.json invalid: ' + str(exc))
+                else:
+                    if closeout.get('repo_root') != trusted_binding['repo_root']:
+                        missing.append('closure repository root differs from current repository root '
+                                       'or trusted config binding is missing')
+                    if closeout.get('trusted_config') != trusted_binding['trusted_config']:
+                        missing.append('closure trusted config binding differs from the committed HEAD '
+                                       'trusted_executables.json (configuration changed or unreviewed)')
+                acceptance = task.get('acceptance') or {}
+                if (closeout.get('acceptance') or {}).get('digest') != digest(acceptance):
+                    missing.append('closure acceptance differs from current acceptance')
+                if (closeout.get('acceptance') or {}).get('revision') != len(task.get('acceptance_history', [])):
+                    missing.append('closure acceptance revision changed')
+                local_only_closeout = closeout.get('local_only') is True
+                if local_only_closeout:
+                    missing.append('local-only closeout cannot pass merge-gate; '
+                                   'record PR/base/CI mapping with finish')
+                missing.extend(closeout_mapping_problems(
+                    task['repo'], head_value, closeout.get('base'), closeout.get('pr'),
+                    closeout.get('ci_sha'), closeout.get('ci_parent'),
+                    require_remote=not local_only_closeout))
+                try:
+                    expected_reviews = review_records(task)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    missing.append('closure review records invalid: ' + str(exc))
+                else:
+                    if closeout.get('reviews') != expected_reviews:
+                        missing.append('closure review records differ from current stage receipts')
+                    elif any(review.get('verdict') != 'pass' for review in expected_reviews):
+                        missing.append('closure review verdicts must all be pass')
+                if closeout.get('findings') != finding_records(task):
+                    missing.append('closure finding records differ from current findings')
+                for ref in closeout.get('evidence', []):
+                    try:
+                        ev.verify_artifact(path.parent, ref)
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        missing.append('closure evidence missing or changed: ' + str(exc))
+        if task['status'] != 'VERIFIED':
+            missing.append('task status is ' + task['status'])
+        if missing:
+            save(path, task)
+            raise ValueError('Merge gate rejected: ' + '; '.join(missing))
+        closeout = task['closeout']
+        save(path, task)
+        print('MERGE_ALLOWED commit ' + closeout['head'] + ' tree ' + closeout['tree'])
+    return 0
+
+
+V2_FIELDS_HELP = (
+    'V2 persisted ledger fields: schema, version, base, parent, dispatches (role, host, sessions, '
+    'started_at/ended_at, experiment_group), closeout and closeout_history (commit/tree, PR/base/CI '
+    'mapping, repo_root/trusted_config committed trusted_executables.json provenance, acceptance '
+    'digest/revision, rules_hash/rules_version, project_docs project documentation '
+    'digest/files, reviews/verdicts, findings, evidence), retrospectives, round_keys, and findings '
+    'with reports, first_seen, closure, closure_history, reviewer_ids, latest_reviewer_id, reopened_by; '
+    'severities P0/P1/P2/P3, kinds blocking/suggestion/conditional. Detailed semantics: docs/EXECUTION.md.'
+)
+
+
 def add_parsers(sub):
     p = sub.add_parser('acceptance', help='Capture observations against original conditions; never grants completion')
     p.add_argument('record', help='Path to the task.json ledger to update')
@@ -1017,7 +2289,43 @@ def add_parsers(sub):
                    help='Facts JSON with task_id, goal, conditions, facts and component_sources')
     p.add_argument('--record', required=True, help='Path of the task.json ledger to create or revise')
     p.add_argument('--repo', default='.', help='Path to the project repository the obligations bind to')
+    p.add_argument('--version', type=int, choices=(1, 2), default=None,
+                   help='Explicit workflow contract version for a new task; omitted means v1. '
+                        'Existing records keep their version')
     p.add_argument('--reason', default='', help='Required when revising an existing plan: why the facts changed')
+    p = sub.add_parser('dispatch', help='Record a v2 dispatch ticket-to-session association and ownership interval')
+    p.add_argument('record', help='Path to the v2 task.json ledger to update')
+    p.add_argument('--parent', default='', help='Parent requirement; defaults to the task parent or goal')
+    p.add_argument('--ticket', default='', help='Ticket id; defaults to the task id')
+    p.add_argument('--role', default='', help='Worker role, e.g. implement or review; required when starting; '
+                        'unknown or mixed coding/non-coding roles are refused')
+    p.add_argument('--main-session', default='', help='Main session identity; required when starting')
+    p.add_argument('--child-session', default='', help='Child session identity for the dispatched worker; required and non-empty')
+    p.add_argument('--host', default='', help='Host identity; defaults to this host name')
+    p.add_argument('--experiment-group', default='unset', help='Experiment group label recorded with the dispatch')
+    p.add_argument('--started-at', default='', help='Ownership interval start; defaults to the current UTC time')
+    p.add_argument('--ended-at', default='',
+                   help='Ownership interval end; required with --dispatch-id, cannot be in the future, '
+                        'omit when starting to leave the dispatch active')
+    p.add_argument('--dispatch-id', default='',
+                   help='Existing dispatch id to close together with --ended-at instead of starting a new dispatch')
+    p = sub.add_parser('finding-close', help='Close a v2 finding with a fix commit, retest check and independent record')
+    p.add_argument('record', help='Path to the v2 task.json ledger holding the finding')
+    p.add_argument('--finding-id', required=True, help='Stable id of the finding to close')
+    p.add_argument('--fix-commit', required=True,
+                   help='Tree-changing commit later than the finding first-seen head and part of current HEAD')
+    p.add_argument('--retest', required=True,
+                   help='run result.json of the passing retest on the current tree and commit')
+    p.add_argument('--reviewer-id', required=True,
+                   help='Independent reviewer identity closing the finding; must differ from every reporter/reopener')
+    p.add_argument('--evidence', required=True, help='Nonempty independent closure record artifact')
+    p.add_argument('--note', default='', help='Optional closure note kept with the closure record')
+    p = sub.add_parser('retrospective', help='Append a minimal v2 retrospective record from a JSON report')
+    p.add_argument('record', help='Path to the v2 task.json ledger to update')
+    p.add_argument('--report', required=True,
+                   help='JSON object with confirmed_fixed_findings, reopened_findings or human_interventions lists')
+    p = sub.add_parser('merge-gate', help='Allow a v2 merge only when closure matches the current commit and evidence')
+    p.add_argument('record', help='Path to the VERIFIED v2 task.json ledger to gate')
     for name in ('next', 'finish', 'stage-complete'):
         p = sub.add_parser(name, help={
             'next': 'Show the goal, revision, current stage, required components and exits; '
@@ -1032,6 +2340,19 @@ def add_parsers(sub):
                            help='Print the selected stage as JSON instead of the task view')
         if name == 'finish':
             p.add_argument('--follow-ups', help='Optional JSON list of deferred work and its tracking references')
+            p.add_argument('--local-only', action='store_true',
+                           help='Record an explicit local-only v2 closeout without remote PR/CI mapping; '
+                                'merge-gate still requires remote mapping')
+            p.add_argument('--pr', default='',
+                           help='PR identifier (number, #number, owner/repo#number or PR URL) '
+                                'required for a v2 PR-release closeout unless --local-only')
+            p.add_argument('--base', default='',
+                           help='Base commit recorded in the v2 closeout record; must be a real ancestor of current HEAD')
+            p.add_argument('--ci-sha', default='',
+                           help='CI-tested commit SHA recorded in the v2 closeout record; required unless --local-only; '
+                                'must equal HEAD or map to HEAD through --ci-parent')
+            p.add_argument('--ci-parent', default='',
+                           help='Parent commit equal to current HEAD when ci_sha is a CI merge result commit')
         if name == 'stage-complete':
             p.add_argument('--stage', required=True, help='Id of the stage completing now')
             p.add_argument('--receipt', action='append', required=True,
@@ -1081,6 +2402,13 @@ def add_parsers(sub):
                         'verdict and assessment')
 
 
+    for command_name in ('plan', 'stage-complete', 'finish', 'dispatch', 'finding-close',
+                         'retrospective', 'merge-gate', 'review-input', 'acceptance'):
+        target = sub.choices.get(command_name)
+        if target is not None:
+            target.epilog = V2_FIELDS_HELP
+
+
 def dispatch(args):
     if args.command == 'review-input':
         with locked(args.record) as path:
@@ -1105,6 +2433,14 @@ def dispatch(args):
         return resume_stage(args)
     if args.command == 'operation':
         return operation(args)
+    if args.command == 'dispatch':
+        return record_dispatch(args)
+    if args.command == 'finding-close':
+        return close_finding(args)
+    if args.command == 'retrospective':
+        return record_retrospective(args)
+    if args.command == 'merge-gate':
+        return merge_gate(args)
     if args.command == 'plan':
         return plan(args)
     if args.command == 'stage-receipt':

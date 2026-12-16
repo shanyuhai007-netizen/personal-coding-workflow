@@ -196,9 +196,20 @@ def capture(task, report_path):
                 row['next_action'] = ('Number claims do not recompute: '
                                       + '; '.join(item['mismatch'] for item in failed))
         captured.append(row)
-    return {'report': ev.artifact(path), 'tree': ev.code_tree(task['repo']),
-            'conditions': task['conditions'], 'observations': captured,
-            'attestation': 'caller-declared observations; semantic sufficiency requires actual acceptance and review'}
+    value = {'report': ev.artifact(path), 'tree': ev.code_tree(task['repo']),
+             'conditions': task['conditions'], 'observations': captured,
+             'attestation': 'caller-declared observations; semantic sufficiency requires actual acceptance and review'}
+    if ev.is_v2(task):
+        value['head'] = ev.head(task['repo'])
+        prior = ([task['acceptance']] if task.get('acceptance') else []) + list(task.get('acceptance_history', []))
+        for old in prior:
+            report = old.get('report') if isinstance(old, dict) else None
+            if isinstance(report, dict) and report.get('sha256') == value['report']['sha256']:
+                same_code = old.get('tree') == value['tree'] and old.get('head') == value.get('head')
+                if not same_code:
+                    raise ValueError('Old acceptance report cannot be re-signed for a changed tree or commit; '
+                                     'produce a fresh observation report')
+    return value
 
 
 def problems(task):
@@ -211,6 +222,8 @@ def problems(task):
         ev.verify_artifact(parent, value['report'])
         if value['conditions'] != task['conditions'] or value['tree'] != ev.code_tree(task['repo']):
             raise ValueError('Stale acceptance conditions or code tree')
+        if ev.is_v2(task) and value.get('head') != ev.head(task['repo']):
+            raise ValueError('Stale acceptance commit; re-observe on the current HEAD')
         observed = {r['id']: r for r in value['observations']}
         missing = []
         for condition in task['conditions']:

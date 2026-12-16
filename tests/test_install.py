@@ -243,5 +243,38 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertEqual(state['acceptance']['observations'], [observation])
 
 
+    def test_install_ships_glossary_and_check_matches_marker(self):
+        self.assertIn('GLOSSARY.md', installer.FILES)
+        self.assertEqual(len(installer.FILES), 26)
+        source = SCRIPT.parents[1]
+        installer.install(source, self.dest)
+        self.assertTrue((self.dest / 'GLOSSARY.md').is_file())
+        marker = json.loads((self.dest / installer.MARKER).read_text())
+        self.assertIn('GLOSSARY.md', marker['files'])
+        self.assertEqual(len(marker['files']), 26)
+        self.assertEqual(marker['files']['GLOSSARY.md'],
+                         hashlib.sha256((source / 'GLOSSARY.md').read_bytes()).hexdigest())
+        self.assertTrue(installer.install(source, self.dest, check=True).startswith('CURRENT'))
+        workflow = (self.dest / 'WORKFLOW.md').read_text(encoding='utf-8')
+        context = (self.dest / 'docs/CONTEXT.md').read_text(encoding='utf-8')
+        self.assertIn('GLOSSARY.md', workflow)
+        self.assertIn('GLOSSARY.md', context)
+        self.assertTrue((self.dest / 'GLOSSARY.md').is_file())
+        env = dict(os.environ, HOME=str(self.root / 'cli-home'))
+        installed = self.root / 'cli-home' / '.zcode/skills/personal-coding'
+        install_result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode'],
+                                        env=env, capture_output=True, text=True)
+        self.assertEqual(install_result.returncode, 0, install_result.stderr)
+        self.assertIn('INSTALLED 0.7.2', install_result.stdout)
+        self.assertTrue((installed / 'GLOSSARY.md').is_file())
+        marker = json.loads((installed / installer.MARKER).read_text())
+        self.assertIn('GLOSSARY.md', marker['files'])
+        self.assertEqual(len(marker['files']), 26)
+        result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode', '--check'],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('CURRENT', result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

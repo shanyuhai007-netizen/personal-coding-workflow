@@ -4,9 +4,9 @@
 
 ## 台账命令
 
-全路径任务通过下面 11 个台账子命令推进：
+全路径任务通过下面 15 个台账子命令推进：
 
-- `plan`：把带依据的事实编译成累积义务，生成或修订任务台账
+- `plan`：把带依据的事实编译成累积义务，生成或修订任务台账；新票可用 `--version 2` 显式选择 v2 合并闸门
 - `next`：显示目标、阶段、所需组件与出口，选中首个依赖齐备的阶段
 - `component-event`：登记一条声明的 read/reuse 组件事件；native 需宿主适配器
 - `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件
@@ -16,7 +16,13 @@
 - `review-input`：打印当前交付树与验收身份，供独立评审者领取
 - `receipt-refile`：语义未变仅 hash 变化时，把文件绑定回执重绑到当前 hash
 - `acceptance`：对照原始条件记录观察，不授予完成
-- `finish`：验收与全部阶段义务通过后收口台账；只证明一致性，外部动作需另行授权
+- `finish`：验收与全部阶段义务通过后收口台账；v2 记录同时核验关闭记录并写入收口记录，PR 放行须提供非空 `--pr`/`--base`/`--ci-sha`（CI 合并结果另给 `--ci-parent`），本地收口须显式 `--local-only`
+- `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁与按主机持久化区间登记表互斥（主机锁持有到 dispatch 行持久化完成，失败回滚并清理），未知角色、空 child session、倒置时间、未来 ended_at 与同主机编码区间重叠被拒（跨记录、活跃/闭区间与登记顺序无关）；关闭区间必须用 `--dispatch-id` 加 `--ended-at` 并复核重叠
+- `finding-close`：v2 发现关闭记录，绑定首次报告 head 之后且改变树的修复提交、当前提交的复测检查和独立关闭记录；`reviewer_id` 归一化后必须不同于全部提出者/重开者；发现 ID 拒绝空白/填充与仅大小写不同的变体；可在新 HEAD 重跑复测刷新关闭
+- `retrospective`：v2 复盘记录，补记已确认并修复的发现、重开与人工介入
+- `merge-gate`：v2 合并安全闸门，核验当前提交与收口记录、独立证据及规则版本后再放行
+
+v2 记录的选版、三类最小记录、严重度与关闭规则见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)；P2 独立确认排除该发现此前累积的全部提出者/重开者，发现 ID 拒绝空白/大小写变体，顶层发现状态取最新分类（已 blocking 保持阻断），`closeout.project_docs` 记录并在合并闸门复核项目文档摘要；v1 记录继续按原流程使用，v1 的 `reviewer_id` 比较保持原字节行为不走 v2 归一化。
 
 各命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，正文不重复。
 
@@ -40,7 +46,7 @@ python3 scripts/evidence.py run --repo /path/to/project --out /path/to/evidence/
 
 输出 `output.log`（完整 stdout / stderr 合并）与 `result.json`（原始 argv、cwd、HEAD、前后树、exit_code、持续时间、日志 hash）。包装器返回原命令状态；信号以 128+信号号返回，原负值保留在 JSON。命令无法启动时记录 127。输出写文件，不在终端实时回显；查看完整日志判断实际通过数。
 
-默认不经 shell；需要管道时显式传 `bash -o pipefail -c 'your-check | tee your-log'`。包装器无法挽回命令内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。
+默认不经 shell，保持 v1 行为；检查命令优先直接 argv（如上例），不要把检查写成 `| tee`/`| tail`，完整输出由 `run` 写入 `output.log`。v2 记录创建检查时用 `run --version 2`（与 `plan --version 2` 对应），与 v2 检查核验共用同一 trusted-executables 约束：步骤只能是 argv 字符串数组（每步 `argv` 为 `list[str]`；不再接受 `command` 字符串；无管道、重定向、通配、变量展开或命令替换；多步为独立步骤列表），且每步 `argv[0]` 必须精确等于被检仓库根 `trusted_executables.json` 中 `trusted_executables` 列出的绝对路径（字符串精确匹配，不经 PATH、不做路径解析；裸名、相对路径、未列路径、`bash -o pipefail -c` 等 shell 模板全部拒绝）。仓库配置位于被检仓库 top-level 根 `trusted_executables.json`（子目录 `--repo` 明确拒绝并提示传仓库根），schema 为 `{"trusted_executables": ["/abs/exe", ...], "templates": {"name": ["/abs/exe", "arg", ...]}}`，且必须是 committed regular file：符号链接（含指向仓外/目录/文件）、untracked/未跟踪/仅暂存、被 `.gitignore` 或 `.git/info/exclude` 忽略、工作树与 HEAD blob 不一致或被修改的配置一律 fail-closed 拒绝；runner 不做沙箱也不把它当不可信输入；v2 无缺省白名单，缺失、空、非 UTF-8 或含 NUL、格式错误、非绝对/非规范化路径、重复项或坏 `templates` 一律 fail-closed 拒绝并给改写/配置指引。`result.json` 另记录 `repo_root`（规范化绝对路径）与 `trusted_config`（`path`、HEAD `blob`、内容 `sha256`），`verify_check` 与 `merge-gate` 每次从仓库根与 HEAD 重算并比对，不信任可编辑字段；含 NUL 的模板/步骤参数与失败调用在创建输出目录前拒绝或清理，不留下半成品目录。`--steps <json>` 接收 `{"steps": [["/abs/exe", "arg"], ...]}` 执行多步；`--template <name>` 执行配置中固定的 argv 数组模板（`argv[0]` 精确命中白名单、不进行任何变量展开、不能与 argv/`--steps` 同用）。执行采用直接 execv/execve（不经 shell、无 `shell=True`、无 `shutil.which` 或 PATH 解析）；runner 自行记录每步 stdout/stderr 与 returncode（`step-<n>.stdout.log`、`step-<n>.stderr.log` 与 `result.json` 的 `version: 2`/`steps`），某步退出码即该步成败，任何步骤非 0 则整个 run 失败并保留首个非 0 退出码；不存在 shell 管道吞错路径。子程序（如 python3）内部自行起 shell 或管道属该程序自身责任，其退出码即步骤退出码，不在本闸门责任范围；需要管控另立静态检查或后续票 `shanyuhai007-netizen/personal-coding-workflow` issue #12。v2 检查核验同时要求 `result.json` 使用版本 2 步骤 schema（`steps` 为非空 argv 步骤列表、每步 `returncode` 为 0、每步 stdout/stderr 文件 hash 一致），缺失、`command` 字符串或畸形步骤均拒绝。v2 不对证据命令做 shell 解释、不组合管道；每步成败由直接 exec 退出码确定，不存在吞错路径；子程序内部管道属该程序责任，不在本闸门范围。方案 A 的 owner 裁决归属：事项 70 e1222（山屿海转达），取代原方案 B 裁决（事项 70 e1154，山屿海转达）；完整 shell 支持另开仓库后续票 `shanyuhai007-netizen/personal-coding-workflow` issue #12，不在本 PR（非 crypto-research issue #12）。包装器无法挽回子程序内部自行丢掉的状态或输出。命令修改代码树时前后 hash 不同，需完成修改后重跑；构建产物按项目约定忽略。被硬杀 / 机器崩溃导致没有 result.json 时，该次检查保持未完成。受支持范围外的合法 shell 写法被拒属于可用性收窄，不是安全绕过。迁移说明：旧 v2 记录（早期 shell/pipefail 契约下产生）须迁移为 argv 步骤并把绝对路径提交进仓库根 committed regular file `trusted_executables.json`；不可迁移或不支持的写法拒绝并给迁移/配置指引，旧 v1 记录保持原行为。
 
 ## 组件执行记录
 
@@ -96,6 +102,6 @@ python3 scripts/evidence.py validate /path/to/evidence/task.json --repo /path/to
 
 ## 安装恢复
 
-`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)和文档；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
+`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)和文档（含根目录 `GLOSSARY.md` 术语权威）；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
 
 安装中断后直接重跑原安装命令，先恢复旧目录或采用已经切换好的完整目录，再验证本地改动。`--check` 始终只读，遇未完成事务报错。恢复后的用户改动仍拒绝覆盖；先备份、比较并显式迁移。stage 残留供检查与回退，工具不自动删掉用户资料；恢复逻辑同时接受旧版日志中的同级 `.previous-` 备份名与新版状态目录绝对路径。回退时用已知旧版本源重新安装，被替换目录正常转入状态目录备份。并发安装不支持；不要在客户端同时写安装目录时升级。恢复面向进程中断，不保证断电场景。
