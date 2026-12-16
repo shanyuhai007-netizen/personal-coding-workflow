@@ -47,6 +47,11 @@ def is_ancestor(repo, ancestor, descendant='HEAD'):
 
 SHELLS = {'bash', 'sh', 'dash', 'zsh', 'ksh', 'mksh', 'ash', 'fish', 'csh', 'tcsh'}
 SHELL_WRAPPERS = {'env', 'command', 'exec', 'eval', 'source', '.', 'builtin'}
+LAUNCHER_WRAPPERS = {
+    'timeout', 'gtimeout', 'nice', 'nohup', 'stdbuf', 'setsid', 'ionice', 'taskset', 'chrt',
+    'flock', 'unbuffer', 'watch', 'xargs', 'parallel', 'chroot', 'sudo', 'doas', 'su',
+    'nsenter', 'unshare', 'time',
+}
 SHELL_RESERVED = {
     'if', 'then', 'elif', 'else', 'fi', 'case', 'esac', 'for', 'select', 'while', 'until',
     'do', 'done', 'in', 'function', 'time', 'coproc',
@@ -55,7 +60,8 @@ SHELL_STATE_BUILTINS = {
     'set', 'shopt', 'trap', 'alias', 'unalias', 'enable', 'hash', 'declare', 'typeset',
     'readonly', 'local', 'export', 'unset', 'return', 'break', 'continue',
 }
-ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(\+)?=')
+FIND_EXEC_OPTIONS = {'-exec', '-execdir', '-ok', '-okdir'}
 REWRITE_HINT = ("rewrite as direct argv (preferred, no shell) or as 'bash -o pipefail -c' "
                 "with a single simple command or pipeline")
 
@@ -72,6 +78,91 @@ def _guard_message(detail):
     return detail
 
 
+def _shebang_tokens(text):
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _env_split_tokens(value):
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return value.split()
+
+
+def _expand_env_args(args):
+    """Flatten args as env would see them, expanding -S/--split-string split strings."""
+    expanded = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == '--':
+            expanded.extend(args[index + 1:])
+            break
+        if token.startswith('--split-string='):
+            expanded.extend(_env_split_tokens(token.split('=', 1)[1]))
+            index += 1
+            continue
+        if token == '--split-string':
+            if index + 1 < len(args):
+                expanded.extend(_env_split_tokens(args[index + 1]))
+                index += 2
+            else:
+                index += 1
+            continue
+        if token.startswith('--'):
+            if token in ('--unset', '--chdir', '--argv0') and index + 1 < len(args):
+                index += 2
+            else:
+                index += 1
+            continue
+        if token.startswith('-') and token != '-':
+            chars = token[1:]
+            position = 0
+            while position < len(chars):
+                char = chars[position]
+                if char in ('S', 'u', 'C'):
+                    attached = chars[position + 1:]
+                    if attached:
+                        value = attached
+                    elif index + 1 < len(args):
+                        index += 1
+                        value = args[index]
+                    else:
+                        value = ''
+                    if char == 'S' and value:
+                        expanded.extend(_env_split_tokens(value))
+                    break
+                position += 1
+            index += 1
+            continue
+        expanded.append(token)
+        index += 1
+    return expanded
+
+
+def _shebang_is_shell(line):
+    parts = _shebang_tokens(line)
+    if not parts:
+        return False
+    first = Path(parts[0]).name
+    if first in SHELLS:
+        return True
+    if first != 'env':
+        return False
+    risky = SHELLS | SHELL_WRAPPERS | LAUNCHER_WRAPPERS
+    for token in _expand_env_args(parts[1:]):
+        if not token or token == '--' or token.startswith('-'):
+            continue
+        if ASSIGNMENT.match(token):
+            continue
+        return Path(token).name in risky or any(
+            Path(part).name in risky for part in _env_split_tokens(token))
+    return False
+
+
 def _shell_shebang_file(path):
     """Whether executing a file would run shell text (shebang shell or ENOEXEC text fallback)."""
     try:
@@ -83,32 +174,7 @@ def _shell_shebang_file(path):
         # Bash falls back to interpreting executable text files without a shebang as shell scripts.
         return os.access(path, os.X_OK) and b'\x00' not in first
     line = first[2:].decode('utf-8', 'replace').strip()
-    try:
-        parts = shlex.split(line)
-    except ValueError:
-        parts = line.split()
-    if not parts:
-        return False
-
-    def is_shell(token):
-        return Path(token).name in SHELLS
-
-    if is_shell(parts[0]):
-        return True
-    if Path(parts[0]).name == 'env':
-        for token in parts[1:]:
-            if token.startswith('-'):
-                if any(is_shell(part) for part in token.split()):
-                    return True
-                continue
-            if ASSIGNMENT.match(token):
-                continue
-            if is_shell(token):
-                return True
-            if any(is_shell(part) for part in token.split()):
-                return True
-            break
-    return False
+    return _shebang_is_shell(line)
 
 
 def _is_shell_script(value, base):
@@ -236,24 +302,63 @@ def _scan_simple_pipeline(body):
     return stages
 
 
+def _command_word_problem(name, base):
+    """Why a command-position token is outside the supported subset, or None."""
+    if not name:
+        return 'empty command name in shell body'
+    if name in SHELL_RESERVED or name in ('!', '{', '}'):
+        return 'control flow, function definition, or compound command %r is not in the supported shell subset' % name
+    if ASSIGNMENT.match(name):
+        return 'shell variable assignment %r is not in the supported shell subset' % name
+    basename = Path(name).name
+    if name in SHELL_WRAPPERS or basename in SHELL_WRAPPERS:
+        return 'eval/source/exec/command/env wrapper %r is not in the supported shell subset' % name
+    if name in LAUNCHER_WRAPPERS or basename in LAUNCHER_WRAPPERS:
+        return 'launcher wrappers such as timeout/xargs (%r) are not in the supported shell subset' % name
+    if basename in SHELLS:
+        return 'nested shell invocation %r is not in the supported shell subset' % name
+    if name in SHELL_STATE_BUILTINS or basename in SHELL_STATE_BUILTINS:
+        return 'shell state/control builtin %r (including pipefail reset via set +o pipefail) is not in the supported shell subset' % name
+    if _is_shell_script(name, base):
+        return 'shell script execution %r is not in the supported shell subset' % name
+    return None
+
+
+def _argument_exec_problem(words, base, depth=0):
+    """Inspect argument-position nested command execution such as find -exec/xargs."""
+    if depth > 4 or not words or Path(words[0]).name not in ('find', 'gfind'):
+        return None
+    index = 1
+    while index < len(words):
+        if words[index] in FIND_EXEC_OPTIONS:
+            nested = []
+            cursor = index + 1
+            while cursor < len(words) and words[cursor] not in (';', '+'):
+                nested.append(words[cursor])
+                cursor += 1
+            if not nested:
+                return 'find %s requires a command and is not in the supported shell subset' % words[index]
+            problem = _command_word_problem(nested[0], base)
+            if problem:
+                return problem
+            problem = _argument_exec_problem(nested, base, depth + 1)
+            if problem:
+                return problem
+            index = cursor + 1
+            continue
+        index += 1
+    return None
+
+
 def _validate_simple_pipeline(body, base):
     for stage in _scan_simple_pipeline(body):
-        name = stage[0][1]
-        if not name:
-            raise _SimpleShellError('empty command name in shell body')
-        if name in SHELL_RESERVED or name in ('!', '{', '}'):
-            raise _SimpleShellError('control flow, function definition, or compound command %r is not in the supported shell subset' % name)
-        if ASSIGNMENT.match(name):
-            raise _SimpleShellError('shell variable assignment %r is not in the supported shell subset' % name)
-        basename = Path(name).name
-        if name in SHELL_WRAPPERS or basename in SHELL_WRAPPERS:
-            raise _SimpleShellError('eval/source/exec/command/env wrapper %r is not in the supported shell subset' % name)
-        if basename in SHELLS:
-            raise _SimpleShellError('nested shell invocation %r is not in the supported shell subset' % name)
-        if name in SHELL_STATE_BUILTINS or basename in SHELL_STATE_BUILTINS:
-            raise _SimpleShellError('shell state/control builtin %r (including pipefail reset via set +o pipefail) is not in the supported shell subset' % name)
-        if _is_shell_script(name, base):
-            raise _SimpleShellError('shell script execution %r is not in the supported shell subset' % name)
+        words = [token[1] for token in stage]
+        problem = _command_word_problem(words[0], base)
+        if problem:
+            raise _SimpleShellError(problem)
+        problem = _argument_exec_problem(words, base)
+        if problem:
+            raise _SimpleShellError(problem)
 
 
 def shell_pipeline_problem(argv, base=None):
@@ -269,6 +374,8 @@ def shell_pipeline_problem(argv, base=None):
     name = Path(first).name
     if first in ('.', 'source') or name in SHELL_WRAPPERS:
         return _guard_message('eval/source/exec/command/env wrapper invocation is not supported')
+    if name in LAUNCHER_WRAPPERS:
+        return _guard_message('launcher wrapper %r invocation is not supported' % name)
     if name in SHELLS:
         if name != 'bash':
             return _guard_message('shell %r is not supported; only the exact form bash -o pipefail -c is accepted' % name)
@@ -281,6 +388,9 @@ def shell_pipeline_problem(argv, base=None):
         return None
     if _is_shell_script(first, base):
         return _guard_message('direct invocation of shell script %r is not supported' % first)
+    problem = _argument_exec_problem(list(argv), base)
+    if problem:
+        return _guard_message(problem)
     return None
 
 

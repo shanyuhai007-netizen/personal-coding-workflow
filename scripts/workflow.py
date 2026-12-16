@@ -1747,22 +1747,6 @@ def active_host_dispatch_lock(lock_path):
     return data
 
 
-def release_host_dispatch_lock(record_path, host, dispatch_id):
-    lock_path = host_dispatch_lock_path(host)
-    if not lock_path.exists():
-        return
-    with locked(lock_path) as path:
-        if not path.exists():
-            return
-        try:
-            data = read(path)
-        except (OSError, ValueError):
-            return
-        if (data.get('record') == str(Path(record_path).resolve())
-                and data.get('dispatch_id') == dispatch_id):
-            path.unlink()
-
-
 def host_dispatch_intervals_path(host):
     return dispatch_state_root() / 'locks' / ('dispatch-' + digest({'host': host})[:24] + '-intervals.json')
 

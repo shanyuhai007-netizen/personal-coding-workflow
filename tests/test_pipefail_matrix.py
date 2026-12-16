@@ -42,8 +42,9 @@ class PipefailMatrixTests(unittest.TestCase):
 
     def cli(self, *args, stdin=None):
         env = {**os.environ, 'PERSONAL_CODING_ALLOW_VOLATILE_RECORD': '1'}
+        extra = {'input': stdin} if stdin is not None else {'stdin': subprocess.DEVNULL}
         return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], cwd=self.repo,
-                              capture_output=True, text=True, input=stdin, env=env)
+                              capture_output=True, text=True, env=env, **extra)
 
     def next_out(self, label):
         self.counter += 1
@@ -241,6 +242,100 @@ class PipefailMatrixTests(unittest.TestCase):
             ('pipefail-set-body', ['bash', '-o', 'pipefail', '-c', 'set -o pipefail; false | true']),
             ('shopt-body', ['bash', '-o', 'pipefail', '-c', 'shopt -s xpg_echo | cat']),
             ('trap-body', ['bash', '-o', 'pipefail', '-c', "trap 'set +o pipefail' DEBUG | cat"]),
+        )
+        for label, argv in refused:
+            with self.subTest(case=label):
+                self.assert_refused(label, argv)
+
+    def test_env_split_string_shebang_scripts_rejected_directly_and_in_body(self):
+        scripts = {
+            'env-S-attached': '#!/usr/bin/env -Sbash\nexit 7 | cat\n',
+            'env-S-space': '#!/usr/bin/env -S bash\nexit 7 | cat\n',
+            'env-split-eq': '#!/usr/bin/env --split-string=bash\nexit 7 | cat\n',
+            'env-iS': '#!/usr/bin/env -iS bash\nexit 7 | cat\n',
+            'env-S-command': "#!/usr/bin/env -Sbash -c 'printf ok'\n",
+            'bin-sh': '#!/bin/sh\nexit 7 | cat\n',
+        }
+        for name, content in scripts.items():
+            script = self.repo / name
+            script.write_text(content)
+            script.chmod(0o755)
+        for label in scripts:
+            for kind, argv in (
+                ('direct', [str(self.repo / label)]),
+                ('body', ['bash', '-o', 'pipefail', '-c', './' + label + ' | cat']),
+            ):
+                with self.subTest(case=label, kind=kind):
+                    self.assert_refused(kind + '-' + label, argv)
+        # An assignment prefix inside an env -S split string is also a shell script.
+        # Check through forged verify_check so a buggy guard cannot execute the fixture.
+        assignment = self.repo / 'env-S-assignment'
+        assignment.write_text('#!/usr/bin/env -S "FOO=1 bash -c \'exit 7 | cat\'"\n')
+        assignment.chmod(0o755)
+        tree = self.git('rev-parse', 'HEAD^{tree}')
+        head = self.git('rev-parse', 'HEAD')
+        log_bytes = b'forged\n'
+        for kind, argv in (('direct', [str(assignment)]),
+                           ('body', ['bash', '-o', 'pipefail', '-c', './env-S-assignment | cat'])):
+            with self.subTest(case='env-S-assignment', kind=kind):
+                folder = self.root / ('forged-env-S-assignment-' + kind)
+                folder.mkdir()
+                (folder / 'output.log').write_bytes(log_bytes)
+                (folder / 'result.json').write_text(json.dumps({
+                    'argv': argv, 'cwd': str(self.repo), 'head': head, 'tree_before': tree,
+                    'tree_after': tree, 'exit_code': 0,
+                    'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
+                checked = subprocess.run(
+                    [sys.executable, '-c',
+                     'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
+                     'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], require_pipefail=True)',
+                     str(SCRIPT.parent), str(folder / 'result.json'), str(self.repo), tree, head],
+                    capture_output=True, text=True)
+                self.assertNotEqual(checked.returncode, 0)
+                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+                    self.assertIn(term, checked.stderr)
+
+    def test_argument_position_nested_shell_and_launcher_wrappers_rejected(self):
+        shell_script = self.repo / 'find-exec-unsafe.sh'
+        shell_script.write_text('#!/bin/sh\nexit 7 | cat\n')
+        shell_script.chmod(0o755)
+        refused = (
+            ('direct-find-exec-bash', ['find', '.', '-exec', 'bash', '-c', 'exit 7 | cat', ';']),
+            ('direct-find-exec-sh', ['find', '.', '-exec', 'sh', '-c', 'exit 7 | cat', ';']),
+            ('direct-find-exec-script', ['find', '.', '-exec', str(shell_script), ';']),
+            ('direct-find-execdir-timeout', ['find', '.', '-execdir', 'timeout', '5', 'bash', '-c', 'exit 7 | cat', '+']),
+            ('direct-xargs-bash', ['xargs', 'bash', '-c', 'exit 7 | cat']),
+            ('direct-xargs-env', ['xargs', 'env', 'bash', '-c', 'exit 7 | cat']),
+            ('direct-timeout-bash', ['timeout', '5', 'bash', '-c', 'exit 7 | cat']),
+            ('direct-timeout-script', ['timeout', '5', str(shell_script)]),
+            ('direct-nice-bash', ['nice', 'bash', '-c', 'exit 7 | cat']),
+            ('direct-nohup-bash', ['nohup', 'bash', '-c', 'exit 7 | cat']),
+            ('body-find-exec-bash', ['bash', '-o', 'pipefail', '-c', "find . -exec bash -c 'exit 7 | cat' \\;"]),
+            ('body-find-exec-sh', ['bash', '-o', 'pipefail', '-c', "find . -exec sh -c 'exit 7 | cat' +"]),
+            ('body-find-exec-script', ['bash', '-o', 'pipefail', '-c', 'find . -exec ./find-exec-unsafe.sh \\;']),
+            ('body-find-execdir-bash', ['bash', '-o', 'pipefail', '-c', "find . -execdir bash -c 'exit 7 | cat' \\;"]),
+            ('body-find-exec-timeout', ['bash', '-o', 'pipefail', '-c', "find . -exec timeout 5 bash -c 'exit 7 | cat' \\;"]),
+            ('body-xargs-bash', ['bash', '-o', 'pipefail', '-c', "xargs bash -c 'exit 7 | cat'"]),
+            ('body-timeout-bash', ['bash', '-o', 'pipefail', '-c', "timeout 5 bash -c 'exit 7 | cat'"]),
+            ('body-timeout-script', ['bash', '-o', 'pipefail', '-c', 'timeout 5 ./find-exec-unsafe.sh']),
+            ('body-nice-bash', ['bash', '-o', 'pipefail', '-c', "nice bash -c 'exit 7 | cat'"]),
+        )
+        for label, argv in refused:
+            with self.subTest(case=label):
+                self.assert_refused(label, argv)
+        # The same launcher names/arguments remain accepted when they are plain data for a non-launcher.
+        self.assert_allowed('direct-find-name', [sys.executable, '-c', 'print("find -exec timeout")'], 0)
+        self.assert_allowed('body-echo-timeout', ['bash', '-o', 'pipefail', '-c', 'printf "%s\\n" timeout'], 0)
+
+    def test_assignment_prefix_append_and_nested_command_bypasses_rejected(self):
+        refused = (
+            ('bash', ['bash', '-o', 'pipefail', '-c', "A+=1 bash -c 'exit 7 | cat'"]),
+            ('eval', ['bash', '-o', 'pipefail', '-c', "A+=1 eval 'exit 7 | cat'"]),
+            ('env', ['bash', '-o', 'pipefail', '-c', "A+=1 env bash -c 'exit 7 | cat'"]),
+            ('set-reset', ['bash', '-o', 'pipefail', '-c', 'A+=1 set +o pipefail']),
+            ('command-wrapper', ['bash', '-o', 'pipefail', '-c', "A+=1 command bash -c 'exit 7 | cat'"]),
+            ('pipe-stage', ['bash', '-o', 'pipefail', '-c', 'printf ok | A+=1 false']),
+            ('quoted-name', ['bash', '-o', 'pipefail', '-c', "A'+'=1 bash -c 'exit 7 | cat'"]),
         )
         for label, argv in refused:
             with self.subTest(case=label):

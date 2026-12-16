@@ -91,6 +91,19 @@ class V2DocContractTests(unittest.TestCase):
                         self.assertIn(term, result.stdout)
         self.assertIn('--help', EXECUTION)
 
+    def test_five_frozen_docs_attribute_owner_ruling_and_followup_issue(self):
+        for relative in ('docs/SPEC.md', 'docs/EXECUTION.md', 'docs/TOOLS.md',
+                         'WORKFLOW.md', 'docs/COMPATIBILITY.md'):
+            path = ROOT / relative
+            with self.subTest(path=relative):
+                if not path.is_file():
+                    self.skipTest('docs/SPEC.md is a source-repository document')
+                text = path.read_text(encoding='utf-8')
+                for term in ('事项 70 e1154', '山屿海转达', 'owner',
+                             'shanyuhai007-netizen/personal-coding-workflow', 'issue #12',
+                             '完整 shell 支持', '不在本 PR'):
+                    self.assertIn(term, flat(text))
+
     def test_no_generic_product_docs_or_errors_hardcode_a_specific_host(self):
         for path in (ROOT / 'WORKFLOW.md', ROOT / 'docs/EXECUTION.md', ROOT / 'docs/TOOLS.md',
                      ROOT / 'scripts/workflow.py'):

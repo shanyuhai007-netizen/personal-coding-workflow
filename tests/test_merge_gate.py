@@ -1429,6 +1429,27 @@ class MergeGateTests(unittest.TestCase):
                 self.assertNotEqual(checked.returncode, 0)
                 self.assertIn('pipefail', checked.stderr)
 
+    # STD-4: unused duplicate lock-release helper must not linger; close-dispatch releases inline.
+    def test_dispatch_close_releases_lock_without_dead_release_helper(self):
+        source = (self.script.parent / 'workflow.py').read_text(encoding='utf-8')
+        self.assertNotIn('release_host_dispatch_lock', source)
+        self.review_task()
+        started = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-close',
+                           '--child-session', 'c-close', '--host', 'close-host',
+                           '--started-at', '2026-12-15T10:00:00Z')
+        self.assertEqual(started.returncode, 0, started.stderr)
+        dispatch_id = started.stdout.strip()
+        closed = self.cli('dispatch', self.record, '--dispatch-id', dispatch_id,
+                          '--ended-at', '2026-12-15T12:00:00Z')
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        lock_name = 'dispatch-' + hashlib.sha256(
+            json.dumps({'host': 'close-host'}, sort_keys=True).encode()).hexdigest()[:24] + '.json'
+        self.assertFalse((self.root / 'state' / 'locks' / lock_name).exists())
+        next_dispatch = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-next',
+                                 '--child-session', 'c-next', '--host', 'close-host',
+                                 '--started-at', '2026-12-15T12:00:00Z')
+        self.assertEqual(next_dispatch.returncode, 0, next_dispatch.stderr)
+
     # SPEC-2/SPEC-5: future ended_at cannot bypass the host mutex; overlap is order-independent;
     # closing requires --ended-at and future ends are refused.
     def test_dispatch_rejects_future_ended_at_and_closing_without_ended_at(self):
