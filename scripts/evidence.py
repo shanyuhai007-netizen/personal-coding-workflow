@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -48,7 +49,8 @@ TRUSTED_STEP_GUIDANCE = (
     "rewrite each check step as a direct argv list whose argv[0] is an exact absolute path "
     "listed in trusted_executables.json (no command strings, shell interpretation, pipes, "
     "redirection, globbing, variable expansion, or command substitution); commit the reviewed "
-    "trusted_executables.json at the repository root; subprogram-internal behavior is outside "
+    "regular trusted_executables.json at the repository root and migrate old v2 records by "
+    "re-running checks with run --version 2; subprogram-internal behavior is outside "
     "this runner's gate"
 )
 
@@ -84,14 +86,147 @@ def _is_normalized_absolute_path(value):
     return all(part not in ('', '.', '..') for part in value.split('/')[1:])
 
 
-def load_trusted_config(repo):
-    """Load the checked repository's committed trusted_executables.json fail-closed."""
-    path = Path(repo).resolve() / TRUSTED_CONFIG_NAME
+def _repo_root(repo):
+    """Resolve the checked repository root; reject subdirectory --repo paths fail-closed."""
+    given = Path(repo)
     try:
-        text = path.read_text(encoding='utf-8')
+        top = subprocess.check_output(
+            ['git', '-C', str(given), 'rev-parse', '--show-toplevel'],
+            stderr=subprocess.PIPE).decode().strip()
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError) as exc:
+        raise ValueError(_trusted_message(
+            'repository path %s is not a readable Git work tree; pass the checked repository root '
+            'to --repo so %s is resolved from the repository root (fail-closed): %s'
+            % (given, TRUSTED_CONFIG_NAME, exc)))
+    root = Path(top).resolve()
+    try:
+        given_root = given.resolve()
     except OSError as exc:
         raise ValueError(_trusted_message(
-            '%s is missing or unreadable at %s (fail-closed): %s' % (TRUSTED_CONFIG_NAME, path, exc)))
+            'repository path %s cannot be resolved (fail-closed): %s' % (given, exc)))
+    if given_root != root:
+        raise ValueError(_trusted_message(
+            'repository path %s is not the repository top-level root %s; pass the repository root '
+            '(top-level) to --repo and commit %s there (fail-closed)'
+            % (given, root, TRUSTED_CONFIG_NAME)))
+    return root
+
+
+def _config_ignored(root):
+    res = subprocess.run(
+        ['git', '-C', str(root), 'check-ignore', '-q', '--no-index', '--', TRUSTED_CONFIG_NAME],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0:
+        return True
+    if res.returncode == 1:
+        return False
+    raise ValueError(_trusted_message(
+        'git check-ignore could not determine whether %s is ignored (fail-closed)' % TRUSTED_CONFIG_NAME))
+
+
+def _read_json_text(path, label):
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise ValueError(_trusted_message(
+            '%s %s is unreadable (fail-closed): %s' % (label, path, exc)))
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError(_trusted_message(
+            '%s %s is not valid UTF-8 JSON text (fail-closed): %s' % (label, path, exc)))
+    if '\x00' in text:
+        raise ValueError(_trusted_message(
+            '%s %s contains a NUL byte; JSON text must not contain NUL bytes (fail-closed)'
+            % (label, path)))
+    return text
+
+
+def load_trusted_config(repo):
+    """Load the checked repository root's committed trusted_executables.json fail-closed.
+
+    Returns (trusted, templates, provenance). Provenance binds the canonical repository root
+    and the committed HEAD blob/content hashes of the configuration file.
+    """
+    root = _repo_root(repo)
+    path = root / TRUSTED_CONFIG_NAME
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise ValueError(_trusted_message(
+            '%s is missing at repository root %s (fail-closed); add a reviewed regular file at the '
+            'repository root, git add it, and commit it' % (TRUSTED_CONFIG_NAME, root)))
+    except OSError as exc:
+        raise ValueError(_trusted_message(
+            '%s is unreadable at repository root %s (fail-closed): %s'
+            % (TRUSTED_CONFIG_NAME, root, exc)))
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(_trusted_message(
+            '%s at repository root %s is a symbolic link; symlinks are rejected (fail-closed); '
+            'replace it with a regular committed file reviewed in the repository'
+            % (TRUSTED_CONFIG_NAME, root)))
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(_trusted_message(
+            '%s at repository root %s is not a regular file (fail-closed); replace it with a '
+            'committed regular file at the repository root' % (TRUSTED_CONFIG_NAME, root)))
+    if _config_ignored(root):
+        raise ValueError(_trusted_message(
+            '%s is ignored by .gitignore or .git/info/exclude (fail-closed); remove the ignore rule, '
+            'add and commit the reviewed file at the repository root' % TRUSTED_CONFIG_NAME))
+    try:
+        tree_raw = subprocess.check_output(
+            ['git', '-C', str(root), 'ls-tree', '-z', 'HEAD', '--', TRUSTED_CONFIG_NAME],
+            stderr=subprocess.PIPE)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(_trusted_message(
+            'cannot inspect HEAD for committed %s at %s (fail-closed): %s'
+            % (TRUSTED_CONFIG_NAME, root, exc)))
+    entry = None
+    for record in (part for part in tree_raw.split(b'\0') if part):
+        meta, _, name = record.partition(b'\t')
+        if name == TRUSTED_CONFIG_NAME.encode():
+            fields = meta.decode('utf-8', 'replace').split()
+            if len(fields) == 3:
+                entry = fields
+    if entry is None:
+        staged = subprocess.run(
+            ['git', '-C', str(root), 'ls-files', '--error-unmatch', '--', TRUSTED_CONFIG_NAME],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if staged.returncode == 0:
+            raise ValueError(_trusted_message(
+                '%s is staged but not committed at HEAD (fail-closed); commit the reviewed file at '
+                'the repository root so HEAD blob binding can be verified' % TRUSTED_CONFIG_NAME))
+        raise ValueError(_trusted_message(
+            '%s is untracked or not committed at HEAD (fail-closed); add and commit the reviewed '
+            'regular file at the repository root' % TRUSTED_CONFIG_NAME))
+    mode, kind, blob_sha = entry
+    if kind != 'blob' or mode not in ('100644', '100755'):
+        raise ValueError(_trusted_message(
+            '%s HEAD entry is not a committed regular file (mode %s type %s; fail-closed); replace '
+            'the symlink/submodule/directory with a regular committed file'
+            % (TRUSTED_CONFIG_NAME, mode, kind)))
+    try:
+        blob_data = subprocess.check_output(
+            ['git', '-C', str(root), 'cat-file', 'blob', blob_sha], stderr=subprocess.PIPE)
+        disk_data = path.read_bytes()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(_trusted_message(
+            'cannot read committed HEAD blob or working file for %s at %s (fail-closed): %s'
+            % (TRUSTED_CONFIG_NAME, root, exc)))
+    if disk_data != blob_data:
+        raise ValueError(_trusted_message(
+            '%s in the working tree differs from the committed HEAD blob (uncommitted or modified '
+            'configuration rejected, fail-closed); commit the reviewed configuration change and re-run'
+            % TRUSTED_CONFIG_NAME))
+    try:
+        text = blob_data.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError(_trusted_message(
+            '%s is not valid UTF-8 JSON text (fail-closed): %s' % (TRUSTED_CONFIG_NAME, exc)))
+    if '\x00' in text:
+        raise ValueError(_trusted_message(
+            '%s contains a NUL byte; the trusted config must be UTF-8 JSON text without NUL bytes '
+            '(fail-closed)' % TRUSTED_CONFIG_NAME))
     try:
         config = _json_loads_strict(text)
     except (ValueError, TypeError) as exc:
@@ -131,17 +266,41 @@ def load_trusted_config(repo):
             if not isinstance(argv, list) or not argv or any(not isinstance(item, str) for item in argv):
                 raise ValueError(_trusted_message(
                     'template %r must be a non-empty fixed argv list of strings (fail-closed)' % name))
+            for item in argv:
+                if '\x00' in item:
+                    raise ValueError(_trusted_message(
+                        'template %r contains a NUL byte in its argv; NUL bytes are rejected (fail-closed)'
+                        % name))
             if argv[0] not in trusted:
                 raise ValueError(_trusted_message(
                     'template %r argv[0] %r must exactly match a trusted_executables entry (fail-closed)'
                     % (name, argv[0])))
             templates[name] = list(argv)
-    return trusted, templates
+    provenance = {
+        'repo_root': str(root),
+        'trusted_config': {
+            'path': TRUSTED_CONFIG_NAME,
+            'blob': blob_sha,
+            'sha256': hashlib.sha256(blob_data).hexdigest(),
+        },
+    }
+    return trusted, templates, provenance
+
+
+def trusted_config_binding(repo):
+    """Return repo_root/trusted_config provenance for the committed repository-root config."""
+    _, _, provenance = load_trusted_config(repo)
+    return provenance
 
 
 def _validate_argv(argv, trusted, label='argv'):
     if not isinstance(argv, list) or not argv or any(not isinstance(item, str) for item in argv):
         raise ValueError(_trusted_message('%s must be a non-empty argv list of strings' % label))
+    for item in argv:
+        if '\x00' in item:
+            raise ValueError(_trusted_message(
+                '%s contains a NUL byte; NUL bytes are not allowed in trusted step argv (fail-closed)'
+                % label))
     first = argv[0]
     subject = 'argv[0]' if label == 'argv' else label + ' argv[0]'
     if not first or not first.startswith('/'):
@@ -171,10 +330,7 @@ def validate_steps(steps, trusted, label='steps'):
 
 def load_steps_file(path, trusted):
     path = Path(path)
-    try:
-        text = path.read_text(encoding='utf-8')
-    except OSError as exc:
-        raise ValueError(_trusted_message('steps file %s is unreadable (fail-closed): %s' % (path, exc)))
+    text = _read_json_text(path, 'steps file')
     try:
         data = _json_loads_strict(text)
     except (ValueError, TypeError) as exc:
@@ -196,11 +352,11 @@ def verify_check(result_path, repo, tree, head_value=None, require_trusted=False
     result_path = Path(result_path)
     result = json.loads(result_path.read_text())
     if require_trusted:
-        trusted, _ = load_trusted_config(repo)
+        trusted, _, provenance = load_trusted_config(repo)
         if not isinstance(result, dict):
             raise ValueError(_trusted_message('v2 check result must be a JSON object'))
         allowed = {'version', 'cwd', 'head', 'tree_before', 'tree_after', 'exit_code',
-                   'started_at', 'duration_seconds', 'steps'}
+                   'started_at', 'duration_seconds', 'steps', 'repo_root', 'trusted_config'}
         if 'command' in result:
             raise ValueError(_trusted_message(
                 'v2 check result uses a command string; command strings are not accepted'))
@@ -211,11 +367,25 @@ def verify_check(result_path, repo, tree, head_value=None, require_trusted=False
         if result.get('version') != 2:
             raise ValueError(_trusted_message('v2 check result must record version 2 steps schema'))
         required = {'version', 'cwd', 'head', 'tree_before', 'tree_after', 'exit_code',
-                    'started_at', 'duration_seconds', 'steps'}
+                    'started_at', 'duration_seconds', 'steps', 'repo_root', 'trusted_config'}
         missing = sorted(required - set(result))
         if missing:
             raise ValueError(_trusted_message(
                 'v2 check result missing fields: ' + ', '.join(missing)))
+        if result.get('repo_root') != provenance['repo_root']:
+            raise ValueError(_trusted_message(
+                'v2 check result repo_root %r does not match checked repository root %r '
+                '(stale, changed or forged result, fail-closed)'
+                % (result.get('repo_root'), provenance['repo_root'])))
+        if result.get('cwd') != provenance['repo_root']:
+            raise ValueError(_trusted_message(
+                'v2 check result cwd %r does not match repository root %r (fail-closed)'
+                % (result.get('cwd'), provenance['repo_root'])))
+        if result.get('trusted_config') != provenance['trusted_config']:
+            raise ValueError(_trusted_message(
+                'v2 check result trusted_config binding %r does not match the committed HEAD %s '
+                'blob/content %r (configuration changed, stale or forged result, fail-closed)'
+                % (result.get('trusted_config'), TRUSTED_CONFIG_NAME, provenance['trusted_config'])))
         if type(result.get('exit_code')) is not int:
             raise ValueError(_trusted_message('v2 check result exit_code must be an integer'))
         steps = result.get('steps')
@@ -326,52 +496,57 @@ def snapshot(repo, base, out):
     return 0
 
 
-def _run_trusted_steps(repo, out, plan):
+def _run_trusted_steps(repo, out, plan, provenance):
     repo = outside_repo(repo, out)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
-    before = code_tree(repo)
-    overall_start = time.time()
-    results = []
-    overall_exit = 0
-    for index, item in enumerate(plan, 1):
-        argv = item['argv']
-        stdout_name = 'step-%d.stdout.log' % index
-        stderr_name = 'step-%d.stderr.log' % index
-        stdout_path = out / stdout_name
-        stderr_path = out / stderr_name
-        started = time.time()
-        status = 0
-        # Direct exec of the configured absolute path: no shell, no PATH lookup.
-        with stdout_path.open('wb') as stdout_log, stderr_path.open('wb') as stderr_log:
-            try:
-                process = subprocess.run(argv, cwd=repo, stdout=stdout_log, stderr=stderr_log,
-                                         shell=False, executable=argv[0])
-                status = process.returncode
-            except OSError as exc:
-                stderr_log.write(str(exc).encode())
-                status = 127
-        entry = {
-            'index': index, 'argv': argv, 'returncode': status,
-            'stdout': stdout_name, 'stderr': stderr_name,
-            'stdout_sha256': sha(stdout_path), 'stderr_sha256': sha(stderr_path),
-            'started_at': started, 'duration_seconds': time.time() - started,
-        }
-        if item.get('template') is not None:
-            entry['template'] = item['template']
-        results.append(entry)
-        if overall_exit == 0 and status != 0:
-            overall_exit = status
-    after = code_tree(repo)
-    write_json(out / 'result.json', {
-        'version': 2, 'cwd': str(repo), 'head': git(repo, 'rev-parse', 'HEAD'),
-        'tree_before': before, 'tree_after': after, 'exit_code': overall_exit,
-        'started_at': overall_start, 'duration_seconds': time.time() - overall_start,
-        'steps': results,
-    })
-    print(str(out / 'result.json'))
-    return overall_exit if overall_exit >= 0 else 128 - overall_exit
-
+    try:
+        before = code_tree(repo)
+        overall_start = time.time()
+        results = []
+        overall_exit = 0
+        for index, item in enumerate(plan, 1):
+            argv = item['argv']
+            stdout_name = 'step-%d.stdout.log' % index
+            stderr_name = 'step-%d.stderr.log' % index
+            stdout_path = out / stdout_name
+            stderr_path = out / stderr_name
+            started = time.time()
+            status = 0
+            # Direct exec of the configured absolute path: no shell, no PATH lookup.
+            with stdout_path.open('wb') as stdout_log, stderr_path.open('wb') as stderr_log:
+                try:
+                    process = subprocess.run(argv, cwd=repo, stdout=stdout_log, stderr=stderr_log,
+                                             shell=False, executable=argv[0])
+                    status = process.returncode
+                except OSError as exc:
+                    stderr_log.write(str(exc).encode())
+                    status = 127
+            entry = {
+                'index': index, 'argv': argv, 'returncode': status,
+                'stdout': stdout_name, 'stderr': stderr_name,
+                'stdout_sha256': sha(stdout_path), 'stderr_sha256': sha(stderr_path),
+                'started_at': started, 'duration_seconds': time.time() - started,
+            }
+            if item.get('template') is not None:
+                entry['template'] = item['template']
+            results.append(entry)
+            if overall_exit == 0 and status != 0:
+                overall_exit = status
+        after = code_tree(repo)
+        write_json(out / 'result.json', {
+            'version': 2, 'cwd': str(repo), 'head': git(repo, 'rev-parse', 'HEAD'),
+            'repo_root': provenance['repo_root'],
+            'trusted_config': provenance['trusted_config'],
+            'tree_before': before, 'tree_after': after, 'exit_code': overall_exit,
+            'started_at': overall_start, 'duration_seconds': time.time() - overall_start,
+            'steps': results,
+        })
+        print(str(out / 'result.json'))
+        return overall_exit if overall_exit >= 0 else 128 - overall_exit
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
 
 def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, template=None):
     if not require_trusted:
@@ -406,7 +581,7 @@ def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, temp
     if sum(sources) != 1:
         raise ValueError(_trusted_message(
             'v2 run requires exactly one of: direct argv after --, --steps <file>, or --template <name>'))
-    trusted, templates = load_trusted_config(repo)
+    trusted, templates, provenance = load_trusted_config(repo)
     if template is not None:
         if not isinstance(template, str) or template not in templates:
             raise ValueError(_trusted_message(
@@ -416,7 +591,7 @@ def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, temp
         plan = [{'argv': argv_step} for argv_step in load_steps_file(steps_file, trusted)]
     else:
         plan = [{'argv': _validate_argv(argv, trusted, 'argv')}]
-    return _run_trusted_steps(repo, out, plan)
+    return _run_trusted_steps(repo, out, plan, provenance)
 
 
 def archive(out, files):

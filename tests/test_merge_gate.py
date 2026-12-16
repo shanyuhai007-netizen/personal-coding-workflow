@@ -14,7 +14,6 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/evidence.py'
 COST = {'basis': 'synthetic v2 fixture measurement',
         'last_request': {'tokens': 200, 'basis': 'synthetic last request'}}
 
-
 class MergeGateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -528,12 +527,14 @@ class MergeGateTests(unittest.TestCase):
                       sys.executable, '-c', 'print("ok")')
         self.assertEqual(ok.returncode, 0, ok.stderr)
         # A manually stored result with a shell/untracked argv is refused by the v2 check gate too.
-        tree = json.loads((self.root / 'ok/result.json').read_text())['tree_after']
+        ok_record = json.loads((self.root / 'ok/result.json').read_text())
+        tree = ok_record['tree_after']
         head = self.git('rev-parse', 'HEAD')
         forged = self.root / 'forged-check'
         forged.mkdir()
         (forged / 'result.json').write_text(json.dumps({
-            'version': 2, 'cwd': str(self.repo), 'head': head,
+            'version': 2, 'cwd': ok_record['cwd'], 'head': head,
+            'repo_root': ok_record['repo_root'], 'trusted_config': ok_record['trusted_config'],
             'tree_before': tree, 'tree_after': tree, 'exit_code': 0,
             'started_at': 0, 'duration_seconds': 0,
             'steps': [{'index': 1, 'argv': ['bash', '-c', 'exit 7 | cat'], 'returncode': 0,
@@ -696,44 +697,78 @@ class MergeGateTests(unittest.TestCase):
 
     # F3/Plan A: v2 trusted-executables steps reject old shell bypass shapes via schema or
     # argv[0] whitelist, while v1 run behavior stays unchanged.
-    def test_trusted_steps_reject_bypasses_and_v1_run_is_unchanged(self):
-        v1_out = self.root / 'v1-pipeline'
-        v1 = self.cli('run', '--out', v1_out, '--', 'bash', '-c', 'exit 7 | cat')
-        self.assertEqual(v1.returncode, 0, v1.stderr)
-        self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
+    # Plan A: v2 trusted steps reject legacy bypass shapes via schema/argv[0] whitelist;
+    # v1 run behavior stays unchanged. One consolidated table replaces earlier duplicate lists.
+    def test_trusted_steps_reject_combined_bypass_samples_and_keep_v1_behavior(self):
+        (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
         direct_script = self.root / 'direct-unsafe.sh'
         direct_script.write_text('#!/bin/bash\nexit 7 | cat\n')
         direct_script.chmod(0o755)
-        unsafe_cases = (
-            ('shell-template', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat']),
-            ('bash-c', ['bash', '-c', 'exit 7 | cat']),
-            ('env-wrapper', ['env', 'bash', '-c', 'exit 7 | cat']),
-            ('env-options', ['env', '-i', 'FOO=bar', 'bash', '-ec', 'exit 7 | cat']),
-            ('bare-python', ['python3', '-c', 'print(1)']),
-            ('relative-script', ['./direct-unsafe.sh']),
-            ('direct-script', [str(direct_script)]),
-            ('unlisted-bash', ['/bin/bash', '-o', 'pipefail', '-c', 'exit 7 | cat']),
-            ('command-string', ['echo ok | cat']),
+        unsafe = (
+            ('shell-template', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], None),
+            ('bash-c', ['bash', '-c', 'exit 7 | cat'], None),
+            ('bash-long-rcfile', ['bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat'], None),
+            ('bash-long-init-file', ['bash', '--init-file', '/dev/null', '-c', 'exit 7 | cat'], None),
+            ('nested-bash', ['bash', '-c', 'bash -c "exit 7 | cat"'], None),
+            ('nested-sh', ['bash', '-c', "sh -c 'exit 7 | cat'"], None),
+            ('eval', ['bash', '-c', 'eval "exit 7 | cat"'], None),
+            ('dot-source', ['bash', '-c', '. ./sourced.sh'], None),
+            ('cond-and-set', ['bash', '-c', 'false && set -o pipefail; exit 7 | cat'], None),
+            ('subshell-set', ['bash', '-c', '(set -o pipefail); exit 7 | cat'], None),
+            ('if-false-set', ['bash', '-c', 'if false; then set -o pipefail; fi; exit 7 | cat'], None),
+            ('env-wrapper', ['env', 'bash', '-c', 'exit 7 | cat'], None),
+            ('env-options', ['env', '-i', 'FOO=bar', 'bash', '-ec', 'exit 7 | cat'], None),
+            ('env-split', ['env', '-iS', "bash -c 'exit 7 | cat'"], None),
+            ('find-exec', ['find', '.', '-exec', 'bash', '-c', 'exit 7 | cat', ';'], None),
+            ('xargs', ['xargs', 'bash', '-c', 'exit 7 | cat'], None),
+            ('timeout', ['timeout', '5', 'bash', '-c', 'exit 7 | cat'], None),
+            ('script', ['bash', str(self.repo / 'sourced.sh')], None),
+            ('unlisted-script', [str(self.repo / 'sourced.sh')], None),
+            ('bare-python', ['python3', '-c', 'print(1)'], None),
+            ('relative-script', ['./direct-unsafe.sh'], None),
+            ('direct-script', [str(direct_script)], None),
+            ('unlisted-bash', ['/bin/bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], None),
+            ('command-string', ['echo ok | cat'], None),
+            ('array-assign', ['bash', '-c', 'arr=(x); exit 7 | cat'], None),
+            ('command-eval', ['bash', '-c', 'command eval "exit 7 | cat"'], None),
+            ('builtin-eval', ['bash', '-c', 'builtin eval "exit 7 | cat"'], None),
+            ('command-dot', ['bash', '-c', 'command . ./sourced.sh'], None),
+            ('builtin-source', ['bash', '-c', 'builtin source ./sourced.sh'], None),
+            ('eval-var-dq', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"'], None),
+            ('eval-var-bare', ['bash', '-c', 'x="exit 7 | cat"; eval $x'], None),
+            ('nested-sh-var', ['bash', '-c', 'x="exit 7 | cat"; sh -c "$x"'], None),
+            ('stdin-script', ['bash'], 'exit 7 | cat\n'),
+            ('nested-herestring', ['bash', '-c', 'bash <<< "exit 7 | cat"'], None),
+            ('arithmetic-subst', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))'], None),
+            ('brace-subst', ['bash', '-c', 'echo ${x:-$(exit 7 | cat)}'], None),
+            ('heredoc-subst', ['bash', '-c', 'cat <<EOF\n$(exit 7 | cat)\nEOF'], None),
+            ('shell-heredoc', ['bash', '-c', 'bash <<EOF\nexit 7 | cat\nEOF'], None),
         )
-        for label, argv in unsafe_cases:
+        for label, argv, stdin in unsafe:
             with self.subTest(case=label):
-                out = self.root / ('unsafe-' + label)
-                refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
+                out = self.root / ('guard-unsafe-' + label)
+                refused = self.cli_stdin(stdin, 'run', '--version', '2', '--out', out, '--', *argv) if stdin else \
+                    self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertNotEqual(refused.returncode, 0)
                 for term in ('trusted_executables', 'direct argv'):
                     self.assertIn(term, refused.stderr)
                 self.assertFalse(out.exists())
-        safe_cases = (
-            ('ok', [sys.executable, '-c', 'print("fixture okay")'], 0),
+        safe = (
+            ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
             ('exit-7', [sys.executable, '-c', 'import sys; sys.exit(7)'], 7),
+            ('metachar-args', [sys.executable, '-c', 'import sys; print(sys.argv[1])', 'a|b;$(x)'], 0),
         )
-        for label, argv, expected in safe_cases:
+        for label, argv, expected in safe:
             with self.subTest(case=label):
-                out = self.root / ('safe-' + label)
+                out = self.root / ('guard-safe-' + label)
                 allowed = self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertEqual(allowed.returncode, expected, allowed.stderr)
                 self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
-
+        # v1 keeps its original behavior for the same shapes and never reads trusted config.
+        v1_out = self.root / 'guard-v1-eval'
+        v1 = self.cli('run', '--out', v1_out, '--', 'bash', '-c', 'command eval "exit 7 | cat"')
+        self.assertEqual(v1.returncode, 0, v1.stderr)
+        self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
     # F4/SPEC-4: cross-record host mutex, role classification, sessions and ordered intervals.
     def test_dispatch_cross_record_mutex_roles_sessions_and_times(self):
         self.review_task()
@@ -1037,49 +1072,6 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertIn('head', self.state()['acceptance'])
 
-    def test_trusted_steps_reject_shell_shapes_and_accept_argv_subset(self):
-        (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
-        unsafe_cases = (
-            ('long-rcfile', ['bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat']),
-            ('long-init-file', ['bash', '--init-file', '/dev/null', '-c', 'exit 7 | cat']),
-            ('nested-bash', ['bash', '-c', 'bash -c "exit 7 | cat"']),
-            ('nested-sh', ['bash', '-c', "sh -c 'exit 7 | cat'"]),
-            ('eval', ['bash', '-c', 'eval "exit 7 | cat"']),
-            ('dot-source', ['bash', '-c', '. ./sourced.sh']),
-            ('cond-and-set', ['bash', '-c', 'false && set -o pipefail; exit 7 | cat']),
-            ('subshell-set', ['bash', '-c', '(set -o pipefail); exit 7 | cat']),
-            ('if-false-set', ['bash', '-c', 'if false; then set -o pipefail; fi; exit 7 | cat']),
-            ('env-split', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
-            ('find-exec', ['find', '.', '-exec', 'bash', '-c', 'exit 7 | cat', ';']),
-            ('xargs', ['xargs', 'bash', '-c', 'exit 7 | cat']),
-            ('timeout', ['timeout', '5', 'bash', '-c', 'exit 7 | cat']),
-            ('script', ['bash', str(self.repo / 'sourced.sh')]),
-            ('unlisted-script', [str(self.repo / 'sourced.sh')]),
-        )
-        for label, argv in unsafe_cases:
-            with self.subTest(case=label):
-                out = self.root / ('guard-unsafe-' + label)
-                refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
-                self.assertNotEqual(refused.returncode, 0)
-                for term in ('trusted_executables', 'direct argv'):
-                    self.assertIn(term, refused.stderr)
-                self.assertFalse(out.exists())
-        safe_cases = (
-            ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
-            ('exit-7', [sys.executable, '-c', 'import sys; sys.exit(7)'], 7),
-            ('metachar-args', [sys.executable, '-c', 'import sys; print(sys.argv[1])', 'a|b;$(x)'], 0),
-        )
-        for label, argv, expected in safe_cases:
-            with self.subTest(case=label):
-                out = self.root / ('guard-safe-' + label)
-                allowed = self.cli('run', '--version', '2', '--out', out, '--', *argv)
-                self.assertEqual(allowed.returncode, expected, allowed.stderr)
-                self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
-        v1_out = self.root / 'guard-v1-long-option'
-        v1 = self.cli('run', '--out', v1_out, '--', 'bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat')
-        self.assertEqual(v1.returncode, 0, v1.stderr)
-        self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
-
     def test_dispatch_host_lock_held_until_row_persisted_and_released_on_failure(self):
         record_a = self.root / 'race-a.json'
         record_b = self.root / 'race-b.json'
@@ -1357,85 +1349,10 @@ class MergeGateTests(unittest.TestCase):
         self.assertNotEqual(gate.returncode, 0)
         self.assertIn('v1 keeps the old flow', gate.stderr)
 
-
     # Plan A: wrapper/eval/stdin/expansion bypass samples are rejected directly by the step
     # schema or argv[0] whitelist; trusted argv steps run via direct exec; forged results fail.
-    def test_trusted_steps_reject_wrappers_eval_and_stdin_bypasses(self):
-        (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
-        unsafe = (
-            ('array-assign', ['bash', '-c', 'arr=(x); exit 7 | cat'], None),
-            ('command-eval', ['bash', '-c', 'command eval "exit 7 | cat"'], None),
-            ('builtin-eval', ['bash', '-c', 'builtin eval "exit 7 | cat"'], None),
-            ('command-dot', ['bash', '-c', 'command . ./sourced.sh'], None),
-            ('builtin-source', ['bash', '-c', 'builtin source ./sourced.sh'], None),
-            ('eval-var-dq', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"'], None),
-            ('eval-var-bare', ['bash', '-c', 'x="exit 7 | cat"; eval $x'], None),
-            ('nested-sh-var', ['bash', '-c', 'x="exit 7 | cat"; sh -c "$x"'], None),
-            ('stdin-script', ['bash'], 'exit 7 | cat\n'),
-            ('nested-herestring', ['bash', '-c', 'bash <<< "exit 7 | cat"'], None),
-            ('arithmetic-subst', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))'], None),
-            ('brace-subst', ['bash', '-c', 'echo ${x:-$(exit 7 | cat)}'], None),
-            ('heredoc-subst', ['bash', '-c', 'cat <<EOF\n$(exit 7 | cat)\nEOF'], None),
-            ('shell-heredoc', ['bash', '-c', 'bash <<EOF\nexit 7 | cat\nEOF'], None),
-        )
-        for label, argv, stdin in unsafe:
-            with self.subTest(case=label):
-                out = self.root / ('guard2-unsafe-' + label)
-                refused = self.cli_stdin(stdin, 'run', '--version', '2', '--out', out, '--', *argv) if stdin else \
-                    self.cli('run', '--version', '2', '--out', out, '--', *argv)
-                self.assertNotEqual(refused.returncode, 0)
-                for term in ('trusted_executables', 'direct argv'):
-                    self.assertIn(term, refused.stderr)
-                self.assertFalse(out.exists())
-        safe = (
-            ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
-            ('exit-7', [sys.executable, '-c', 'import sys; sys.exit(7)'], 7),
-            ('metachar-args', [sys.executable, '-c', 'import sys; print(sys.argv[1])', 'a|b;$(x)'], 0),
-        )
-        for label, argv, expected in safe:
-            with self.subTest(case=label):
-                out = self.root / ('guard2-safe-' + label)
-                allowed = self.cli('run', '--version', '2', '--out', out, '--', *argv)
-                self.assertEqual(allowed.returncode, expected, allowed.stderr)
-                self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
-        # v1 keeps recording the real subprocess exit status for the same shapes.
-        v1_out = self.root / 'guard2-v1-eval'
-        v1 = self.cli('run', '--out', v1_out, '--', 'bash', '-c', 'command eval "exit 7 | cat"')
-        self.assertEqual(v1.returncode, 0, v1.stderr)
-        self.assertEqual(json.loads((v1_out / 'result.json').read_text())['exit_code'], 0)
-        # Forged v2 results for bypasses are refused by v2 verify_check directly.
-        tree = self.git('rev-parse', 'HEAD^{tree}')
-        head = self.git('rev-parse', 'HEAD')
-        for label, argv in (('array', ['bash', '-c', 'arr=(x); exit 7 | cat']),
-                            ('eval-var', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"']),
-                            ('arith', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))']),
-                            ('shell-template', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'])):
-            with self.subTest(verify=label):
-                forged = self.root / ('forged-' + label)
-                forged.mkdir()
-                log = forged / 'step-1.stdout.log'
-                log.write_text('looks green\n')
-                (forged / 'result.json').write_text(json.dumps({
-                    'version': 2, 'cwd': str(self.repo), 'head': head,
-                    'tree_before': tree, 'tree_after': tree, 'exit_code': 0,
-                    'started_at': 0, 'duration_seconds': 0,
-                    'steps': [{'index': 1, 'argv': argv, 'returncode': 0,
-                               'stdout': 'step-1.stdout.log', 'stderr': 'step-1.stderr.log',
-                               'stdout_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
-                               'stderr_sha256': hashlib.sha256(b'').hexdigest()}]}))
-                checked = subprocess.run(
-                    [sys.executable, '-c',
-                     'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
-                     'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], require_trusted=True)',
-                     str(self.script.parent), str(forged / 'result.json'), str(self.repo), tree, head],
-                    capture_output=True, text=True)
-                self.assertNotEqual(checked.returncode, 0)
-                self.assertIn('trusted_executables', checked.stderr)
-
-    # STD-4: unused duplicate lock-release helper must not linger; close-dispatch releases inline.
-    def test_dispatch_close_releases_lock_without_dead_release_helper(self):
-        source = (self.script.parent / 'workflow.py').read_text(encoding='utf-8')
-        self.assertNotIn('release_host_dispatch_lock', source)
+    # Closing a dispatch interval releases the host lock so another dispatch can start.
+    def test_dispatch_close_releases_lock_and_allows_next_dispatch(self):
         self.review_task()
         started = self.cli('dispatch', self.record, '--role', 'implement', '--main-session', 'm-close',
                            '--child-session', 'c-close', '--host', 'close-host',
@@ -1625,7 +1542,6 @@ class MergeGateTests(unittest.TestCase):
         self.assertNotEqual(changed.returncode, 0)
         self.assertIn('project documentation', changed.stderr)
 
-
     def test_finding_id_whitespace_and_case_variants_cannot_bypass_reporter_exclusion(self):
         self.review_task(max_attempts=12)
         first = self.complete('standards', 'code-review', reviewer='reviewer-a',
@@ -1749,17 +1665,69 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(spec.returncode, 0, spec.stderr)
         self.assertEqual(self.stage_state('spec-review')['last_review']['reviewer_id'], 'reviewer-a')
 
-    def test_review_identity_keys_share_one_module_constant(self):
-        sys.path.insert(0, str(self.script.parent))
-        import workflow
-        expected = ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
-        self.assertEqual(workflow.REVIEW_IDENTITY_KEYS, expected)
-        current = {key: 'value-' + key for key in expected}
-        receipt = {'input_identity': current, 'reviewer_id': ' reviewer-a '}
-        self.assertEqual(set(workflow.review_round_key(receipt)), set(expected) | {'reviewer_id'})
-        self.assertEqual(set(workflow.raw_review_round_key(receipt)), set(expected) | {'reviewer_id'})
-        self.assertEqual(workflow.review_identity_keys(current), list(expected))
+    def test_review_input_and_receipt_identity_are_observable_through_cli(self):
+        self.review_task()
+        self.component_event('standards', 'code-review')
+        loaded = self.cli('review-input', self.record, '--stage', 'standards')
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        reviewed = json.loads(loaded.stdout)
+        self.assertEqual(set(reviewed),
+                         {'task_id', 'stage_id', 'tree', 'head', 'acceptance',
+                          'acceptance_revision', 'conditions'})
+        tampered = self.root / 'tampered-review.json'
+        tampered.write_text(json.dumps({
+            'reviewed': {**reviewed, 'conditions': '0' * 64},
+            'reviewer_id': 'reviewer-a', 'verdict': 'pass',
+            'assessment': 'Synthetic tampered identity report.', 'findings': []}))
+        result = self.complete('standards', 'code-review', reviewer='reviewer-a', review=tampered)
+        self.assertIsNotNone(result)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does not bind current review inputs', result.stderr)
 
+    def test_merge_gate_rejects_unreviewed_or_changed_trusted_config(self):
+        config = self.repo / 'trusted_executables.json'
+        original = config.read_bytes()
+
+        def fresh_finished_record(name):
+            self.record = self.root / ('task-config-' + name + '.json')
+            self.review_task()
+            self.pass_all_reviews()
+            self.assertEqual(self.finish_ok().returncode, 0)
+            self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
+
+        # Uncommitted modification of the reviewed config invalidates checks and merge-gate.
+        fresh_finished_record('modified')
+        config.write_text(json.dumps({'trusted_executables': [sys.executable, '/bin/true']}))
+        modified = self.cli('merge-gate', self.record)
+        self.assertNotEqual(modified.returncode, 0)
+        self.assertIn('trusted_executables', modified.stderr)
+        self.assertIn('differs from the committed HEAD blob', modified.stderr)
+        self.git('checkout', '--', 'trusted_executables.json')
+
+        # A committed symlink config on a clean tree is rejected even though git status is clean.
+        fresh_finished_record('symlink')
+        before_symlink = self.git('rev-parse', 'HEAD')
+        config.unlink()
+        outside = self.root / 'outside-trusted.json'
+        outside.write_bytes(original)
+        config.symlink_to(outside)
+        self.git('add', 'trusted_executables.json')
+        self.git('commit', '-qm', 'symlink config')
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        linked = self.cli('merge-gate', self.record)
+        self.assertNotEqual(linked.returncode, 0)
+        self.assertIn('symbolic link', linked.stderr)
+        self.git('reset', '--hard', before_symlink)
+
+        # A new committed config on a clean tree no longer matches the recorded closeout binding.
+        fresh_finished_record('committed')
+        config.write_text(json.dumps({'trusted_executables': [sys.executable]}, indent=1))
+        self.git('add', 'trusted_executables.json')
+        self.git('commit', '-qm', 'changed config')
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        changed = self.cli('merge-gate', self.record)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn('trusted config binding differs', changed.stderr)
 
 if __name__ == '__main__':
     unittest.main()

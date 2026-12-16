@@ -1221,8 +1221,11 @@ def closeout_record(task, args=None):
         evidence.extend(observation.get('evidence', []))
     reviews = review_records(task)
     findings = finding_records(task)
+    trusted_binding = ev.trusted_config_binding(repo)
     record = {'at': time.time(), 'repo': repo, 'pr': tracked, 'base': base_value,
               'head': head_value, 'tree': tree,
+              'repo_root': trusted_binding['repo_root'],
+              'trusted_config': trusted_binding['trusted_config'],
               'ci_sha': ci_sha_value, 'ci_parent': ci_parent_value,
               'acceptance': {'report': acceptance.get('report'), 'digest': digest(acceptance),
                              'revision': len(task.get('acceptance_history', [])),
@@ -2179,6 +2182,17 @@ def merge_gate(args):
                     missing.append('closure rules version changed')
                 if closeout.get('project_docs') != project_docs_fingerprint(task['repo']):
                     missing.append('closure project documentation fingerprint differs from current project docs')
+                try:
+                    trusted_binding = ev.trusted_config_binding(task['repo'])
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    missing.append('closure trusted_executables.json invalid: ' + str(exc))
+                else:
+                    if closeout.get('repo_root') != trusted_binding['repo_root']:
+                        missing.append('closure repository root differs from current repository root '
+                                       'or trusted config binding is missing')
+                    if closeout.get('trusted_config') != trusted_binding['trusted_config']:
+                        missing.append('closure trusted config binding differs from the committed HEAD '
+                                       'trusted_executables.json (configuration changed or unreviewed)')
                 acceptance = task.get('acceptance') or {}
                 if (closeout.get('acceptance') or {}).get('digest') != digest(acceptance):
                     missing.append('closure acceptance differs from current acceptance')
@@ -2222,7 +2236,8 @@ def merge_gate(args):
 V2_FIELDS_HELP = (
     'V2 persisted ledger fields: schema, version, base, parent, dispatches (role, host, sessions, '
     'started_at/ended_at, experiment_group), closeout and closeout_history (commit/tree, PR/base/CI '
-    'mapping, acceptance digest/revision, rules_hash/rules_version, project_docs project documentation '
+    'mapping, repo_root/trusted_config committed trusted_executables.json provenance, acceptance '
+    'digest/revision, rules_hash/rules_version, project_docs project documentation '
     'digest/files, reviews/verdicts, findings, evidence), retrospectives, round_keys, and findings '
     'with reports, first_seen, closure, closure_history, reviewer_ids, latest_reviewer_id, reopened_by; '
     'severities P0/P1/P2/P3, kinds blocking/suggestion/conditional. Detailed semantics: docs/EXECUTION.md.'

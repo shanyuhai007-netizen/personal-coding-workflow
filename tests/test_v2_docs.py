@@ -12,6 +12,8 @@ SPEC = SPEC_PATH.read_text(encoding='utf-8') if SPEC_PATH.is_file() else ''
 TOOLS = (ROOT / 'docs/TOOLS.md').read_text(encoding='utf-8')
 WORKFLOW = (ROOT / 'WORKFLOW.md').read_text(encoding='utf-8')
 COMPATIBILITY = (ROOT / 'docs/COMPATIBILITY.md').read_text(encoding='utf-8')
+README = (ROOT / 'README.md').read_text(encoding='utf-8')
+VERSION = (ROOT / 'VERSION').read_text(encoding='utf-8').strip()
 GLOSSARY = (ROOT / 'GLOSSARY.md').read_text(encoding='utf-8') if (ROOT / 'GLOSSARY.md').is_file() else ''
 ACCEPTANCE_SENTENCE = ('v2 不对证据命令做 shell 解释、不组合管道；每步成败由直接 exec 退出码确定，'
                        '不存在吞错路径；子程序内部管道属该程序责任，不在本闸门范围。')
@@ -44,7 +46,9 @@ class V2DocContractTests(unittest.TestCase):
                      'trusted_executables.json', '绝对路径', '精确匹配', 'fail-closed',
                      '直接 exec', 'argv', '--steps', '--template', 'stdout', 'stderr',
                      'returncode', '子程序', '改写', '区间登记表', '空白/填充',
-                     '事项 70 e1222', '事项 70 e1154'):
+                     '事项 70 e1222', '事项 70 e1154', 'repo_root', 'trusted_config',
+                     '符号链接', '未跟踪', '忽略', 'HEAD blob', '子目录',
+                     '旧 v2 记录', '迁移为 argv', '迁移/配置指引'):
             with self.subTest(term=term):
                 self.assertIn(term, section)
 
@@ -61,7 +65,11 @@ class V2DocContractTests(unittest.TestCase):
                      'reviewer_id normalization', 'local-only', 'dispatch and retrospective',
                      'artifact hashes', 'v1 records and workflow behavior remain unchanged',
                      'persistent per-host interval registry', 'finding IDs rejecting whitespace',
-                     '事项 70 e1222', '事项 70 e1154', '山屿海转达'):
+                     '事项 70 e1222', '事项 70 e1154', '山屿海转达', 'repository top-level root',
+                     'committed regular file', 'symbolic links', 'untracked', '.gitignore',
+                     '.git/info/exclude', 'differs from the committed HEAD blob', 'repo_root',
+                     'trusted_config', 'sha256', 'migrated to argv steps',
+                     'unmigratable or unsupported forms'):
             with self.subTest(term=term):
                 self.assertIn(term, item)
 
@@ -69,7 +77,9 @@ class V2DocContractTests(unittest.TestCase):
         for term in ('run --version 2', '保持 v1 行为', '首次报告 head 之后且改变树',
                      '跨记录主机锁', '未知角色', '--local-only', '持久化完成',
                      'trusted_executables', 'trusted_executables.json', '--steps',
-                     '--template', '直接 exec', 'stdout', 'stderr', 'returncode', '子程序'):
+                     '--template', '直接 exec', 'stdout', 'stderr', 'returncode', '子程序',
+                     'repo_root', 'trusted_config', '符号链接', '未跟踪', '忽略', 'NUL',
+                     '旧 v2 记录', '迁移为 argv'):
             with self.subTest(term=term):
                 self.assertIn(term, flat(TOOLS))
 
@@ -112,6 +122,32 @@ class V2DocContractTests(unittest.TestCase):
                              'shanyuhai007-netizen/personal-coding-workflow', 'issue #12',
                              '完整 shell 支持', '不在本 PR', ACCEPTANCE_SENTENCE):
                     self.assertIn(term, text)
+
+    def test_old_v2_migration_and_readme_current_head_contract(self):
+        if SPEC:
+            item = flat(SPEC[SPEC.index('10. Opt-in v2 records'):])
+            for term in ('Existing v2 records created under earlier step contracts must be migrated',
+                         'committed repository-root `trusted_executables.json`',
+                         'unmigratable or unsupported forms are rejected with migration/config guidance',
+                         'v1 records and workflow behavior remain unchanged'):
+                with self.subTest(spec=term):
+                    self.assertIn(term, item)
+        work = flat(WORKFLOW)
+        for term in ('旧 v2 记录', '迁移为 argv 步骤', '仓库根 committed', '不可迁移或不支持的写法拒绝',
+                     '迁移/配置指引', '规范化绝对路径', 'repo_root', 'trusted_config',
+                     '符号链接', '未跟踪', '忽略', 'HEAD blob', '子程序', 'issue #12'):
+            with self.subTest(workflow=term):
+                self.assertIn(term, work)
+        readme = flat(README)
+        for term in ('0.7.2', '0.6.3', 'Plan A', 'trusted_executables.json', 'argv',
+                     'committed regular file', '符号链接', '未跟踪', '忽略', 'HEAD blob',
+                     'repo_root', 'trusted_config', 'sha256', '迁移', 'issue #12',
+                     'test_v2_trusted_steps.py', 'GitHub Actions', '8 项', '224 项', VERSION):
+            with self.subTest(readme=term):
+                self.assertIn(term, readme)
+        changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+        self.assertIn('## ' + VERSION, changelog)
+        self.assertIn('224 项测试通过', changelog)
 
     def test_no_generic_product_docs_or_errors_hardcode_a_specific_host(self):
         for path in (ROOT / 'WORKFLOW.md', ROOT / 'docs/EXECUTION.md', ROOT / 'docs/TOOLS.md',

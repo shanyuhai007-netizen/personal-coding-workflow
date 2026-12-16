@@ -1,4 +1,4 @@
-"""Plan A v2 trusted-executables step matrix.
+"""Plan A v2 trusted-executables step and config-provenance matrix.
 
 Each v2 step is an argv list of strings whose argv[0] exactly matches an absolute path in the
 checked repository's committed trusted_executables.json. No command strings, shell templates,
@@ -19,18 +19,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts' / 'evidence.py'
 CONFIG = 'trusted_executables.json'
-OLD_RECOGNIZER_TOKENS = (
-    'shell_pipeline_problem', '_scan_simple_pipeline', '_shell_shebang_file',
-    '_shebang_is_shell', '_shebang_tokens', '_env_split_tokens', '_expand_env_args',
-    '_is_shell_script', '_command_word_problem', '_argument_exec_problem',
-    '_validate_simple_pipeline', '_SimpleShellError', '_guard_message', 'REWRITE_HINT',
-    'SHELLS', 'SHELL_WRAPPERS', 'LAUNCHER_WRAPPERS', 'SHELL_RESERVED',
-    'SHELL_STATE_BUILTINS', 'FIND_EXEC_OPTIONS', 'ASSIGNMENT', 'shutil.which',
-    'shell=True', 'import shlex', 'require_pipefail',
-)
-
-
-class TrustedExecMatrixTests(unittest.TestCase):
+class TrustedExecStepsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -68,6 +57,60 @@ class TrustedExecMatrixTests(unittest.TestCase):
     def write_config(self, value):
         path = self.repo / CONFIG
         path.write_text(value if isinstance(value, str) else json.dumps(value))
+
+    def commit_config(self, value):
+        path = self.repo / CONFIG
+        if path.is_symlink():
+            path.unlink()
+        path.write_text(value if isinstance(value, str) else json.dumps(value))
+        self.git('add', CONFIG)
+        self.git('commit', '-q', '--allow-empty', '-m', 'config')
+
+    def commit_config_bytes(self, data):
+        path = self.repo / CONFIG
+        if path.is_symlink():
+            path.unlink()
+        path.write_bytes(data)
+        self.git('add', CONFIG)
+        self.git('commit', '-q', '--allow-empty', '-m', 'config')
+
+    def new_repo(self, label, config=None, include_config=True, ignore_lines=(),
+                 exclude_lines=()):
+        repo = self.root / ('probe-repo-' + label)
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(repo), *args]).decode().strip()
+
+        for args in (('init', '-q'), ('config', 'user.email', 'fixture@example.invalid'),
+                     ('config', 'user.name', 'Fixture')):
+            git(*args)
+        (repo / 'app.txt').write_text('fixture\n')
+        if ignore_lines:
+            (repo / '.gitignore').write_text('\n'.join(ignore_lines) + '\n')
+        if exclude_lines:
+            exclude = repo / '.git' / 'info' / 'exclude'
+            exclude.write_text(exclude.read_text() + '\n'.join(exclude_lines) + '\n')
+        if config is not None and include_config:
+            (repo / CONFIG).write_text(config if isinstance(config, str) else json.dumps(config))
+        git('add', '-A')
+        git('commit', '-qm', 'fixture')
+        if config is not None and not include_config:
+            (repo / CONFIG).write_text(config if isinstance(config, str) else json.dumps(config))
+        return repo
+
+    def assert_repo_refused(self, label, repo, terms=('trusted_executables', 'direct argv'),
+                            expected=None, argv=None):
+        out = self.next_out(label)
+        result = self.cli('run', '--version', '2', '--repo', repo, '--out', out, '--',
+                          *(argv or [sys.executable, '-c', 'print(1)']))
+        self.assertNotEqual(result.returncode, 0, label + ' :: ' + result.stdout + result.stderr)
+        for term in terms:
+            self.assertIn(term, result.stderr, label + ' :: ' + result.stderr)
+        if expected is not None:
+            self.assertIn(expected, result.stderr, label + ' :: ' + result.stderr)
+        self.assertFalse(out.exists(), label)
+        return result
 
     def cli(self, *args, stdin=None):
         env = {**os.environ, 'PERSONAL_CODING_ALLOW_VOLATILE_RECORD': '1'}
@@ -128,15 +171,16 @@ class TrustedExecMatrixTests(unittest.TestCase):
         (folder / 'result.json').write_text(json.dumps(record))
         return folder
 
-    def verify(self, folder):
-        tree = self.git('rev-parse', 'HEAD^{tree}')
-        head = self.git('rev-parse', 'HEAD')
+    def verify(self, folder, repo=None):
+        repo = Path(repo) if repo is not None else self.repo
+        tree = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD^{tree}']).decode().strip()
+        head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD']).decode().strip()
         return subprocess.run(
             [sys.executable, '-c',
              'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
              'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], '
              'require_trusted=True)',
-             str(SCRIPT.parent), str(folder / 'result.json'), str(self.repo), tree, head],
+             str(SCRIPT.parent), str(folder / 'result.json'), str(repo), tree, head],
             capture_output=True, text=True)
 
     # Positive cases: trusted argv steps, multi-step lists, fixed templates.
@@ -235,9 +279,9 @@ class TrustedExecMatrixTests(unittest.TestCase):
         )
         for index, config in enumerate(bad_templates):
             with self.subTest(bad_template=index):
-                self.write_config(config)
+                self.commit_config(config)
                 self.assert_refused('bad-template-%d' % index, template='bad')
-        self.write_config(self.trusted_config)
+        self.commit_config(self.trusted_config)
 
     # Negative cases: command strings, relative/unlisted paths, shell templates, old bypasses.
     def test_command_strings_relative_unlisted_paths_and_shell_templates_rejected(self):
@@ -499,19 +543,18 @@ class TrustedExecMatrixTests(unittest.TestCase):
         )
         for label, raw in bad_configs:
             with self.subTest(case=label):
-                self.write_config(raw)
+                self.commit_config(raw)
                 self.assert_refused(label, argv=[sys.executable, '-c', 'print(1)'])
                 with self.subTest(case=label + '-verify'):
                     out = self.root / ('config-valid-' + label)
-                    self.write_config(self.trusted_config)
-                    # Build a valid result once, then remove/break config and verify fail-closed.
+                    self.commit_config(self.trusted_config)
                     ok = self.cli('run', '--version', '2', '--out', out, '--', sys.executable, '-c', 'print(1)')
                     self.assertEqual(ok.returncode, 0, ok.stderr)
-                    self.write_config(raw)
+                    self.commit_config(raw)
                     checked = self.verify(out)
                     self.assertNotEqual(checked.returncode, 0)
                     self.assertIn('trusted_executables', checked.stderr)
-        self.write_config(self.trusted_config)
+        self.commit_config(self.trusted_config)
         out = self.root / 'config-valid-missing'
         self.assertEqual(self.cli('run', '--version', '2', '--out', out, '--',
                                   sys.executable, '-c', 'print(1)').returncode, 0)
@@ -524,9 +567,9 @@ class TrustedExecMatrixTests(unittest.TestCase):
             # v1 run never reads the trusted config and keeps working without it.
             v1 = self.cli('run', '--out', self.root / 'v1-no-config', '--', 'bash', '-c', 'exit 7 | cat')
             self.assertEqual(v1.returncode, 0, v1.stderr)
-        self.write_config(self.trusted_config)
+        self.commit_config(self.trusted_config)
         # An explicitly empty templates object is valid.
-        self.write_config({'trusted_executables': [sys.executable], 'templates': {}})
+        self.commit_config({'trusted_executables': [sys.executable], 'templates': {}})
         out, record = self.assert_allowed('empty-templates', argv=[sys.executable, '-c', 'print("ok")'])
         self.assertEqual(len(record['steps']), 1)
 
@@ -547,9 +590,9 @@ class TrustedExecMatrixTests(unittest.TestCase):
         )
         for label, raw in bad_configs:
             with self.subTest(case=label):
-                self.write_config(raw)
+                self.commit_config(raw)
                 self.assert_refused(label, argv=[sys.executable, '-c', 'print(1)'])
-        self.write_config(self.trusted_config)
+        self.commit_config(self.trusted_config)
 
     def test_run_source_exclusivity_and_output_location_are_fail_closed(self):
         out = self.next_out('v2-no-source')
@@ -620,6 +663,26 @@ class TrustedExecMatrixTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, label)
                 self.assertIn(term, result.stderr, label + ' :: ' + result.stderr)
 
+        extra_malformed = []
+        for label, mutate, term in (
+            ('missing-repo-root', lambda d: d.pop('repo_root'), 'repo_root'),
+            ('missing-trusted-config', lambda d: d.pop('trusted_config'), 'trusted_config'),
+            ('wrong-repo-root', lambda d: d.update(repo_root='/tmp/other-repo'), 'repository root'),
+            ('wrong-cwd', lambda d: d.update(cwd='/tmp/other-repo'), 'cwd'),
+            ('wrong-config-blob', lambda d: d['trusted_config'].update(blob='0' * 40), 'trusted_config'),
+            ('wrong-config-sha', lambda d: d['trusted_config'].update(sha256='0' * 64), 'trusted_config'),
+            ('extra-config-key', lambda d: d['trusted_config'].update(extra='x'), 'trusted_config'),
+        ):
+            data = clone()
+            mutate(data)
+            extra_malformed.append((label, data, term))
+        for label, data, term in extra_malformed:
+            with self.subTest(case=label):
+                folder = self.forge(label, data, base_files)
+                result = self.verify(folder)
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertIn(term, result.stderr, label + ' :: ' + result.stderr)
+
         forged = clone()
         forged['steps'][0]['stdout'] = 'step-1.stdout.log'
         forged['steps'][0]['stderr'] = 'step-1.stderr.log'
@@ -677,15 +740,255 @@ class TrustedExecMatrixTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(out.exists())
 
-    def test_old_recognizer_code_and_shell_execution_surface_removed(self):
-        source = (ROOT / 'scripts' / 'evidence.py').read_text(encoding='utf-8')
-        for token in OLD_RECOGNIZER_TOKENS:
-            with self.subTest(token=token):
-                self.assertNotIn(token, source)
-        self.assertIn(CONFIG, source)
-        self.assertIn('trusted_executables', source)
-        workflow_source = (ROOT / 'scripts' / 'workflow.py').read_text(encoding='utf-8')
-        self.assertNotIn('require_pipefail', workflow_source)
+    def test_old_recognizer_guidance_is_absent_from_observable_cli_errors(self):
+        # Observable behavior: legacy shell/launcher shapes are rejected by the trusted
+        # config/argv schema with current guidance, not by the removed shell recognizers.
+        old_phrases = ('pipefail guard rejected', 'shell pipeline', 'shell script',
+                       'direct invocation of shell script', 'env -S')
+        for label, argv in (
+            ('shell-template', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat']),
+            ('direct-script', [str(self.repo / 'untrusted.sh')]),
+            ('find-exec', ['find', '.', '-exec', 'bash', '-c', 'exit 7 | cat', ';']),
+            ('env-split', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
+        ):
+            with self.subTest(case=label):
+                result = self.assert_refused(label, argv=argv)
+                for phrase in old_phrases:
+                    self.assertNotIn(phrase, result.stderr, label + ' :: ' + result.stderr)
+
+    def test_config_rejects_subdirectory_repo_non_root_and_missing_repository(self):
+        good = {'trusted_executables': [sys.executable]}
+        # A subdirectory with its own config must not be read as the checked root.
+        repo = self.new_repo('subdir-own')
+        sub = repo / 'sub'
+        sub.mkdir()
+        (sub / CONFIG).write_text(json.dumps(good))
+        subprocess.check_call(['git', '-C', str(repo), 'add', '-A'])
+        subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'sub config'])
+        result = self.assert_repo_refused('subdir-own-config', sub, expected='repository top-level')
+        self.assertIn(str(repo.resolve()), result.stderr)
+        # Root has a valid committed config, but --repo points to a subdirectory.
+        repo2 = self.new_repo('subdir-root', config=good, include_config=True)
+        (repo2 / 'sub').mkdir()
+        self.assert_repo_refused('subdir-repo', repo2 / 'sub', expected='repository top-level')
+        # Non-repository paths are rejected with trusted-config guidance.
+        plain = self.root / 'plain-dir'
+        plain.mkdir()
+        self.assert_repo_refused('not-a-repo', plain, expected='not a readable Git work tree')
+
+    def test_config_must_be_repo_root_committed_regular_file(self):
+        good = {'trusted_executables': [sys.executable]}
+        # Untracked config in a repository that otherwise has HEAD.
+        repo = self.new_repo('untracked', config=good, include_config=False)
+        self.assert_repo_refused('untracked', repo, expected='untracked or not committed at HEAD')
+        # Staged-only config is not committed at HEAD.
+        repo = self.new_repo('staged', include_config=False)
+        (repo / CONFIG).write_text(json.dumps(good))
+        subprocess.check_call(['git', '-C', str(repo), 'add', CONFIG])
+        self.assert_repo_refused('staged-only', repo, expected='staged but not committed at HEAD')
+        # Ignored via .gitignore and .git/info/exclude.
+        repo = self.new_repo('ignored-gitignore', config=good, include_config=False,
+                             ignore_lines=(CONFIG,))
+        self.assert_repo_refused('ignored-gitignore', repo, expected='ignored by .gitignore or .git/info/exclude')
+        repo = self.new_repo('ignored-exclude', config=good, include_config=False,
+                             exclude_lines=(CONFIG,))
+        self.assert_repo_refused('ignored-exclude', repo, expected='ignored by .gitignore or .git/info/exclude')
+        # A force-added tracked file matching ignore rules is still rejected as ignored.
+        repo = self.new_repo('ignored-tracked', ignore_lines=(CONFIG,))
+        (repo / CONFIG).write_text(json.dumps(good))
+        subprocess.check_call(['git', '-C', str(repo), 'add', '-f', CONFIG])
+        subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'force add'])
+        self.assert_repo_refused('ignored-tracked', repo, expected='ignored by .gitignore or .git/info/exclude')
+        # Missing config.
+        repo = self.new_repo('missing')
+        self.assert_repo_refused('missing', repo, expected='missing at repository root')
+        # Directory in place of the config file.
+        repo = self.new_repo('directory-config')
+        (repo / CONFIG).mkdir()
+        self.assert_repo_refused('directory-config', repo, expected='not a regular file')
+        # Uncommitted and staged modifications differing from the committed HEAD blob.
+        committed = {'trusted_executables': ['/bin/true']}
+        repo = self.new_repo('modified', config=committed)
+        (repo / CONFIG).write_text(json.dumps(good))
+        self.assert_repo_refused('modified-worktree', repo,
+                                 expected='differs from the committed HEAD blob')
+        subprocess.check_call(['git', '-C', str(repo), 'add', CONFIG])
+        self.assert_repo_refused('modified-staged', repo,
+                                 expected='differs from the committed HEAD blob')
+
+    def test_config_symlinks_rejected_for_file_directory_outside_and_clean_tree(self):
+        good = {'trusted_executables': [sys.executable]}
+        outside = self.root / 'outside-config.json'
+        outside.write_text(json.dumps(good))
+        repo = self.new_repo('symlink-outside')
+        (repo / CONFIG).symlink_to(outside)
+        self.assert_repo_refused('symlink-outside', repo, expected='symbolic link')
+        # Symlink to a regular file inside the repository.
+        repo = self.new_repo('symlink-inside')
+        (repo / 'real-config.json').write_text(json.dumps(good))
+        subprocess.check_call(['git', '-C', str(repo), 'add', 'real-config.json'])
+        subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'real config'])
+        (repo / CONFIG).symlink_to(repo / 'real-config.json')
+        self.assert_repo_refused('symlink-inside', repo, expected='symbolic link')
+        # Symlink to a directory.
+        repo = self.new_repo('symlink-dir')
+        target_dir = repo / 'config-dir'
+        target_dir.mkdir()
+        (target_dir / 'inner.json').write_text(json.dumps(good))
+        (repo / CONFIG).symlink_to(target_dir, target_is_directory=True)
+        self.assert_repo_refused('symlink-dir', repo, expected='symbolic link')
+        # Committed symlink on a clean tree.
+        repo = self.new_repo('symlink-committed')
+        (repo / CONFIG).symlink_to(outside)
+        subprocess.check_call(['git', '-C', str(repo), 'add', CONFIG])
+        subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'symlink config'])
+        status = subprocess.check_output(['git', '-C', str(repo), 'status', '--porcelain']).decode()
+        self.assertEqual(status, '')
+        self.assert_repo_refused('symlink-committed-clean', repo, expected='symbolic link')
+
+    def test_result_binds_repo_root_and_head_config_blob_and_content_sha256(self):
+        out, record = self.assert_allowed('binding-positive', [sys.executable, '-c', 'print("ok")'])
+        root = str(self.repo.resolve())
+        blob = self.git('rev-parse', 'HEAD:' + CONFIG)
+        content_sha = hashlib.sha256((self.repo / CONFIG).read_bytes()).hexdigest()
+        self.assertEqual(record['repo_root'], root)
+        self.assertEqual(record['cwd'], root)
+        self.assertEqual(record['trusted_config'],
+                         {'path': CONFIG, 'blob': blob, 'sha256': content_sha})
+        self.assertEqual(self.verify(out).returncode, 0)
+        # A clean tree with a changed committed config no longer matches the old result.
+        self.commit_config({'trusted_executables': [sys.executable, '/bin/true']})
+        changed = self.verify(out)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn('trusted_config', changed.stderr)
+        self.assertIn('configuration changed', changed.stderr)
+        # Working-tree modifications are rejected even when the result is recomputed.
+        self.write_config(self.trusted_config)
+        self.assert_refused('modified-after-commit', argv=[sys.executable, '-c', 'print(1)'])
+        self.commit_config(self.trusted_config)
+
+    def test_verify_check_rejects_unreviewed_config_on_clean_tree(self):
+        good = {'trusted_executables': [sys.executable]}
+        # Ignored config leaves git status clean but must still fail closed.
+        repo = self.new_repo('clean-ignored', config=good, include_config=False,
+                             ignore_lines=(CONFIG,))
+        self.assertEqual(subprocess.check_output(
+            ['git', '-C', str(repo), 'status', '--porcelain']).decode(), '')
+        head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD']).decode().strip()
+        tree = subprocess.check_output(
+            ['git', '-C', str(repo), 'rev-parse', 'HEAD^{tree}']).decode().strip()
+        empty_sha = hashlib.sha256(b'').hexdigest()
+        forged = {
+            'version': 2, 'cwd': str(repo.resolve()), 'head': head,
+            'repo_root': str(repo.resolve()),
+            'trusted_config': {'path': CONFIG, 'blob': '0' * 40, 'sha256': '0' * 64},
+            'tree_before': tree, 'tree_after': tree, 'exit_code': 0,
+            'started_at': 0, 'duration_seconds': 0,
+            'steps': [{'index': 1, 'argv': [sys.executable, '-c', 'print(1)'], 'returncode': 0,
+                       'stdout': 'step-1.stdout.log', 'stderr': 'step-1.stderr.log',
+                       'stdout_sha256': empty_sha, 'stderr_sha256': empty_sha}]}
+        folder = self.root / 'forged-clean-ignored'
+        folder.mkdir()
+        (folder / 'step-1.stdout.log').write_bytes(b'')
+        (folder / 'step-1.stderr.log').write_bytes(b'')
+        (folder / 'result.json').write_text(json.dumps(forged))
+        checked = self.verify(folder, repo=repo)
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertIn('ignored by .gitignore or .git/info/exclude', checked.stderr)
+        # A committed symlink config on a clean tree is rejected by verify_check too.
+        repo_symlink = self.new_repo('clean-symlink')
+        outside = self.root / 'clean-outside-config.json'
+        outside.write_text(json.dumps(good))
+        (repo_symlink / CONFIG).symlink_to(outside)
+        subprocess.check_call(['git', '-C', str(repo_symlink), 'add', CONFIG])
+        subprocess.check_call(['git', '-C', str(repo_symlink), 'commit', '-qm', 'symlink config'])
+        self.assertEqual(subprocess.check_output(
+            ['git', '-C', str(repo_symlink), 'status', '--porcelain']).decode(), '')
+        symlink_head = subprocess.check_output(
+            ['git', '-C', str(repo_symlink), 'rev-parse', 'HEAD']).decode().strip()
+        symlink_tree = subprocess.check_output(
+            ['git', '-C', str(repo_symlink), 'rev-parse', 'HEAD^{tree}']).decode().strip()
+        symlink_forged = dict(forged)
+        symlink_forged.update({
+            'cwd': str(repo_symlink.resolve()), 'repo_root': str(repo_symlink.resolve()),
+            'head': symlink_head, 'tree_before': symlink_tree, 'tree_after': symlink_tree})
+        folder = self.root / 'forged-clean-symlink'
+        folder.mkdir()
+        (folder / 'step-1.stdout.log').write_bytes(b'')
+        (folder / 'step-1.stderr.log').write_bytes(b'')
+        (folder / 'result.json').write_text(json.dumps(symlink_forged))
+        checked = self.verify(folder, repo=repo_symlink)
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertIn('symbolic link', checked.stderr)
+
+        # Same forged bindings cannot whitelist config that was modified in the worktree.
+        repo2 = self.new_repo('clean-modified', config=good)
+        out = self.root / 'clean-modified-result'
+        result = self.cli('run', '--version', '2', '--repo', repo2, '--out', out, '--',
+                          sys.executable, '-c', 'print(1)')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (repo2 / CONFIG).write_text(json.dumps({'trusted_executables': [sys.executable, '/bin/true']}))
+        checked = self.verify(out, repo=repo2)
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertIn('differs from the committed HEAD blob', checked.stderr)
+
+    def test_invalid_encoding_nul_and_failure_cleanup_leave_no_partial_output(self):
+        good = {'trusted_executables': [sys.executable]}
+        repo = self.new_repo('nonutf8')
+        (repo / CONFIG).write_bytes(
+            json.dumps(good).encode() + b'\xff')
+        subprocess.check_call(['git', '-C', str(repo), 'add', CONFIG])
+        subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'bad bytes'])
+        self.assert_repo_refused('nonutf8-config', repo, terms=('trusted_executables', 'direct argv'),
+                                 expected='UTF-8')
+        repo = self.new_repo('nul-config')
+        (repo / CONFIG).write_bytes(json.dumps(good).encode() + b'\x00')
+        subprocess.check_call(['git', '-C', str(repo), 'add', CONFIG])
+        subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'nul bytes'])
+        self.assert_repo_refused('nul-config', repo, expected='NUL')
+        repo = self.new_repo('template-nul')
+        (repo / CONFIG).write_text(json.dumps({
+            'trusted_executables': [sys.executable],
+            'templates': {'bad': [sys.executable, '-c', 'print(1)\u0000']}}))
+        subprocess.check_call(['git', '-C', str(repo), 'add', CONFIG])
+        subprocess.check_call(['git', '-C', str(repo), 'commit', '-qm', 'nul template'])
+        out = self.next_out('template-nul')
+        result = self.cli('run', '--version', '2', '--repo', repo, '--out', out, '--template', 'bad')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('NUL', result.stderr)
+        self.assertIn('direct argv', result.stderr)
+        self.assertFalse(out.exists())
+        # Steps JSON: non-UTF-8 and NUL bytes are rejected with trusted-config guidance.
+        bad_steps = (
+            ('nonutf8-steps', b'{"steps": [["' + sys.executable.encode() + b'", "-c", "1"]]}\xff'),
+            ('nul-steps', b'{"steps": [["' + sys.executable.encode() + b'", "-c", "1"]]}\x00'),
+        )
+        for label, raw in bad_steps:
+            with self.subTest(case=label):
+                steps = self.root / (label + '.json')
+                steps.write_bytes(raw)
+                out = self.next_out(label)
+                result = self.cli('run', '--version', '2', '--out', out, '--steps', steps)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('trusted_executables', result.stderr)
+                self.assertIn('direct argv', result.stderr)
+                self.assertFalse(out.exists(), label)
+        nul_step = self.steps_file({'steps': [[sys.executable, '-c', 'print("x\u0000")']]})
+        out = self.next_out('nul-step-arg')
+        result = self.cli('run', '--version', '2', '--out', out, '--steps', nul_step)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('NUL', result.stderr)
+        self.assertIn('direct argv', result.stderr)
+        self.assertFalse(out.exists())
+        # A failure after the output directory is created cleans up the partial directory.
+        repo = self.new_repo('cleanup-after-mkdir', config=good)
+        (repo / '.git' / 'index').write_bytes(b'corrupt-index-for-cleanup-test')
+        out = self.next_out('cleanup-after-mkdir')
+        result = self.cli('run', '--version', '2', '--repo', repo, '--out', out, '--',
+                          sys.executable, '-c', 'print(1)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+        self.write_config(self.trusted_config)
 
 
 if __name__ == '__main__':
