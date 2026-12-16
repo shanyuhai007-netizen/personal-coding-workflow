@@ -207,6 +207,10 @@ class PipefailMatrixTests(unittest.TestCase):
             ('expansion-glob', ['bash', '-o', 'pipefail', '-c', 'echo *']),
             ('expansion-brace-word', ['bash', '-o', 'pipefail', '-c', 'echo {a,b}']),
             ('expansion-tilde', ['bash', '-o', 'pipefail', '-c', 'echo ~']),
+            ('let-quoted-substitution', ['bash', '-o', 'pipefail', '-c', "let 'a[$(exit 7 | cat)]=1'"]),
+            ('printf-v-quoted-subscript', ['bash', '-o', 'pipefail', '-c', "printf -v 'a[$(exit 7 | cat)]' y"]),
+            ('read-quoted-subscript', ['bash', '-o', 'pipefail', '-c', "read -r 'a[$(exit 7 | cat)]'"]),
+            ('quoted-backtick', ['bash', '-o', 'pipefail', '-c', "echo '`exit 7 | cat`' | cat"]),
         )
         for label, argv in refused:
             with self.subTest(case=label):
@@ -269,6 +273,7 @@ class PipefailMatrixTests(unittest.TestCase):
             ('command-set', ['bash', '-c', 'command set -o pipefail; exit 7 | cat']),
             ('eval-pipefail', ['bash', '-c', 'eval "set -o pipefail; exit 7 | cat"']),
             ('dot-source-safe', ['bash', '-c', '. ./safe.sh']),
+            ('quoted-dollar-text', ['bash', '-o', 'pipefail', '-c', "printf '%s\\n' 'cost $5'"]),
         )
         for label, argv in outside:
             with self.subTest(case=label):

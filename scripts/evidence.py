@@ -124,6 +124,12 @@ def _scan_simple_pipeline(body):
         raise _SimpleShellError('empty shell body is not a single simple command or pipeline')
     if any(char in body for char in ('\x00', '\n', '\r')):
         raise _SimpleShellError('multiline or NUL shell bodies are not a single-layer command or pipeline')
+    # Builtins such as let/printf -v/read evaluate array subscripts in their arguments,
+    # so hidden substitutions are refused even inside single quotes.
+    if '$' in body:
+        raise _SimpleShellError('command, parameter, or arithmetic expansion is not in the supported shell subset (including inside quotes)')
+    if '`' in body:
+        raise _SimpleShellError('backtick command substitution is not in the supported shell subset (including inside quotes)')
     tokens = []
     index = 0
     length = len(body)
