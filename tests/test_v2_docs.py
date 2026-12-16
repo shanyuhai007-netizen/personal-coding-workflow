@@ -38,7 +38,8 @@ class V2DocContractTests(unittest.TestCase):
                      '默认 `run`（v1）保持原行为', 'ci_sha', 'ci_parent', '保留已有',
                      '评审记录与 verdict', 'dispatches', 'retrospectives', '--local-only',
                      'local_only', '非父 base', '持久化完成', '嵌套 shell', '点源',
-                     'fail-closed', 'split-string', 'stdin 模式', 'break`/`continue`',
+                     'fail-closed', '直接 argv', 'bash -o pipefail -c', '单层简单命令/管道',
+                     '改写提示', '函数定义', 'pipefail 重置', 'stdin', 'heredoc',
                      '区间登记表', '空白/填充', 'argv'):
             with self.subTest(term=term):
                 self.assertIn(term, section)
@@ -48,13 +49,16 @@ class V2DocContractTests(unittest.TestCase):
             self.skipTest('docs/SPEC.md is a source-repository document')
         item = flat(SPEC[SPEC.index('10. Opt-in v2 records'):])
         for term in ('P0', 'first-seen head', 'closure_history', 'round_keys', 'attempts',
-                     'pipefail-guarded v2 checks', 'long options with arguments', 'nested shell/eval/dot-sourced',
+                     'pipefail-guarded v2 checks', 'direct argv', 'bash -o pipefail -c',
+                     'one simple command or pipeline', 'fail-closed', 'rewrite hint',
+                     'nested shells', 'command/process substitution', 'heredocs',
+                     'here-strings/stdin scripts', 'eval/source/exec/command/env wrappers',
+                     'function definitions', 'pipefail resets', 'sh/other shells',
+                     'compound lists/control flow/expansions', 'malformed result argv',
                      'cross-record per-host', 'ci_sha', 'ci_parent', 'non-null review verdicts',
                      'documented category/flag schema', 'reviewer_id normalization',
                      'local-only', 'dispatch and retrospective', 'artifact hashes',
                      'v1 records and workflow behavior remain unchanged',
-                     'clustered env options', 'quoted literal case patterns', 'loop break/continue',
-                     'extglob', 'process-substitution nested scripts', 'malformed result argv',
                      'persistent per-host interval registry', 'finding IDs rejecting whitespace'):
             with self.subTest(term=term):
                 self.assertIn(term, item)

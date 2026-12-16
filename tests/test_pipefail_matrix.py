@@ -1,12 +1,13 @@
-"""Fail-closed v2 pipefail guard matrix: every round-3 finding with positive and negative cases."""
+"""Plan B v2 pipefail guard matrix: direct argv and one bash -o pipefail -c command/pipeline only."""
 import hashlib
 import json
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts' / 'evidence.py'
@@ -25,6 +26,13 @@ class PipefailMatrixTests(unittest.TestCase):
         (self.repo / 'app.txt').write_text('fixture\n')
         (self.repo / 'unsafe.sh').write_text('#!/bin/bash\nexit 7 | cat\n')
         (self.repo / 'safe.sh').write_text('#!/bin/bash\nset -o pipefail\nexit 7 | cat\n')
+        (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
+        (self.repo / 'direct-unsafe.sh').write_text('#!/bin/bash\nexit 7 | cat\n')
+        (self.repo / 'direct-unsafe.sh').chmod(0o755)
+        (self.repo / 'noshebang').write_text('exit 7 | cat\n')
+        (self.repo / 'noshebang').chmod(0o755)
+        (self.repo / 'safe_python.py').write_text('#!/usr/bin/env python3\nprint("ok")\n')
+        (self.repo / 'safe_python.py').chmod(0o755)
         self.git('add', '.')
         self.git('commit', '-qm', 'fixture')
         self.counter = 0
@@ -45,34 +53,49 @@ class PipefailMatrixTests(unittest.TestCase):
         out = self.next_out(label)
         result = self.cli('run', '--version', '2', '--out', out, '--', *argv, stdin=stdin)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('pipefail', result.stderr)
+        for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+            self.assertIn(term, result.stderr, label)
         self.assertFalse(out.exists(), label)
 
-    def assert_allowed(self, label, argv, expected, stdin=None):
+    def assert_allowed(self, label, argv, expected):
         out = self.next_out(label)
-        result = self.cli('run', '--version', '2', '--out', out, '--', *argv, stdin=stdin)
+        result = self.cli('run', '--version', '2', '--out', out, '--', *argv)
         self.assertEqual(result.returncode, expected, result.stderr)
+        self.assertEqual(result.stderr, '', label)
         self.assertTrue((out / 'result.json').exists(), label)
         self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], expected)
 
-    def assert_guard_allows(self, label, argv, expected_exit=None):
-        """Guard acceptance only: wrapper execution semantics can vary by host env implementation."""
-        out = self.next_out(label)
-        result = self.cli('run', '--version', '2', '--out', out, '--', *argv)
-        self.assertTrue((out / 'result.json').exists(), result.stdout + result.stderr)
-        self.assertNotIn('ERROR:', result.stderr)
-        record = json.loads((out / 'result.json').read_text())
-        if expected_exit is not None:
-            self.assertEqual(result.returncode, expected_exit, result.stdout)
-        self.assertEqual(record['exit_code'], result.returncode)
+    def test_supported_direct_argv_accepts_and_records_exit_codes(self):
+        cases = (
+            ('direct-ok', [sys.executable, '-c', 'print("ok")'], 0),
+            ('direct-exit3', [sys.executable, '-c', 'import sys; sys.exit(3)'], 3),
+            ('direct-metachar-arg', [sys.executable, '-c',
+                                     'import sys; print("a|b;$(x)"); sys.exit(0)'], 0),
+            ('direct-python-script', [str(self.repo / 'safe_python.py')], 0),
+        )
+        for label, argv, expected in cases:
+            with self.subTest(case=label):
+                self.assert_allowed(label, argv, expected)
 
-    def bash_parses_case_in_substitution(self):
-        """Feature probe: bash 3.2 (macOS /bin/bash) cannot parse a case pattern inside $(...)."""
-        probe = subprocess.run(['bash', '-c', 'echo $(case x in x) echo ok;; esac)'],
-                               capture_output=True, text=True)
-        return probe.returncode == 0 and probe.stdout == 'ok\n'
+    def test_supported_bash_pipefail_simple_command_and_pipeline_preserves_status(self):
+        bash = shutil.which('bash') or 'bash'
+        cases = (
+            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
+            ('exit-pipeline', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
+            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
+            ('three-stage-failure', ['bash', '-o', 'pipefail', '-c', 'false | true | cat'], 1),
+            ('success-pipeline', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n" | cat'], 0),
+            ('double-quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b\\n"'], 0),
+            ('single-quoted-pipe', ['bash', '-o', 'pipefail', '-c', "printf 'a|b\\n'"], 0),
+            ('comment-after-command', ['bash', '-o', 'pipefail', '-c', 'echo ok # comment | ignored'], 0),
+            ('escaped-pipe', ['bash', '-o', 'pipefail', '-c', 'printf a\\|b'], 0),
+            ('absolute-bash-path', [bash, '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
+        )
+        for label, argv, expected in cases:
+            with self.subTest(case=label):
+                self.assert_allowed(label, argv, expected)
 
-    def test_std1_env_option_clusters_split_string_and_wrappers_fail_closed(self):
+    def test_round1_to_3_wrapper_env_heredoc_case_and_loop_bypasses_rejected(self):
         refused = (
             ('env-iS', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
             ('env-iS-attached', ['env', '-iSbash -c "exit 7 | cat"']),
@@ -80,97 +103,185 @@ class PipefailMatrixTests(unittest.TestCase):
             ('env-unknown-option', ['env', '-Z', 'bash', '-c', 'exit 7 | cat']),
             ('env-dashdash-assignment', ['env', '--', 'FOO=bar', 'bash', '-c', 'exit 7 | cat']),
             ('env-split-assignment', ['env', '-iS', 'FOO=bar bash -c "exit 7 | cat"']),
+            ('env-wrapper', ['env', 'bash', '-c', 'set -o pipefail; exit 7 | cat']),
             ('command-p', ['command', '-p', 'bash', '-c', 'exit 7 | cat']),
             ('exec-a', ['exec', '-a', 'worker', 'bash', '-c', 'exit 7 | cat']),
+            ('ansi-c-heredoc', ['bash', '-c', "cat <<$'EOF'\nhello\nEOF\nexit 7 | cat\n"]),
+            ('ansi-c-escaped-heredoc', ['bash', '-c', "cat <<$'E\\x4fF'\nhello\nEOF\nexit 7 | cat\n"]),
+            ('dollar-double-heredoc', ['bash', '-c', 'cat <<$"EOF"\nhello\nEOF\nexit 7 | cat\n']),
+            ('escaped-heredoc', ['bash', '-c', 'cat <<\\EOF\nhello\nEOF\nexit 7 | cat\n']),
+            ('double-quoted-heredoc', ['bash', '-c', 'cat <<"EOF"\nhello\nEOF\nexit 7 | cat\n']),
+            ('unquoted-heredoc-substitution', ['bash', '-c', 'cat <<EOF\n$(exit 7 | cat)\nEOF\n']),
+            ('quoted-star-case', ['bash', '-c', "case x in '*') set -o pipefail;; esac; exit 7 | cat"]),
+            ('escaped-star-case', ['bash', '-c', "case x in \\*) set -o pipefail;; esac; exit 7 | cat"]),
+            ('dynamic-case-subject', ['bash', '-c', "case \"$1\" in '*') set -o pipefail;; esac; exit 7 | cat"]),
+            ('nonmatching-case', ['bash', '-c', 'case x in y) set -o pipefail;; esac; exit 7 | cat']),
+            ('for-continue', ['bash', '-c', 'for i in a; do continue; set -o pipefail; done; exit 7 | cat']),
+            ('for-break', ['bash', '-c', 'for i in a; do break; set -o pipefail; done; exit 7 | cat']),
+            ('for-break-n', ['bash', '-c', 'for i in a; do break 2; set -o pipefail; done; exit 7 | cat']),
+            ('while-break', ['bash', '-c', 'while true; do break; set -o pipefail; done; exit 7 | cat']),
+            ('while-continue', ['bash', '-c', 'while true; do continue; set -o pipefail; done; exit 7 | cat']),
+            ('conditional-break', ['bash', '-c', 'for i in a; do [ -f app.txt ] && break; set -o pipefail; done; exit 7 | cat']),
+            ('if-continue', ['bash', '-c', 'while true; do if true; then continue; fi; set -o pipefail; done; exit 7 | cat']),
         )
         for label, argv in refused:
             with self.subTest(case=label):
                 self.assert_refused(label, argv)
-        self.assert_allowed('env-wrapper-pipefail',
-                            ['env', 'bash', '-c', 'set -o pipefail; exit 7 | cat'], 7)
-        # Option/split-string semantics differ across env implementations (GNU, uutils, BSD);
-        # the guard must accept the safe pipeline form regardless of host env behavior.
-        for label, argv in (
-            ('env-options-pipefail', ['env', '-u', 'FOO', '-uBAR', '--chdir=.', 'FOO=bar',
-                                      'bash', '-c', 'set -o pipefail; exit 7 | cat']),
-            ('env-iS-pipefail', ['env', '-iS', "bash -c 'set -o pipefail; exit 7 | cat'"]),
-            ('env-split-pipefail', ['env', '--split-string=bash -c "set -o pipefail; exit 7 | cat"']),
-        ):
-            with self.subTest(case=label):
-                self.assert_guard_allows(label, argv)
 
-    def test_std2_quoted_heredoc_delimiters_decode_and_following_commands_stay_checked(self):
+    def test_shell_forms_options_scripts_stdin_and_nested_shells_rejected(self):
         refused = (
-            ('ansi-c-delimiter', "cat <<$'EOF'\nhello\nEOF\nexit 7 | cat\n"),
-            ('ansi-c-escaped-delimiter', "cat <<$'E\\x4fF'\nhello\nEOF\nexit 7 | cat\n"),
-            ('dollar-double-delimiter', 'cat <<$"EOF"\nhello\nEOF\nexit 7 | cat\n'),
-            ('escaped-delimiter', 'cat <<\\EOF\nhello\nEOF\nexit 7 | cat\n'),
-            ('double-quoted-delimiter', 'cat <<"EOF"\nhello\nEOF\nexit 7 | cat\n'),
-            ('unquoted-body-substitution', 'cat <<EOF\n$(exit 7 | cat)\nEOF\n'),
+            ('bash-c', ['bash', '-c', 'exit 7 | cat']),
+            ('bash-ec', ['bash', '-ec', 'exit 7 | cat']),
+            ('bash-lc', ['bash', '-lc', 'exit 7 | cat']),
+            ('bash-euo', ['bash', '-euo', 'pipefail', '-c', 'exit 7 | cat']),
+            ('bash-c-o-pipefail', ['bash', '-c', '-o', 'pipefail', 'exit 7 | cat']),
+            ('bash-c-dashdash', ['bash', '-c', '--', 'exit 7 | cat']),
+            ('bash-c-e', ['bash', '-c', '-e', 'exit 7 | cat']),
+            ('bash-rcfile', ['bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat']),
+            ('bash-init-file', ['bash', '--init-file', '/dev/null', '-c', 'exit 7 | cat']),
+            ('bash-extra-arg', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat', 'extra']),
+            ('bash-missing-body', ['bash', '-o', 'pipefail', '-c']),
+            ('bash-o-pipefail-no-c', ['bash', '-o', 'pipefail']),
+            ('bash-script', ['bash', 'unsafe.sh']),
+            ('bash-safe-script', ['bash', 'safe.sh']),
+            ('sh-c', ['sh', '-c', 'exit 7 | cat']),
+            ('sh-c-dashdash', ['sh', '-c', '--', 'exit 7 | cat']),
+            ('dash-c', ['dash', '-c', 'exit 7 | cat']),
+            ('bash-stdin', ['bash']),
+            ('bash-s-dev-null', ['bash', '-s', '/dev/null']),
+            ('bash-dev-stdin', ['bash', '/dev/stdin']),
+            ('source-dev-stdin', ['bash', '-c', 'source /dev/stdin']),
+            ('nested-bash', ['bash', '-c', 'bash -c "exit 7 | cat"']),
+            ('nested-sh', ['bash', '-c', "sh -c 'exit 7 | cat'"]),
+            ('nested-pipefail-bash', ['bash', '-c', 'bash -o pipefail -c "exit 7 | cat"']),
+            ('nested-herestring', ['bash', '-c', "bash <<< 'set -o pipefail; exit 7 | cat'"]),
+            ('nested-heredoc', ['bash', '-c', 'bash <<EOF\nexit 7 | cat\nEOF']),
+            ('eval-nested', ['bash', '-c', 'eval "exit 7 | cat"']),
+            ('dot-source', ['bash', '-c', '. ./sourced.sh']),
+            ('source-builtin', ['bash', '-c', 'source ./sourced.sh']),
+            ('eval-var-dq', ['bash', '-c', 'x="exit 7 | cat"; eval "$x"']),
+            ('eval-var-bare', ['bash', '-c', 'x="exit 7 | cat"; eval $x']),
+            ('nested-sh-var', ['bash', '-c', 'x="exit 7 | cat"; sh -c "$x"']),
         )
-        for label, script in refused:
+        for label, argv in refused:
             with self.subTest(case=label):
-                self.assert_refused(label, ['bash', '-c', script])
-        allowed = (
-            ('ansi-c-pipefail-after', "cat <<$'EOF'\nhello\nEOF\nset -o pipefail\nexit 7 | cat\n", 7),
-            ('ansi-c-quoted-body-data', "cat <<$'EOF'\n$(exit 7 | cat)\nEOF\n", 0),
-            ('double-quoted-body-data', 'cat <<$"EOF"\n$(exit 7 | cat)\nEOF\n', 0),
-            ('single-quoted-body-data', "cat <<'EOF'\n$(exit 7 | cat)\nEOF\n", 0),
-        )
-        for label, script, expected in allowed:
-            with self.subTest(case=label):
-                self.assert_allowed(label, ['bash', '-c', script], expected)
+                stdin = 'exit 7 | cat\n' if label == 'bash-stdin' else None
+                self.assert_refused(label, argv, stdin=stdin)
 
-    def test_std3_quoted_case_patterns_are_literals_not_defaults(self):
+    def test_substitution_expansion_control_flow_and_extension_bypasses_rejected(self):
         refused = (
-            ('quoted-star', "case x in '*') set -o pipefail;; esac; exit 7 | cat"),
-            ('escaped-star', "case x in \\*) set -o pipefail;; esac; exit 7 | cat"),
-            ('dynamic-subject-quoted-star', "case \"$1\" in '*') set -o pipefail;; esac; exit 7 | cat"),
-            ('nonmatching-literal-branch', "case x in y) set -o pipefail;; esac; exit 7 | cat"),
+            ('dollar-paren-substitution', ['bash', '-c', 'echo $(exit 7 | cat)']),
+            ('case-in-substitution', ['bash', '-c', 'false $(case x in x) echo ok;; esac) | cat']),
+            ('case-body-in-substitution', ['bash', '-c', 'x=$(case x in x) exit 7 | cat;; esac)']),
+            ('backtick-substitution', ['bash', '-c', 'echo `exit 7 | cat`']),
+            ('process-substitution-script', ['bash', '-c', 'bash <(cat unsafe.sh)']),
+            ('process-substitution-pipeline', ['bash', '-c', 'cat <(exit 7 | cat)']),
+            ('arithmetic-substitution', ['bash', '-c', 'echo $(( $(exit 7 | cat) ))']),
+            ('brace-substitution', ['bash', '-c', 'echo ${x:-$(exit 7 | cat)}']),
+            ('arithmetic-substitution-script', ['bash', '-c', 'echo $((1+2)']),
+            ('unclosed-parameter', ['bash', '-c', 'echo ${x']),
+            ('unclosed-backtick', ['bash', '-c', 'echo `unterminated']),
+            ('extglob-option', ['bash', '-O', 'extglob', '-c', 'false @(a|b) | cat']),
+            ('extglob-default', ['bash', '-c', 'false @(a|b) | cat']),
+            ('eval-process-substitution', ['bash', '-c', 'eval <(cat unsafe.sh)']),
+            ('compound-semicolon', ['bash', '-o', 'pipefail', '-c', 'false; true']),
+            ('compound-and', ['bash', '-o', 'pipefail', '-c', 'true && false']),
+            ('compound-or', ['bash', '-o', 'pipefail', '-c', 'false || true']),
+            ('compound-pipeamp', ['bash', '-o', 'pipefail', '-c', 'false |& true']),
+            ('compound-background', ['bash', '-o', 'pipefail', '-c', 'false &']),
+            ('compound-newline', ['bash', '-o', 'pipefail', '-c', 'false\ntrue']),
+            ('compound-subshell', ['bash', '-o', 'pipefail', '-c', '(false | true)']),
+            ('compound-brace', ['bash', '-o', 'pipefail', '-c', '{ false | true; }']),
+            ('compound-if', ['bash', '-o', 'pipefail', '-c', 'if true; then false | true; fi']),
+            ('compound-case', ['bash', '-o', 'pipefail', '-c', 'case x in x) false | true;; esac']),
+            ('compound-for', ['bash', '-o', 'pipefail', '-c', 'for i in a; do false | true; done']),
+            ('compound-while', ['bash', '-o', 'pipefail', '-c', 'while false; do true; done']),
+            ('compound-negation', ['bash', '-o', 'pipefail', '-c', '! false | true']),
+            ('compound-assignment', ['bash', '-o', 'pipefail', '-c', 'FOO=bar false | true']),
+            ('expansion-dollar', ['bash', '-o', 'pipefail', '-c', 'echo $HOME | cat']),
+            ('expansion-brace', ['bash', '-o', 'pipefail', '-c', 'echo ${HOME} | cat']),
+            ('expansion-backtick', ['bash', '-o', 'pipefail', '-c', 'echo `echo hi` | cat']),
+            ('expansion-dollarparen', ['bash', '-o', 'pipefail', '-c', 'echo $(echo hi) | cat']),
+            ('expansion-arith', ['bash', '-o', 'pipefail', '-c', 'echo $((1)) | cat']),
+            ('expansion-process', ['bash', '-o', 'pipefail', '-c', 'cat <(echo hi) | cat']),
+            ('expansion-glob', ['bash', '-o', 'pipefail', '-c', 'echo *']),
+            ('expansion-brace-word', ['bash', '-o', 'pipefail', '-c', 'echo {a,b}']),
+            ('expansion-tilde', ['bash', '-o', 'pipefail', '-c', 'echo ~']),
         )
-        for label, script in refused:
+        for label, argv in refused:
             with self.subTest(case=label):
-                self.assert_refused(label, ['bash', '-c', script])
-        allowed = (
-            ('unquoted-star-default', 'case x in *) set -o pipefail;; esac; exit 7 | cat', 7),
-            ('matching-literal', "case x in x) set -o pipefail;; esac; exit 7 | cat", 7),
-            ('quoted-matching-literal', "case x in 'x') set -o pipefail;; esac; exit 7 | cat", 7),
-            ('unreachable-else-star', "case x in x) set -o pipefail;; '*') echo hi | cat;; esac; exit 7 | cat", 7),
-        )
-        for label, script, expected in allowed:
-            with self.subTest(case=label):
-                self.assert_allowed(label, ['bash', '-c', script], expected)
+                self.assert_refused(label, argv)
 
-    def test_std4_break_continue_and_control_transfers_disable_following_set_pipefail(self):
+    def test_subshells_redirects_function_shadow_and_pipefail_reset_rejected(self):
         refused = (
-            ('for-continue', 'for i in a; do continue; set -o pipefail; done; exit 7 | cat'),
-            ('for-break', 'for i in a; do break; set -o pipefail; done; exit 7 | cat'),
-            ('while-break', 'while true; do break; set -o pipefail; done; exit 7 | cat'),
-            ('while-continue', 'while true; do continue; set -o pipefail; done; exit 7 | cat'),
-            ('conditional-break', 'for i in a; do [ -f app.txt ] && break; set -o pipefail; done; exit 7 | cat'),
-            ('if-continue', 'while true; do if true; then continue; fi; set -o pipefail; done; exit 7 | cat'),
+            ('subshell-set', ['bash', '-c', '(set -o pipefail); exit 7 | cat']),
+            ('subshell-pipeline', ['bash', '-c', '(exit 7) | cat']),
+            ('subshell-terminate', ['bash', '-c', '(exit 0); exit 7 | cat']),
+            ('cond-and-set', ['bash', '-c', 'false && set -o pipefail; exit 7 | cat']),
+            ('cond-or-set', ['bash', '-c', 'true || set -o pipefail; exit 7 | cat']),
+            ('if-false-set', ['bash', '-c', 'if false; then set -o pipefail; fi; exit 7 | cat']),
+            ('redirect-stderr', ['bash', '-c', 'exit 7 | cat 2>&1']),
+            ('redirect-devnull', ['bash', '-c', 'exit 7 | cat > /dev/null']),
+            ('redirect-front', ['bash', '-c', 'exit 7 > /dev/null | cat']),
+            ('redirect-failed-open', ['bash', '-o', 'pipefail', '-c', 'false 2>/dev/null | true']),
+            ('redirect-output', ['bash', '-o', 'pipefail', '-c', 'false | true > out.log']),
+            ('heredoc-supported-form', ['bash', '-o', 'pipefail', '-c', 'cat <<EOF\nx\nEOF']),
+            ('herestring-supported-form', ['bash', '-o', 'pipefail', '-c', 'cat <<< x']),
+            ('function-shadow-set', ['bash', '-c', 'set() { :; }; set -o pipefail; exit 7 | cat']),
+            ('function-shadow-true', ['bash', '-c', 'true() { return 1; }; if true; then set -o pipefail; fi; exit 7 | cat']),
+            ('function-shadow-false', ['bash', '-c', 'false() { return 0; }; if false; then set -o pipefail; fi; exit 7 | cat']),
+            ('function-keyword-shadow', ['bash', '-c', 'function set { :; }; set -o pipefail; exit 7 | cat']),
+            ('function-in-supported-form', ['bash', '-o', 'pipefail', '-c', 'set() { :; }; false | true']),
+            ('pipefail-reset-list', ['bash', '-o', 'pipefail', '-c', 'set +o pipefail; false | true']),
+            ('pipefail-reset-simple', ['bash', '-o', 'pipefail', '-c', 'set +o pipefail']),
+            ('pipefail-set-body', ['bash', '-o', 'pipefail', '-c', 'set -o pipefail; false | true']),
+            ('shopt-body', ['bash', '-o', 'pipefail', '-c', 'shopt -s xpg_echo | cat']),
+            ('trap-body', ['bash', '-o', 'pipefail', '-c', "trap 'set +o pipefail' DEBUG | cat"]),
         )
-        for label, script in refused:
+        for label, argv in refused:
             with self.subTest(case=label):
-                self.assert_refused(label, ['bash', '-c', script])
-        allowed = (
-            ('for-set-then-continue', 'for i in a; do set -o pipefail; continue; done; exit 7 | cat', 7),
-            ('for-set-then-break', 'for i in a; do set -o pipefail; break; done; exit 7 | cat', 7),
-            ('while-set-then-break', 'while true; do set -o pipefail; break; done; exit 7 | cat', 7),
-            ('for-set', 'for i in a; do set -o pipefail; done; exit 7 | cat', 7),
-        )
-        for label, script, expected in allowed:
-            with self.subTest(case=label):
-                self.assert_allowed(label, ['bash', '-c', script], expected)
+                self.assert_refused(label, argv)
 
-    def test_std5_verify_check_rejects_missing_empty_or_malformed_argv(self):
+    def test_shell_scripts_shebang_and_no_shebang_text_fallbacks_rejected(self):
+        cases = (
+            ('direct-shebang-script', [str(self.repo / 'direct-unsafe.sh')]),
+            ('body-shebang-script', ['bash', '-o', 'pipefail', '-c', './unsafe.sh | cat']),
+            ('direct-no-shebang-text', [str(self.repo / 'noshebang')]),
+            ('body-no-shebang-text', ['bash', '-o', 'pipefail', '-c', './noshebang | cat']),
+        )
+        for label, argv in cases:
+            with self.subTest(case=label):
+                self.assert_refused(label, argv)
+
+    def test_legal_forms_outside_the_narrow_subset_rejected_with_rewrite_hint(self):
+        # These worked under the old broad static parser; Plan B intentionally rejects them fail-closed
+        # and points to direct argv or the single bash -o pipefail -c simple command/pipeline form.
+        outside = (
+            ('body-set-pipefail', ['bash', '-c', 'set -o pipefail; exit 7 | cat']),
+            ('option-cluster', ['bash', '-euo', 'pipefail', '-c', 'exit 7 | cat']),
+            ('c-before-o', ['bash', '-c', '-o', 'pipefail', 'exit 7 | cat']),
+            ('shell-script-file', ['bash', str(self.repo / 'safe.sh')]),
+            ('case-branch', ['bash', '-c', 'case x in a|b) echo ok;; esac']),
+            ('arithmetic-pipe', ['bash', '-c', 'echo $((1 | 2))']),
+            ('heredoc-data', ['bash', '-c', 'cat <<EOF\nfoo | bar\nEOF']),
+            ('if-true-set', ['bash', '-c', 'if true; then set -o pipefail; fi; exit 7 | cat']),
+            ('brace-set', ['bash', '-c', '{ set -o pipefail; }; exit 7 | cat']),
+            ('command-set', ['bash', '-c', 'command set -o pipefail; exit 7 | cat']),
+            ('eval-pipefail', ['bash', '-c', 'eval "set -o pipefail; exit 7 | cat"']),
+            ('dot-source-safe', ['bash', '-c', '. ./safe.sh']),
+        )
+        for label, argv in outside:
+            with self.subTest(case=label):
+                self.assert_refused(label, argv)
+
+    def test_verify_check_rejects_malformed_and_unsupported_argv_and_accepts_subset(self):
         sys.path.insert(0, str(SCRIPT.parent))
         import evidence
         tree = self.git('rev-parse', 'HEAD^{tree}')
         head = self.git('rev-parse', 'HEAD')
         log_bytes = b'looks green\n'
-        for label, argv in (('missing', None), ('empty', []), ('string', "bash -c 'exit 7 | cat'"),
-                            ('non-string', ['bash', 7])):
+        for label, argv in (('missing', None), ('empty', []),
+                            ('string', "bash -c 'exit 7 | cat'"), ('non-string', ['bash', 7])):
             with self.subTest(case=label):
                 folder = self.root / ('forged-' + label)
                 folder.mkdir()
@@ -184,77 +295,35 @@ class PipefailMatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'argv'):
                     evidence.verify_check(folder / 'result.json', self.repo, tree,
                                           head_value=head, require_pipefail=True)
-        valid = self.root / 'valid-check'
-        valid.mkdir()
-        (valid / 'output.log').write_bytes(log_bytes)
-        argv = ['bash', '-o', 'pipefail', '-c', 'exit 0']
-        (valid / 'result.json').write_text(json.dumps({
-            'argv': argv, 'cwd': str(self.repo), 'head': head, 'tree_before': tree,
-            'tree_after': tree, 'exit_code': 0,
-            'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
-        self.assertEqual(evidence.verify_check(valid / 'result.json', self.repo, tree,
-                                               head_value=head, require_pipefail=True)['exit_code'], 0)
-        unsafe = self.root / 'forged-unsafe'
-        unsafe.mkdir()
-        (unsafe / 'output.log').write_bytes(log_bytes)
-        (unsafe / 'result.json').write_text(json.dumps({
-            'argv': ['bash', '-c', 'exit 7 | cat'], 'cwd': str(self.repo), 'head': head,
-            'tree_before': tree, 'tree_after': tree, 'exit_code': 0,
-            'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
-        with self.assertRaisesRegex(ValueError, 'pipefail'):
-            evidence.verify_check(unsafe / 'result.json', self.repo, tree,
-                                  head_value=head, require_pipefail=True)
-
-    def test_spec1_hidden_pipelines_in_substitutions_extglob_stdin_and_process_substitution(self):
-        refused = (
-            ('case-in-substitution', ['bash', '-c', 'false $(case x in x) echo ok;; esac) | cat']),
-            ('case-body-in-substitution', ['bash', '-c', 'x=$(case x in x) exit 7 | cat;; esac)']),
-            ('extglob', ['bash', '-O', 'extglob', '-c', 'false @(a|b) | cat']),
-            ('extglob-default', ['bash', '-c', 'false @(a|b) | cat']),
-            ('bash-s-stdin', ['bash', '-s', '/dev/null']),
-            ('process-substitution-script', ['bash', '-c', 'bash <(cat unsafe.sh)']),
-            ('process-substitution-pipeline', ['bash', '-c', 'cat <(exit 7 | cat)']),
-            ('nested-heredoc-script', ['bash', '-c', 'bash <<EOF\nexit 7 | cat\nEOF']),
-        )
-        for label, argv in refused:
+        for label, argv in (
+                ('unsafe-bash-c', ['bash', '-c', 'exit 7 | cat']),
+                ('unsafe-env', ['env', '-iS', "bash -c 'exit 7 | cat'"]),
+                ('unsafe-reset', ['bash', '-o', 'pipefail', '-c', 'set +o pipefail']),
+                ('unsafe-redirect', ['bash', '-o', 'pipefail', '-c', 'false | true > out.log'])):
             with self.subTest(case=label):
-                stdin = 'exit 7 | cat\n' if label == 'bash-s-stdin' else None
-                self.assert_refused(label, argv, stdin=stdin)
-        allowed = (
-            ('safe-case-substitution', ['bash', '-c', 'echo $(case x in x) echo ok;; esac)'], 0),
-            ('pipefail-case-substitution',
-             ['bash', '-c', 'set -o pipefail; false $(case x in x) echo ok;; esac) | cat'], 1),
-            ('bash-s-pipefail-command', ['bash', '-s', '-c', 'set -o pipefail; exit 7 | cat'], 7),
-            ('herestring-pipefail', ['bash', '-c', "bash <<< 'set -o pipefail; exit 7 | cat'"], 7),
-        )
-        case_substitution_supported = self.bash_parses_case_in_substitution()
-        for label, argv, expected in allowed:
-            with self.subTest(case=label):
-                if (label in ('safe-case-substitution', 'pipefail-case-substitution')
-                        and not case_substitution_supported):
-                    # The guard is pure Python and must accept the legal form on every host.
-                    # bash 3.2 (macOS /bin/bash) rejects the syntax at parse time with exit 2,
-                    # so runtime exit codes are asserted only on bash 4+ hosts.
-                    self.assert_guard_allows(label, argv, expected_exit=2)
-                else:
-                    self.assert_allowed(label, argv, expected)
-
-    def test_spec5_unreachable_branches_do_not_reject_valid_pipefail_commands(self):
-        allowed = (
-            ('if-true-else-pipeline',
-             'if true; then set -o pipefail; else echo hi | cat; fi; exit 7 | cat', 7),
-            ('if-false-then-pipeline',
-             'if false; then echo hi | cat; else set -o pipefail; fi; exit 7 | cat', 7),
-            ('case-deterministic-unreachable',
-             'case x in x) set -o pipefail;; y) echo hi | cat;; esac; exit 7 | cat', 7),
-            ('case-quoted-unreachable',
-             "case x in x) set -o pipefail;; '*') echo hi | cat;; esac; exit 7 | cat", 7),
-        )
-        for label, script, expected in allowed:
-            with self.subTest(case=label):
-                self.assert_allowed(label, ['bash', '-c', script], expected)
-        self.assert_refused('if-false-no-else', ['bash', '-c',
-                                                 'if false; then set -o pipefail; fi; exit 7 | cat'])
+                folder = self.root / ('forged-' + label)
+                folder.mkdir()
+                (folder / 'output.log').write_bytes(log_bytes)
+                (folder / 'result.json').write_text(json.dumps({
+                    'argv': argv, 'cwd': str(self.repo), 'head': head, 'tree_before': tree,
+                    'tree_after': tree, 'exit_code': 0,
+                    'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
+                with self.assertRaisesRegex(ValueError, 'pipefail'):
+                    evidence.verify_check(folder / 'result.json', self.repo, tree,
+                                          head_value=head, require_pipefail=True)
+        for label, argv in (
+                ('direct', [sys.executable, '-c', 'print(1)']),
+                ('bash-pipefail', ['bash', '-o', 'pipefail', '-c', 'exit 0'])):
+            with self.subTest(valid=label):
+                folder = self.root / ('valid-' + label)
+                folder.mkdir()
+                (folder / 'output.log').write_bytes(log_bytes)
+                (folder / 'result.json').write_text(json.dumps({
+                    'argv': argv, 'cwd': str(self.repo), 'head': head, 'tree_before': tree,
+                    'tree_after': tree, 'exit_code': 0,
+                    'output_sha256': hashlib.sha256(log_bytes).hexdigest()}))
+                self.assertEqual(evidence.verify_check(folder / 'result.json', self.repo, tree,
+                                                       head_value=head, require_pipefail=True)['exit_code'], 0)
 
     def test_v1_run_behavior_stays_unchanged_for_default_and_explicit_version_one(self):
         for label, extra in (('default', []), ('version-one', ['--version', '1'])):
@@ -263,27 +332,6 @@ class PipefailMatrixTests(unittest.TestCase):
                 result = self.cli('run', *extra, '--out', out, '--', 'bash', '-c', 'exit 7 | cat')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads((out / 'result.json').read_text())['exit_code'], 0)
-
-    def test_std10_single_shared_wrapper_parser_and_shell_parse_definition(self):
-        source = SCRIPT.read_text()
-        self.assertEqual(source.count('\ndef _unwrap_command('), 1)
-        self.assertNotIn('_unwrap_shell_command', source)
-        self.assertEqual(source.count('\ndef _shell_parse('), 1)
-
-
-    def test_fail_closed_rejects_unparseable_bodies_stdin_paths_and_eval_process_substitution(self):
-        refused = (
-            ('unclosed-arithmetic', ['bash', '-c', 'echo $((1+2)']),
-            ('unclosed-parameter', ['bash', '-c', 'echo ${x']),
-            ('unclosed-backtick', ['bash', '-c', 'echo `unterminated']),
-            ('stdin-dev-path', ['bash', '/dev/stdin']),
-            ('eval-process-substitution', ['bash', '-c', 'eval <(cat unsafe.sh)']),
-            ('source-symlink-pipe', ['bash', '-c', 'source /dev/stdin']),
-        )
-        for label, argv in refused:
-            with self.subTest(case=label):
-                stdin = 'exit 0\n' if 'stdin' in label else None
-                self.assert_refused(label, argv, stdin=stdin)
 
 
 if __name__ == '__main__':

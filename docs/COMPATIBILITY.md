@@ -15,5 +15,6 @@
 
 ## Shell 语法执行边界
 
-- v2 的 pipefail 守卫（`scripts/evidence.py`）是纯 Python 3.10+ 标准库静态分析，不依赖宿主机 shell 版本或平台；`$(case ... )` 内带模式右括号的合法命令替换在 macOS 默认 `/bin/bash` 3.2 上同样被守卫接受，不会误报 pipefail 拒绝。
-- 该写法实际执行需要 bash 4+。macOS 自带 bash 3.2 在解析阶段报语法错误并以退出码 2 结束；错误写入检查的 `output.log`，CLI 自身 stderr 为空。因此依赖该语法的真实检查应使用 bash 4+；pipefail 矩阵对 bash 3.2 只断言守卫接受和宿主语法错误退出码，对 bash 4+ 断言运行期退出码。
+- v2 的 pipefail 守卫（`scripts/evidence.py`）是纯 Python 3.10+ 标准库白名单校验，不依赖宿主机 shell 版本或平台：只接受直接 argv（首选，不经 shell）或唯一 shell 形式 `bash -o pipefail -c` 的单层简单命令/管道。受支持子集内的管道由 bash 自身启用 `pipefail`，失败前段保留非 0 退出码并原样记录在 `result.json`。
+- 其他 shell 语法一律 fail-closed 拒绝并给改写提示（优先改为直接 argv，或改写为受支持的 `bash -o pipefail -c` 单层简单命令/管道）：嵌套 shell、命令/进程替换（`$()`/`<>()`/反引号）、heredoc、here-string/stdin 脚本、eval/source/exec/command/env 包装、函数定义、pipefail 重置（`set +o pipefail` 等）、sh/其他 shell、复合列表/控制流/扩展（重定向、`;`、`&&`、`||`、`&`、子 shell、括号组、变量赋值、glob/brace/tilde/参数/算术展开等），以及 shebang 或无 shebang 可执行文本脚本。受支持子集外的合法 shell 写法被拒属于可用性取舍（建议项），不是安全绕过；完整 shell 语法支持另开后续票（GitHub issue #12）。
+- 默认 `run`（v1）保持原行为不启用守卫；v2 `run --version 2` 与 v2 检查核验（`verify_check(... require_pipefail=True)`）共用同一白名单并拒绝缺失、空或非字符串列表的 `result.json` argv。

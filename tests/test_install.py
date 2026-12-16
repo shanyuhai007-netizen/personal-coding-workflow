@@ -265,7 +265,7 @@ class WorkflowInstallTests(unittest.TestCase):
         install_result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode'],
                                         env=env, capture_output=True, text=True)
         self.assertEqual(install_result.returncode, 0, install_result.stderr)
-        self.assertIn('INSTALLED 0.7.0', install_result.stdout)
+        self.assertIn('INSTALLED 0.7.1', install_result.stdout)
         self.assertTrue((installed / 'GLOSSARY.md').is_file())
         marker = json.loads((installed / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])

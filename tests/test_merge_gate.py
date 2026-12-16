@@ -688,36 +688,40 @@ class MergeGateTests(unittest.TestCase):
         direct_script = self.root / 'direct-unsafe.sh'
         direct_script.write_text('#!/bin/bash\nexit 7 | cat\n')
         direct_script.chmod(0o755)
-        unsafe_cases = (
-            ('short-cluster-ec', ['bash', '-ec', 'exit 7 | cat']),
-            ('short-cluster-lc', ['bash', '-lc', 'exit 7 | cat']),
-            ('env-wrapper', ['env', 'bash', '-c', 'exit 7 | cat']),
-            ('env-options', ['env', '-i', 'FOO=bar', 'bash', '-ec', 'exit 7 | cat']),
-            ('set-after-pipe', ['bash', '-c', 'exit 7 | cat; set -o pipefail']),
-            ('quoted-set', ['bash', '-c', 'echo "set -o pipefail"; exit 7 | cat']),
-            ('comment-set', ['bash', '-c', 'exit 7 | cat # set -o pipefail']),
-            ('script-pipeline', ['bash', str(unsafe_script)]),
-            ('direct-script', [str(direct_script)]),
-        )
-        for index, (label, argv) in enumerate(unsafe_cases):
-            with self.subTest(case=label):
-                out = self.root / ('unsafe-' + label)
-                refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
-                self.assertNotEqual(refused.returncode, 0)
-                self.assertIn('pipefail', refused.stderr)
-                self.assertFalse(out.exists())
         safe_script = self.root / 'safe-inner.sh'
         safe_script.write_text('set -o pipefail\nexit 7 | cat\n')
         quoted_script = self.root / 'quoted-inner.sh'
         quoted_script.write_text('printf "a|b\\n"\n')
+        unsafe_cases = (
+            ('short-cluster-ec', ['bash', '-ec', 'exit 7 | cat']),
+            ('short-cluster-lc', ['bash', '-lc', 'exit 7 | cat']),
+            ('euo-cluster', ['bash', '-euo', 'pipefail', '-c', 'exit 7 | cat']),
+            ('env-wrapper', ['env', 'bash', '-c', 'exit 7 | cat']),
+            ('env-options', ['env', '-i', 'FOO=bar', 'bash', '-ec', 'exit 7 | cat']),
+            ('set-before', ['bash', '-c', 'set -o pipefail; exit 7 | cat']),
+            ('set-after-pipe', ['bash', '-c', 'exit 7 | cat; set -o pipefail']),
+            ('quoted-set', ['bash', '-c', 'echo "set -o pipefail"; exit 7 | cat']),
+            ('comment-set', ['bash', '-c', 'exit 7 | cat # set -o pipefail']),
+            ('script-pipeline', ['bash', str(unsafe_script)]),
+            ('script-safe', ['bash', str(safe_script)]),
+            ('direct-script', [str(direct_script)]),
+            ('quoted-script', ['bash', str(quoted_script)]),
+        )
+        for label, argv in unsafe_cases:
+            with self.subTest(case=label):
+                out = self.root / ('unsafe-' + label)
+                refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
+                self.assertNotEqual(refused.returncode, 0)
+                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+                    self.assertIn(term, refused.stderr)
+                self.assertFalse(out.exists())
         safe_cases = (
             ('explicit-o', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
-            ('euo-cluster', ['bash', '-euo', 'pipefail', '-c', 'exit 7 | cat'], 7),
-            ('set-before', ['bash', '-c', 'set -o pipefail; exit 7 | cat'], 7),
-            ('quoted-pipe', ['bash', '-c', 'printf "a|b"'], 0),
-            ('comment-pipe', ['bash', '-c', 'echo "a|b" # comment | pipe'], 0),
-            ('script-pipefail', ['bash', str(safe_script)], 7),
-            ('quoted-script', ['bash', str(quoted_script)], 0),
+            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
+            ('quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b"'], 0),
+            ('comment-pipe', ['bash', '-o', 'pipefail', '-c', 'echo "a|b" # comment | pipe'], 0),
+            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
+            ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
         )
         for label, argv, expected in safe_cases:
             with self.subTest(case=label):
@@ -1029,11 +1033,8 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertIn('head', self.state()['acceptance'])
 
-    def test_pipeline_guard_rejects_long_options_nested_eval_sourced_and_compound_bypasses(self):
+    def test_pipeline_guard_rejects_unsupported_shell_shapes_and_accepts_subset(self):
         (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
-        (self.repo / 'safe-sourced.sh').write_text('set -o pipefail\nexit 7 | cat\n')
-        (self.repo / 'case-script.sh').write_text('case "$1" in a|b) echo ok;; esac\n')
-        (self.repo / 'arith-script.sh').write_text('echo $((1 | 2))\n')
         unsafe_cases = (
             ('long-rcfile', ['bash', '--rcfile', '/dev/null', '-c', 'exit 7 | cat']),
             ('long-init-file', ['bash', '--init-file', '/dev/null', '-c', 'exit 7 | cat']),
@@ -1056,21 +1057,15 @@ class MergeGateTests(unittest.TestCase):
                 out = self.root / ('guard-unsafe-' + label)
                 refused = self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertNotEqual(refused.returncode, 0)
-                self.assertIn('pipefail', refused.stderr)
+                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+                    self.assertIn(term, refused.stderr)
                 self.assertFalse(out.exists())
         safe_cases = (
-            ('case-branch', ['bash', '-c', 'case x in a|b) echo ok;; esac'], 0),
-            ('case-script', ['bash', 'case-script.sh', 'a'], 0),
-            ('arithmetic-expansion', ['bash', '-c', 'echo $((1 | 2))'], 0),
-            ('arithmetic-command', ['bash', '-c', '(( 1 | 2 )); echo ok'], 0),
-            ('arithmetic-script', ['bash', 'arith-script.sh'], 0),
-            ('regex-alternation', ['bash', '-c', '[[ abc =~ a|b ]]'], 0),
-            ('brace-group-set', ['bash', '-c', '{ set -o pipefail; }; exit 7 | cat'], 7),
-            ('if-true-set', ['bash', '-c', 'if true; then set -o pipefail; fi; exit 7 | cat'], 7),
-            ('c-option-pipefail', ['bash', '-c', '-o', 'pipefail', 'exit 7 | cat'], 7),
-            ('nested-bash-pipefail', ['bash', '-c', 'bash -o pipefail -c "exit 7 | cat"'], 7),
-            ('eval-set-pipefail', ['bash', '-c', 'eval "set -o pipefail; exit 7 | cat"'], 7),
-            ('dot-source-set', ['bash', '-c', '. ./safe-sourced.sh'], 7),
+            ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
+            ('explicit-o', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
+            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
+            ('quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b\\n"'], 0),
+            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
         )
         for label, argv, expected in safe_cases:
             with self.subTest(case=label):
@@ -1361,9 +1356,9 @@ class MergeGateTests(unittest.TestCase):
         self.assertIn('v1 keeps the old flow', gate.stderr)
 
 
-    # STD-1/STD-2/SPEC-1/SPEC-4/STD-4/STD-5: pipefail guard closes wrapper/eval/stdin/array/expansion
-    # bypasses, accepts command/builtin set and heredoc data and compound effective pipefail.
-    def test_pipeline_guard_closes_wrappers_eval_stdin_and_accepts_valid_compound_pipefail(self):
+    # STD-1/STD-2/SPEC-1/SPEC-4/STD-4/STD-5: Plan B guard rejects wrapper/eval/stdin/array/expansion
+    # shapes fail-closed and accepts only direct argv or bash -o pipefail -c simple command/pipeline.
+    def test_pipeline_guard_rejects_wrappers_eval_and_stdin_bypasses(self):
         (self.repo / 'sourced.sh').write_text('exit 7 | cat\n')
         unsafe = (
             ('array-assign', ['bash', '-c', 'arr=(x); exit 7 | cat'], None),
@@ -1388,16 +1383,15 @@ class MergeGateTests(unittest.TestCase):
                 refused = self.cli_stdin(stdin, 'run', '--version', '2', '--out', out, '--', *argv) if stdin else \
                     self.cli('run', '--version', '2', '--out', out, '--', *argv)
                 self.assertNotEqual(refused.returncode, 0)
-                self.assertIn('pipefail', refused.stderr)
+                for term in ('pipefail', 'direct argv', 'bash -o pipefail -c'):
+                    self.assertIn(term, refused.stderr)
                 self.assertFalse(out.exists())
         safe = (
-            ('command-set', ['bash', '-c', 'command set -o pipefail; exit 7 | cat'], 7),
-            ('builtin-set', ['bash', '-c', 'builtin set -o pipefail; exit 7 | cat'], 7),
-            ('heredoc-data', ['bash', '-c', 'cat <<EOF\nfoo | bar\nEOF'], 0),
-            ('quoted-heredoc-literal', ['bash', '-c', "cat <<'EOF'\n$(exit 7 | cat)\nEOF"], 0),
-            ('if-else-set', ['bash', '-c', 'if [ -f app.txt ]; then set -o pipefail; else set -o pipefail; fi; exit 7 | cat'], 7),
-            ('case-set', ['bash', '-c', 'case x in x) set -o pipefail;; esac; exit 7 | cat'], 7),
-            ('for-set', ['bash', '-c', 'for i in a; do set -o pipefail; done; exit 7 | cat'], 7),
+            ('direct-argv', [sys.executable, '-c', 'print("fixture okay")'], 0),
+            ('explicit-o', ['bash', '-o', 'pipefail', '-c', 'exit 7 | cat'], 7),
+            ('false-true', ['bash', '-o', 'pipefail', '-c', 'false | true'], 1),
+            ('quoted-pipe', ['bash', '-o', 'pipefail', '-c', 'printf "a|b\\n"'], 0),
+            ('simple-command', ['bash', '-o', 'pipefail', '-c', 'printf "ok\\n"'], 0),
         )
         for label, argv, expected in safe:
             with self.subTest(case=label):
@@ -1434,9 +1428,6 @@ class MergeGateTests(unittest.TestCase):
                     capture_output=True, text=True)
                 self.assertNotEqual(checked.returncode, 0)
                 self.assertIn('pipefail', checked.stderr)
-        # STD-4: one live _shell_parse definition remains in the module.
-        source = (self.script).read_text()
-        self.assertEqual(source.count('\ndef _shell_parse('), 1)
 
     # SPEC-2/SPEC-5: future ended_at cannot bypass the host mutex; overlap is order-independent;
     # closing requires --ended-at and future ends are refused.
