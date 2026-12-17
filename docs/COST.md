@@ -47,6 +47,7 @@ python3 scripts/cost_rollup.py --root ~/.zcode --session sess_<uuid> --map /evid
 ## 限制
 
 - 记录布局未经 ZCode 公开文档确认，按 3.8.1 实测；宿主改字段名时表现为 `unknown_fields` 变多或 `other_record_types` 出现新类型，而不是报错。
+- 只有写入 model-io 文件或子会话 transcript 的请求才被汇总。宿主日志里出现过的辅助请求（2026-12-17 在 devbox 见到 `project_memory_extract`）不在这些文件里，它们的用量未知，所以合计是实际用量的下界。
 - 宿主会删除已结束会话的 model-io 文件（2026-12-17 在 devbox 实测，一个已结束会话的文件在约十五分钟内消失，宿主日志未写明原因）；记录不在磁盘上时只能报缺口，用完应及时聚合或另行留存。
 - 同一主机的台账与 rollout 才能按时刻对齐；跨主机合并需分别运行并各自给 `--host`。
 - 本命令不在 `scripts/install.py` 的分发白名单里，只在源仓库可用。
