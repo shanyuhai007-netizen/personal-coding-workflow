@@ -663,6 +663,230 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertIn('not named as the component', refused.stderr)
         self.assertIn('tdd 必需来源缺失', self.cli('next', self.record).stdout)
 
+    def test_component_source_must_be_the_components_own_skill_document(self):
+        # PR #15 M3: a SKILL.md stands for a component only when its directory carries the component's
+        # name, and a document published with this tool is refused by content under any name.
+        outside = self.root / 'outside'
+        for folder in ('foo', 'tdd'):
+            (outside / folder).mkdir(parents=True)
+        (outside / 'foo' / 'SKILL.md').write_text('Synthetic unrelated skill source.\n')
+        as_skill, as_flat = outside / 'tdd' / 'SKILL.md', outside / 'tdd.md'
+        shutil.copyfile(ROOT / 'README.md', as_skill)
+        shutil.copyfile(ROOT / 'docs' / 'SPEC.md', as_flat)
+        cases = (('another directory', outside / 'foo' / 'SKILL.md', 'another directory'),
+                 ('another component', self.root / 'code-review' / 'SKILL.md', 'another directory'),
+                 ('README as SKILL.md', as_skill, 'workflow document'),
+                 ('SPEC as a flat file', as_flat, 'workflow document'))
+        for label, value, reason in cases:
+            facts = self.facts_path()
+            source = json.loads(facts.read_text())
+            source['component_sources']['tdd'] = str(value)
+            facts.write_text(json.dumps(source))
+            refused = self.cli('plan', '--facts', facts, '--record', self.root / (label + '.json'))
+            self.assertEqual(refused.returncode, 2, label)
+            self.assertIn(reason, refused.stderr)
+            self.assertFalse((self.root / (label + '.json')).exists())
+            blocked = self.doctor(facts)
+            self.assertEqual(blocked.returncode, 2, label + ': ' + blocked.stdout)
+            self.assertIn('tdd required not_component', blocked.stdout)
+        # Every document published with the tool is refused by content: top level, docs/ and below.
+        for original in (ROOT / 'CHANGELOG.md', ROOT / 'docs' / 'BENCHMARK.md',
+                         ROOT / 'docs' / 'COMPATIBILITY.md', ROOT / 'PROJECT.template.md',
+                         ROOT / 'RELEASE.template.md', ROOT / 'TASK.template.md', ROOT / 'AGENTS.md',
+                         ROOT / 'GLOSSARY.md', next((ROOT / 'docs' / 'adr').glob('*.md')),
+                         next((ROOT / 'docs' / 'agents').glob('*.md'))):
+            shutil.copyfile(original, as_skill)
+            facts = self.facts_path()
+            source = json.loads(facts.read_text())
+            source['component_sources']['tdd'] = str(as_skill)
+            facts.write_text(json.dumps(source))
+            refused = self.cli('plan', '--facts', facts, '--record', self.root / 'published.json')
+            self.assertEqual(refused.returncode, 2, original.name)
+            self.assertIn('workflow document', refused.stderr)
+        self.assertFalse((self.root / 'published.json').exists())
+        # A record that already holds such a registration cannot use it either: no event, no receipt.
+        self.assertEqual(self.plan().returncode, 0)
+        other = self.root / 'code-review' / 'SKILL.md'
+        state = self.state()
+        state['component_sources']['tdd'] = str(other)
+        self.record.write_text(json.dumps(state))
+        refused = self.cli('component-event', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                           '--mode', 'read', '--status', 'success', '--source', other, '--proof', self.proof)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('another directory', refused.stderr)
+        refused = self.cli('stage-receipt', self.record, '--stage', 'implement', '--obligation', 'tdd', '--mode',
+                           'read', '--verification', 'pass', '--adaptation', 'pc-0.3', '--source', other,
+                           '--artifact', self.proof, '--out', self.root / 'implement-1.json')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('another directory', refused.stderr)
+        self.assertFalse((self.root / 'implement-1.json').exists())
+        self.assertIn('tdd 必需来源缺失', self.cli('next', self.record).stdout)
+        # Positive: the canonical <skills-dir>/<name>/SKILL.md plans, passes doctor and carries an event
+        # (test_registered_component_sources_must_be_component_documents); so does a flat <name>.md.
+        flat = self.root / 'tdd.md'
+        flat.write_text('Synthetic tdd source, flat.\n')
+        facts = self.facts_path()
+        source = json.loads(facts.read_text())
+        source['component_sources']['tdd'] = str(flat)
+        facts.write_text(json.dumps(source))
+        flat_record = self.root / 'flat.json'
+        planned = self.cli('plan', '--facts', facts, '--record', flat_record)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertEqual(self.doctor(facts).returncode, 0)
+        self.assertIn('tdd required available', self.doctor(facts).stdout)
+        event = self.cli('component-event', flat_record, '--stage', 'implement', '--obligation', 'tdd',
+                         '--mode', 'read', '--status', 'success', '--source', flat, '--proof', self.proof)
+        self.assertEqual(event.returncode, 0, event.stderr)
+        # A running copy that carries only scripts/ has no published documents to compare with: the
+        # name rule still refuses a workflow document and the canonical source still plans.
+        self.tool_copy('scripts-only')
+        facts = self.facts_path()
+        source = json.loads(facts.read_text())
+        source['component_sources']['tdd'] = str(ROOT / 'WORKFLOW.md')
+        facts.write_text(json.dumps(source))
+        named = self.cli('plan', '--facts', facts, '--record', self.root / 'named.json')
+        self.assertEqual(named.returncode, 2)
+        self.assertIn('workflow document', named.stderr)
+        copied = self.cli('plan', '--facts', self.facts_path(), '--record', self.root / 'copy.json')
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+
+    def test_released_rules_record_keeps_its_registration_in_every_command(self):
+        # Item 140 ruling of 2026-12-18: the registration rule constrains records of the current rules
+        # only. A record of the released rules keeps the registration it was written with in doctor,
+        # new events and new receipts as well as in verification, so no command contradicts another.
+        self.legacy_record()
+        source = self.root / 'skills' / 'code-review' / 'SKILL.md'
+        state = self.state()
+        state['component_sources']['tdd'] = str(source)
+        self.record.write_text(json.dumps(state))
+        seen = self.cli('next', self.record)
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        self.assertNotIn('tdd 必需来源缺失', seen.stdout)
+        report = json.loads(self.cli('doctor', '--record', self.record, '--skills-dir', self.root / 'skills',
+                                     '--cache-dir', self.root / 'cache', '--json').stdout)
+        self.assertEqual((report['components']['tdd']['status'], report['blocked']), ('available', []))
+        event = self.cli('component-event', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                         '--mode', 'read', '--status', 'success', '--source', source, '--proof', self.proof)
+        self.assertEqual(event.returncode, 0, event.stderr)
+        out = self.root / 'implement-1.json'
+        receipt = self.cli('stage-receipt', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                           '--mode', 'read', '--verification', 'pass', '--adaptation', 'pc-0.3',
+                           '--source', source, '--event', event.stdout.strip(), '--artifact', self.proof,
+                           '--input', self.repo / 'app.txt', '--out', out)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        done = self.complete('implement', out)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.stage('implement')['status'], 'passed')
+
+    def test_rule_source_obligations_are_checked_before_any_stage_is_selected(self):
+        scripts = self.tool_copy('rules')
+        rules = json.loads((scripts / 'workflow_rules.json').read_text())
+        gated = next(rule for rule in rules['stages'] if rule['id'] == 'interaction-verify')
+        gated['obligations'] = []
+        (scripts / 'workflow_rules.json').write_text(json.dumps(rules, ensure_ascii=False, indent=2) + '\n')
+        facts = self.facts_path()
+        # The fixture facts do not select this stage, and a question selects none: plan and doctor
+        # still refuse the rule source, which other records are planned from.
+        for intent in ('implement', 'question'):
+            value = json.loads(facts.read_text())
+            value['facts']['intent']['value'] = intent
+            facts.write_text(json.dumps(value))
+            refused = self.cli('plan', '--facts', facts, '--record', self.root / (intent + '.json'))
+            self.assertEqual(refused.returncode, 2, intent)
+            self.assertIn('obligations', refused.stderr)
+            self.assertIn('interaction-verify', refused.stderr)
+            blocked = self.cli('doctor', '--facts', facts, '--skills-dir', self.root,
+                               '--cache-dir', self.root / 'cache')
+            self.assertEqual(blocked.returncode, 2, intent)
+            self.assertIn('obligations', blocked.stderr)
+            self.assertFalse((self.root / (intent + '.json')).exists())
+        # A rule that declares no obligations takes the mapping derived from its components.
+        del gated['obligations']
+        (scripts / 'workflow_rules.json').write_text(json.dumps(rules, ensure_ascii=False, indent=2) + '\n')
+        planned = self.cli('plan', '--facts', self.facts_path(), '--record', self.record)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertEqual(self.stage('implement')['obligations'], [
+            {'id': 'tdd', 'type': 'component', 'required': True, 'source': 'component_sources.tdd'}])
+
+    def test_v1_ledger_refuses_a_check_result_shaped_as_v2(self):
+        # Both ledger versions read a check through the one verifier: a result carrying v2 fields is
+        # never taken for an ordinary v1 command record, whose reading would ignore those fields.
+        self.assertEqual(self.plan().returncode, 0)
+        result = self.run_check('check-plain')
+        forged = self.root / 'forged'
+        forged.mkdir()
+        shutil.copyfile(result.parent / 'output.log', forged / 'output.log')
+        value = json.loads(result.read_text())
+        value['steps'] = []
+        (forged / 'result.json').write_text(json.dumps(value))
+        out = self.root / 'preflight-1.json'
+        created = self.receipt('preflight', out, '--input', self.repo / 'app.txt',
+                               '--check', forged / 'result.json')
+        self.assertEqual(created.returncode, 0, created.stderr)
+        refused = self.complete('preflight', out)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('v2-shaped', refused.stderr)
+
+    def test_receipt_refile_verifies_new_checks_and_keeps_a_gated_stage_completable(self):
+        self.assertEqual(self.plan().returncode, 0)
+        plain = self.run_check('check-plain')
+        out = self.root / 'preflight-1.json'
+        created = self.receipt('preflight', out, '--input', self.repo / 'app.txt', '--check', plain)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        refile = ['receipt-refile', self.record, '--receipt', out, '--stage', 'preflight',
+                  '--reason', 'same inputs']
+        refiled_path = self.root / 'refiled.json'
+        # A new --check is verified on the current tree even when no input changed.
+        forged = self.root / 'forged'
+        forged.mkdir()
+        shutil.copyfile(plain.parent / 'output.log', forged / 'output.log')
+        value = json.loads(plain.read_text())
+        value['tree_before'] = '0' * 40
+        (forged / 'result.json').write_text(json.dumps(value))
+        refused = self.cli(*refile, '--check', forged / 'result.json', '--out', refiled_path)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('must pass on the current tree', refused.stderr)
+        self.assertFalse(refiled_path.exists())
+        # The verify stage binds the full tree: its receipts, which need a check, are never refiled.
+        verify = self.root / 'verify-1.json'
+        created = self.receipt('verify', verify, '--input', self.repo / 'app.txt', '--check', plain)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        refused = self.cli('receipt-refile', self.record, '--receipt', verify, '--stage', 'verify',
+                           '--reason', 'same inputs', '--out', self.root / 'verify-refiled.json')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('Only file-bound receipts can be refiled', refused.stderr)
+        # A refiled receipt must stay one stage-complete can verify: a doctor-gated stage keeps its
+        # doctor check, which a refile cannot add.
+        tester = self.root / 'web-gui-tester' / 'SKILL.md'
+        interaction = self.root / 'interaction.json'
+        facts = self.facts_path({'behavior_change': True, 'interaction': True},
+                                ('tdd', 'code-review', 'web-gui-tester'))
+        planned = self.cli('plan', '--facts', facts, '--record', interaction)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        doctor = self.run_check('check-doctor')
+        event = self.cli('component-event', interaction, '--stage', 'interaction-verify',
+                         '--obligation', 'web-gui-tester', '--mode', 'read', '--status', 'success',
+                         '--source', tester, '--proof', self.proof)
+        self.assertEqual(event.returncode, 0, event.stderr)
+        gated = self.root / 'interaction-verify-1.json'
+        created = self.cli('stage-receipt', interaction, '--stage', 'interaction-verify',
+                           '--obligation', 'web-gui-tester', '--mode', 'read', '--verification', 'pass',
+                           '--adaptation', 'pc-0.3', '--source', tester, '--event', event.stdout.strip(),
+                           '--artifact', self.proof, '--input', self.repo / 'app.txt',
+                           '--doctor-check', doctor, '--out', gated)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        refile = ['receipt-refile', interaction, '--receipt', gated, '--stage', 'interaction-verify',
+                  '--reason', 'same inputs']
+        kept_path = self.root / 'gated-refiled.json'
+        accepted = self.cli(*refile, '--out', kept_path)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual([item['role'] for item in json.loads(kept_path.read_text())['checks']], ['doctor'])
+        (doctor.parent / 'result.json').unlink()
+        refused = self.cli(*refile, '--out', self.root / 'gated-refiled-2.json')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('doctor check', refused.stderr)
+        self.assertFalse((self.root / 'gated-refiled-2.json').exists())
+
     def test_doctor_blocks_a_required_component_found_but_not_registered(self):
         skills = self.root / 'skills'
         for component in ('tdd', 'code-review', 'interrogate'):

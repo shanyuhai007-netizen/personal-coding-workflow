@@ -95,10 +95,13 @@ def tool_identity():
 
 
 def workflow_document_hashes():
-    """Hashes of the workflow documents shipped with this tool, under whatever name they are copied."""
+    """Hashes of the Markdown documents published with this tool, under whatever name they are copied.
+
+    They are read next to the running tool, top level and docs/. A copy that carries only scripts/ has
+    none to compare with; there the name and installation rules below are what refuse a source."""
     global _workflow_document_hashes
     if _workflow_document_hashes is None:
-        shipped = [TOOL_ROOT / folder / document for document in WORKFLOW_DOCUMENTS for folder in ('', 'docs')]
+        shipped = sorted(TOOL_ROOT.glob('*.md')) + sorted((TOOL_ROOT / 'docs').rglob('*.md'))
         _workflow_document_hashes = {ev.sha(item) for item in shipped if item.is_file()}
     return _workflow_document_hashes
 
@@ -114,9 +117,14 @@ def component_source_problem(name, value):
                 'load a component')
     if path.resolve().is_relative_to(TOOL_ROOT):
         return 'is inside this workflow installation, whose documents are not a component'
-    # Canonical is <skills-dir>/<name>/SKILL.md, what doctor looks up; a flat file named after the
-    # component is accepted too. Anything else (app.txt, another project's document) is not a component.
-    if path.name not in ('SKILL.md', name + '.md'):
+    # Canonical is <skills-dir>/<name>/SKILL.md, what doctor looks up, so the directory must carry the
+    # component's name: another directory's SKILL.md (code-review/SKILL.md for tdd) is not it. A flat
+    # file named after the component is accepted too. Anything else (app.txt, another project's
+    # document) is not a component.
+    if path.name == 'SKILL.md':
+        if path.parent.name != name:
+            return 'is the SKILL.md of another directory (expected <skills-dir>/' + name + '/SKILL.md)'
+    elif path.name != name + '.md':
         return 'is not named as the component (expected <skills-dir>/' + name + '/SKILL.md)'
     return None
 
@@ -214,28 +222,37 @@ def selected(when, facts):
     return match
 
 
+def stage_rule(rule):
+    """The stage a rule produces, with the obligations mapped from its components."""
+    # Every stage takes the scope of its rule, preflight included: a completed implementation binds
+    # the preflight to its dependencies like any other ticket (item 140 ruling).
+    stage = {k: v for k, v in rule.items() if k not in ('when', 'after', 'optional_components')}
+    optional = [c for c in stage['components'] if c in rule.get('optional_components', [])]
+    stage.update(required_obligations=[c for c in stage['components'] if c not in optional],
+                 optional_obligations=optional[:])
+    # The stage carries the mapping derived from its components. A rule that declares no obligations
+    # takes that mapping; one that declares it must agree with it, so the table never holds two
+    # disagreeing maps.
+    derived = obligations_of(stage)
+    if 'obligations' in rule and rule['obligations'] != derived:
+        raise ValueError('Rule source obligations disagree with the components of stage '
+                         + rule['id'] + '; fix the rule source')
+    stage['obligations'] = derived
+    return stage
+
+
 def compile_stages(facts, rules):
+    # The rule source is checked whole, before any selection: a stage these facts do not select, or
+    # that no intent selects, is still a rule that other records are planned from.
+    checked = [stage_rule(rule) for rule in rules['stages']]
     if facts['intent']['value'] == 'question':
         return []
     stages = []
-    for rule in rules['stages']:
+    for rule, stage in zip(rules['stages'], checked):
         if rule['id'] == 'implement' and facts.get('implementation_complete', {}).get('value', False):
             continue
         if selected(rule['when'], facts):
-            # Every stage takes the scope of its rule, preflight included: a completed implementation
-            # binds the preflight to its dependencies like any other ticket (item 140 ruling).
-            stage = {k: v for k, v in rule.items() if k not in ('when', 'after', 'optional_components')}
-            optional = [c for c in stage['components'] if c in rule.get('optional_components', [])]
-            stage.update(status='pending', receipts=[], attempts=0, goal_refs=['user-goal'],
-                         required_obligations=[c for c in stage['components'] if c not in optional],
-                         optional_obligations=optional[:])
-            # The stage carries the mapping derived from its components; a rule source that also
-            # declares one must agree with it, so the table never holds two disagreeing maps.
-            derived = obligations_of(stage)
-            if 'obligations' in rule and rule['obligations'] != derived:
-                raise ValueError('Rule source obligations disagree with the components of stage '
-                                 + rule['id'] + '; fix the rule source')
-            stage['obligations'] = derived
+            stage.update(status='pending', receipts=[], attempts=0, goal_refs=['user-goal'])
             stages.append(stage)
     set_dependencies(stages, rules)
     return stages
@@ -947,15 +964,7 @@ def verify_receipt(task, stage, receipt_path):
         ev.verify_artifact(receipt_path.parent, check_ref)
         check_path = ev.resolve_file(receipt_path.parent, check_ref['path'])
         tree = ev.code_tree(task['repo'])
-        if is_v2(task):
-            ev.verify_check(check_path, task['repo'], tree, head_value=ev.head(task['repo']),
-                            require_trusted=True)
-        else:
-            check = read(check_path)
-            if check['exit_code'] != 0 or check['tree_before'] != tree or check['tree_after'] != tree:
-                raise ValueError('Failed or stale verification check')
-            if check['output_sha256'] != ev.sha(check_path.parent / 'output.log'):
-                raise ValueError('Check output changed')
+        verified_check(task, check_path, tree)
     if not receipt['artifacts'] and not receipt.get('review'):
         raise ValueError('Verified stage needs output artifacts')
     if receipt['obligation_id'] != 'output':
@@ -1617,7 +1626,10 @@ def receipt(args):
     if args.obligation == 'output' and args.source:
         raise ValueError('output receipts verify execution artifacts and carry no --source; component '
                          'sources belong to the component obligation receipt')
-    problem = component_source_problem(args.obligation, expected) if args.obligation != 'output' and expected else None
+    # The registration rule binds records of the current rules; a record of the released rules keeps
+    # the registration it was written with (item 140 ruling), here as in doctor and verification.
+    problem = (component_source_problem(args.obligation, expected)
+               if args.obligation != 'output' and expected and not released(task) else None)
     if problem:
         raise ValueError('Target component canonical source is not a component source: the registered source '
                          + problem)
@@ -1684,17 +1696,17 @@ def receipt_body(args, task, stage, out, inputs, pinned):
     return 0
 
 
+def verified_check(task, check_path, tree):
+    """A check result read through the one verifier. A v2 record takes the trusted v2 reading; a v1
+    record the ordinary command record reading, which still refuses a result shaped as v2."""
+    return ev.verify_check(check_path, task['repo'], tree,
+                           head_value=ev.head(task['repo']) if is_v2(task) else None,
+                           require_trusted=is_v2(task))
+
+
 def current_check(task, ref, tree):
     """A check result verified on the tree now; raises when it failed, is stale or malformed."""
-    if is_v2(task):
-        return ev.verify_check(ref['path'], task['repo'], tree, head_value=ev.head(task['repo']),
-                               require_trusted=True)
-    result = read(ref['path'])
-    if result['exit_code'] != 0 or result['tree_before'] != tree or result['tree_after'] != tree:
-        raise ValueError('Failed or stale verification check: ' + ref['path'])
-    if ev.sha(Path(ref['path']).parent / 'output.log') != result['output_sha256']:
-        raise ValueError('Check output changed: ' + ref['path'])
-    return result
+    return verified_check(task, ref['path'], tree)
 
 
 def refile(args):
@@ -1715,20 +1727,21 @@ def refile(args):
     files = {str(Path(p).resolve()): ev.sha(p) for p in previous['files']}
     changed = sorted(path for path, value in files.items() if previous['files'][path] != value)
     # New hashes cannot be swapped in on a claim: each changed input needs a passing check that
-    # ran after its last modification, or the stage gets a fresh receipt.
+    # ran after its last modification, or the stage gets a fresh receipt. A new check is verified on
+    # the current tree either way, so nothing unverified enters the receipt.
     checks = [ev.artifact(p) for p in args.check]
+    tree = ev.code_tree(task['repo'])
+    started = None
+    for ref in checks:
+        try:
+            result = current_check(task, ref, tree)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError('Refile checks must pass on the current tree: ' + ref['path']) from exc
+        started = result['started_at'] if started is None else min(started, result['started_at'])
     if changed:
         if not checks:
             raise ValueError('Input equivalence is unproven: changed inputs need --check results that pass '
                              'on the current bytes, or create a fresh receipt')
-        tree = ev.code_tree(task['repo'])
-        started = None
-        for ref in checks:
-            try:
-                result = current_check(task, ref, tree)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise ValueError('Refile checks must pass on the current tree: ' + ref['path']) from exc
-            started = result['started_at'] if started is None else min(started, result['started_at'])
         late = [path for path in changed
                 if not Path(path).is_file() or Path(path).stat().st_mtime > started]
         if late:
@@ -1738,7 +1751,6 @@ def refile(args):
     # A check the source receipt carried proved an earlier tree. It cannot verify the refiled receipt
     # (stage-complete would refuse it as stale), so it is dropped here and named in the refile record;
     # the new --check results and the source checks still passing on the current tree remain.
-    tree = ev.code_tree(task['repo'])
     kept, dropped = [], []
     for ref in source.get('checks', []):
         try:
@@ -1748,6 +1760,11 @@ def refile(args):
         else:
             kept.append(ref)
     data['checks'] = kept + checks
+    # The refiled receipt must stay one stage-complete can verify, and a refile cannot add a check
+    # role: a doctor-gated stage keeps its doctor check.
+    if stage.get('doctor_check') and not any(item.get('role') == 'doctor' for item in kept):
+        raise ValueError('Doctor-gated interaction verification needs a captured doctor check, which a '
+                         'refile cannot add; create a fresh receipt with --doctor-check')
     identity_value = {'files': files}
     for key in ('base', 'tools', 'rules'):
         if key in previous:
@@ -1879,7 +1896,8 @@ def component_event(args):
             raise ValueError('Manual events can record read or reuse; native requires host observation')
         source = Path(args.source).resolve()
         expected = task.get('component_sources', {}).get(args.obligation)
-        problem = component_source_problem(args.obligation, expected) if expected else None
+        problem = (component_source_problem(args.obligation, expected)
+                   if expected and not released(task) else None)
         if problem:
             raise ValueError('Registered component source ' + problem)
         if not expected or source != Path(expected).resolve():

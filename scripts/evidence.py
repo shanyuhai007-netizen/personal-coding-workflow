@@ -822,7 +822,10 @@ def doctor(args):
         # A registered source that cannot stand for a component (a workflow document, a copy of
         # one, an arbitrary file) is never used, even when its path exists; a canonical copy that
         # is not registered is reported, so the ledger commands that need the registration agree.
-        problem = workflow.component_source_problem(name, registered) if registered else None
+        # The rule binds records of the current rules only: one of the released rules keeps the
+        # registration it was written with (item 140 ruling), as the ledger commands do.
+        legacy = bool(args.record) and workflow.released(task)
+        problem = workflow.component_source_problem(name, registered) if registered and not legacy else None
         usable = bool(registered) and not problem and Path(registered).expanduser().is_file()
         found = next((candidate for candidate in ([Path(registered).expanduser()] if usable else [])
                       + canonical if candidate.is_file()), None)

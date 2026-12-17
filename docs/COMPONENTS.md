@@ -28,7 +28,7 @@
 
 ## 来源登记
 
-`component_sources.<name>` 只接受组件文档：规范形 `<skills-dir>/<name>/SKILL.md`（doctor 的查找规则），或与组件同名的平铺文件 `<name>.md`。本工作流自身文档（WORKFLOW、ROUTING、EXECUTION 等）及其改名副本、工具安装目录内的文件、其他文件名（如项目的 `app.txt`）在 plan 登记与修订、doctor、component-event、stage-receipt 和回执核验中一律拒绝——读这些文件不等于加载组件；回执核验中的这条规则只约束当前规则的记录，已发布规则版本的旧台账按其写入时的语义核验。来源存在不表示宿主有原生调用能力。
+`component_sources.<name>` 只接受组件文档：规范形 `<skills-dir>/<name>/SKILL.md`（doctor 的查找规则），且 `SKILL.md` 所在目录必须与组件同名——别的目录的 `SKILL.md`（如 `other/foo/SKILL.md`）和别的组件的 `SKILL.md`（如把 `code-review/SKILL.md` 登记为 `tdd`）都不算；或与组件同名的平铺文件 `<name>.md`。本工具发布的全部 Markdown 文档（根目录与 `docs/` 下，如 README、CHANGELOG、SPEC、各模板）及其改名副本按内容 hash 拒绝，工作流入口文档（WORKFLOW、ROUTING、EXECUTION 等）另按文件名拒绝；工具安装目录内的文件、其他文件名（如项目的 `app.txt`）同样拒绝。这些在 plan 登记与修订、doctor、component-event、stage-receipt 和回执核验中口径一致——读这些文件不等于加载组件。按内容比对的是与运行中工具同目录的发布文档；只带 `scripts/` 的运行副本没有这些文档可比，只剩文件名与安装目录两条规则。这条规则只约束当前规则的记录：已发布规则版本的旧台账在 doctor、component-event、stage-receipt 与回执核验中一律沿用其写入时的登记。来源存在不表示宿主有原生调用能力。
 
 ## 设计参考致谢
 
