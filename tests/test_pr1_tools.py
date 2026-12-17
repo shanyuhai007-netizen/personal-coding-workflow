@@ -1,6 +1,7 @@
 """PR-1 (item 140): dependency binding, obligation mapping, CLI/doc alignment, receipt provenance,
 the lightweight criteria and the read-only capability pre-check. Synthetic repositories only."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,10 @@ class Pr1ToolTests(unittest.TestCase):
         out = self.root / name
         self.assertEqual(self.cli('run', '--out', out, '--', sys.executable, '-c', code).returncode, 0)
         return out / 'result.json'
+
+    def light_declares(self):
+        return [item for name in ('no-formal-decision', 'no-nontrivial-design', 'no-risk-trigger',
+                                  'single-work-unit') for item in ('--declare', name)]
 
     # ③ CLI alignment
     def test_stage_complete_accepts_matching_adaptation_and_rejects_mismatch(self):
@@ -356,6 +361,40 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertEqual(wrong.returncode, 2)
         self.assertIn('canonical source', wrong.stderr)
 
+    def test_canonical_component_receipt_passes_and_forged_output_receipt_fails_verification(self):
+        self.assertEqual(self.plan().returncode, 0)
+        source = self.root / 'tdd' / 'SKILL.md'
+        # Positive example: the component receipt carries exactly the registered canonical source.
+        event = self.cli('component-event', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                         '--mode', 'read', '--status', 'success', '--source', source, '--proof', self.proof)
+        self.assertEqual(event.returncode, 0, event.stderr)
+        component = self.cli('stage-receipt', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                             '--mode', 'read', '--verification', 'pass', '--adaptation', 'pc-0.3',
+                             '--source', source, '--artifact', self.proof, '--input', self.repo / 'app.txt',
+                             '--out', self.root / 'implement-1.json')
+        self.assertEqual(component.returncode, 0, component.stderr)
+        # Reverse direction: a workflow document added to an output receipt after creation is refused
+        # when the receipt is verified, on first use and again on a stage that had already passed.
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        # The forged reference is a genuine artifact of the real file, so only the provenance rule
+        # (not the generic evidence hash check) can refuse it.
+        forged = {**json.loads(out.read_text()),
+                  'sources': [{'path': str(ROOT / 'WORKFLOW.md'),
+                               'sha256': hashlib.sha256((ROOT / 'WORKFLOW.md').read_bytes()).hexdigest()}]}
+        forged_path = self.root / 'forged-1.json'
+        forged_path.write_text(json.dumps(forged))
+        refused = self.complete('preflight', forged_path)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('carry no component sources', refused.stderr)
+        self.assertNotEqual(self.stage('preflight')['status'], 'passed')
+        self.assertEqual(self.complete('preflight', out).returncode, 0)
+        out.write_text(json.dumps(forged))
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        stage = self.stage('preflight')
+        self.assertEqual(stage['status'], 'needs_verification')
+        self.assertIn('carry no component sources', ' '.join(stage['invalidated_reason']))
+
     def test_record_bound_to_legacy_rules_reads_without_migration_but_is_not_revised(self):
         self.assertEqual(self.plan().returncode, 0)
         task = self.state()
@@ -401,6 +440,43 @@ class Pr1ToolTests(unittest.TestCase):
         failed = judge('failed', '--check', self.root / 'check-light-3' / 'result.json', *declares)
         self.assertEqual(failed.returncode, 2)
         self.assertIn('Failed or stale', failed.stderr)
+
+    def test_lightweight_check_rejects_a_check_that_ran_on_an_earlier_tree(self):
+        (self.repo / 'app.txt').write_text('fixture fixed\n')
+        early = self.run_check('check-light-early')
+        # Still a single file, but the tree moved after the check: it proves nothing about the current bytes.
+        (self.repo / 'app.txt').write_text('fixture fixed twice\n')
+        base = ['lightweight-check', '--repo', self.repo, '--base', 'HEAD']
+        stale = self.cli(*base, '--out', self.root / 'stale.json', '--check', early, *self.light_declares())
+        self.assertEqual(stale.returncode, 2)
+        self.assertIn('Failed or stale', stale.stderr)
+        self.assertFalse((self.root / 'stale.json').exists())
+        fresh = self.cli(*base, '--out', self.root / 'fresh.json', '--check', self.run_check('check-light-fresh'),
+                         *self.light_declares())
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertEqual(json.loads((self.root / 'fresh.json').read_text())['files'], ['app.txt'])
+
+    def test_lightweight_record_or_missing_plan_cannot_drive_the_ledger(self):
+        (self.repo / 'app.txt').write_text('fixture fixed\n')
+        light = self.root / 'lightweight-1.json'
+        eligible = self.cli('lightweight-check', '--repo', self.repo, '--base', 'HEAD', '--out', light,
+                            '--check', self.run_check('check-light'), *self.light_declares())
+        self.assertEqual(eligible.returncode, 0, eligible.stderr)
+        self.assertEqual(json.loads(light.read_text())['status'], 'lightweight_eligible')
+        # Self-declared eligibility is a judgement, not a plan: no ledger command, the merge gate
+        # included, reads it, and a missing plan is refused the same way.
+        commands = [['next', light], ['finish', light], ['merge-gate', light],
+                    ['stage-complete', light, '--stage', 'preflight', '--receipt', light,
+                     '--cost', self.cost]]
+        for command in commands:
+            refused = self.cli(*command)
+            self.assertEqual(refused.returncode, 2, ' '.join(map(str, command)))
+            self.assertIn('Unsupported or changed rules', refused.stderr)
+        self.assertEqual(self.cli('finish', self.root / 'no-plan.json').returncode, 2)
+        self.assertEqual(self.cli('merge-gate', self.root / 'no-plan.json').returncode, 2)
+        # Positive example: a planned record is what these commands read.
+        self.assertEqual(self.plan().returncode, 0)
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
 
 
 if __name__ == '__main__':
