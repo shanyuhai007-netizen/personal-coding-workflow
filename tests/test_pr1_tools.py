@@ -19,7 +19,58 @@ SCRIPT = SCRIPTS / 'evidence.py'
 LEGACY_RULES_HASH = 'a0f9a2f40e4db15ae2e4cefea5b75dd6da98f19901123d6d2d2bc2ee026c88ad'
 COST = {'basis': 'synthetic fixture measurement',
         'last_request': {'tokens': 200, 'basis': 'synthetic last request'}}
-DOCS = ('WORKFLOW.md', 'ROUTING.md', 'ADAPTERS.md', 'docs/TOOLS.md', 'docs/EXECUTION.md', 'docs/ZCODE.md')
+DOCS = ('WORKFLOW.md', 'ROUTING.md', 'ADAPTERS.md', 'README.md', 'docs/TOOLS.md', 'docs/EXECUTION.md',
+        'docs/ZCODE.md', 'docs/COMPONENTS.md', 'docs/CONTEXT.md', 'docs/VISUAL.md', 'docs/SPEC.md',
+        'docs/BENCHMARK.md', 'docs/COMPATIBILITY.md')
+# Output of the released 0.7.2 tool (base 358c1de) on this fixture: its plan and a preflight it passed
+# with an output receipt. Captured verbatim; @ROOT@ marks the paths of the fixture directory.
+BASE_RECORD = (
+    '{"schema":1,"task_id":"fixture-task","repo":"@ROOT@/repo","goal":"Exercise public contract",'
+    '"facts":{"intent":{"value":"implement","evidence":"synthetic user request"},'
+    '"behavior_change":{"value":true,"evidence":"synthetic fixture contract"}},'
+    '"stages":[{"id":"preflight","goal":"核对目标、授权、当前树和旧产物","components":[],'
+    '"done_when":"目标、边界、完成条件及可复用产物已核验","status":"passed",'
+    '"receipts":["@ROOT@/preflight-1.json"],"attempts":0,"goal_refs":["user-goal"],'
+    '"required_obligations":[],"optional_obligations":[],"depends_on":[],'
+    '"completions":[{"at":1797531421.1296313}],"costs":[{"at":1797531421.1296334,'
+    '"basis":"synthetic fixture measurement","last_request":{"tokens":200,'
+    '"basis":"synthetic last request"}}]},{"id":"implement","goal":"按独立行为契约实现切片",'
+    '"components":["tdd"],'
+    '"done_when":"公共边界逐切片red→green；已有实现可核验复用；首版最小可收口快照已落盘'
+    '（报告骨架、已有证据指针、未验项声明）","status":"pending","receipts":[],"attempts":0,'
+    '"goal_refs":["user-goal"],"required_obligations":["tdd"],"optional_obligations":[],'
+    '"depends_on":["preflight"]},{"id":"verify","goal":"驱动实际产物并验证完成条件",'
+    '"components":["interrogate"],"scope":"tree",'
+    '"done_when":"适用成功/失败/交互/恢复路径有实际观察","status":"pending","receipts":[],'
+    '"attempts":0,"goal_refs":["user-goal"],"required_obligations":[],'
+    '"optional_obligations":["interrogate"],"depends_on":["implement","preflight"]},'
+    '{"id":"close","goal":"封存证据并核对本地收口","components":[],"scope":"tree",'
+    '"done_when":"必需阶段和条件齐备，未覆盖项及外部授权单列","status":"pending","receipts":[],'
+    '"attempts":0,"goal_refs":["user-goal"],"required_obligations":[],"optional_obligations":[],'
+    '"depends_on":["implement","preflight","verify"]}],"status":"IN_PROGRESS","revisions":[{"reason":"initial",'
+    '"goal":"Exercise public contract","facts":{"intent":{"value":"implement",'
+    '"evidence":"synthetic user request"},"behavior_change":{"value":true,'
+    '"evidence":"synthetic fixture contract"}},"conditions":[{"id":"local","locator":"line 1",'
+    '"requirement":"Local fixture behavior must be checked.","target":"local fixture",'
+    '"source":{"path":"@ROOT@/acceptance.md",'
+    '"sha256":"000b643d68cb281aace2a2c554403937c3ad5cb51a5329d030c4cdba8ea5cd35"}}],'
+    '"at":1797531420.9048014}],"max_attempts":3,"events":[],"external_actions":{},'
+    '"component_sources":{"tdd":"@ROOT@/skills/tdd/SKILL.md",'
+    '"code-review":"@ROOT@/skills/code-review/SKILL.md"},'
+    '"rules_hash":"' + LEGACY_RULES_HASH + '","host":{"status":"not_observed"},'
+    '"conditions":[{"id":"local","locator":"line 1",'
+    '"requirement":"Local fixture behavior must be checked.","target":"local fixture",'
+    '"source":{"path":"@ROOT@/acceptance.md",'
+    '"sha256":"000b643d68cb281aace2a2c554403937c3ad5cb51a5329d030c4cdba8ea5cd35"}}],'
+    '"record_path":"@ROOT@/task.json"}')
+BASE_RECEIPT = (
+    '{"task_id":"fixture-task","stage_id":"preflight","obligation_id":"output","mode":"read",'
+    '"verification":"pass","adaptation":"pc-0.3","input_identity":{"files":{'
+    '"@ROOT@/repo/app.txt":"e80b71cd14d3cbd65f4173abcbfcf01a545dbca32a72d575108b553a648cc96f"}},'
+    '"sources":[],"checks":[],"observed_event_ref":null,"artifacts":[{"path":"@ROOT@/proof.md",'
+    '"sha256":"c066d63918cb5e427b615179c7b47c3fe97e4ae754cddc84e5272955c22ea374"}],"independent":false,'
+    '"reviewer_id":"","at":1797531421.0136607,'
+    '"attestation":"caller-declared; source/event hashes do not prove method quality"}')
 
 
 def subparsers():
@@ -111,6 +162,13 @@ class Pr1ToolTests(unittest.TestCase):
         return [item for name in ('no-formal-decision', 'no-nontrivial-design', 'no-risk-trigger',
                                   'single-work-unit') for item in ('--declare', name)]
 
+    def tool_copy(self, name):
+        """A second copy of the tool at another path; later commands run that copy."""
+        scripts = self.root / name / 'scripts'
+        shutil.copytree(SCRIPTS, scripts, ignore=shutil.ignore_patterns('__pycache__'))
+        self.script = scripts / 'evidence.py'
+        return scripts
+
     # ③ CLI alignment
     def test_stage_complete_accepts_matching_adaptation_and_rejects_mismatch(self):
         self.assertEqual(self.plan().returncode, 0)
@@ -197,6 +255,13 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertIn('interrogate optional unavailable', blocked.stdout)
         (skills / 'tdd').mkdir()
         (skills / 'tdd' / 'SKILL.md').write_text('Synthetic tdd source.\n')
+        # A canonical copy that is not registered does not clear the block; the hint names the fix.
+        unregistered = self.cli('doctor', '--facts', facts, '--skills-dir', skills, '--cache-dir', cache)
+        self.assertEqual(unregistered.returncode, 2)
+        self.assertIn('tdd required unregistered', unregistered.stdout)
+        self.assertIn('register', unregistered.stdout)
+        value['component_sources']['tdd'] = str(skills / 'tdd' / 'SKILL.md')
+        facts.write_text(json.dumps(value))
         first = self.cli('doctor', '--facts', facts, '--skills-dir', skills, '--cache-dir', cache)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertIn('interrogate optional unavailable', first.stdout)
@@ -487,6 +552,319 @@ class Pr1ToolTests(unittest.TestCase):
         # Positive example: a planned record is what these commands read.
         self.assertEqual(self.plan().returncode, 0)
         self.assertEqual(self.cli('next', self.record).returncode, 0)
+
+    # PR-1 review round 1
+    def doctor(self, facts, skills=None, *extra):
+        skills = self.root if skills is None else skills
+        return self.cli('doctor', '--facts', facts, '--skills-dir', skills,
+                        '--cache-dir', self.root / 'cache', *extra)
+
+    def test_doctor_leaves_no_files_behind_in_an_installed_copy(self):
+        home = self.root / 'home'
+        env = dict(os.environ, HOME=str(home))
+
+        def install(*extra):
+            return subprocess.run([sys.executable, str(SCRIPTS / 'install.py'), '--target', 'zcode', *extra],
+                                  cwd=self.repo, capture_output=True, text=True, env=env, check=False)
+
+        self.assertEqual(install().returncode, 0)
+        installed = home / '.zcode' / 'skills' / 'personal-coding'
+        listing = lambda: sorted(str(path.relative_to(installed)) for path in installed.rglob('*'))
+        before = listing()
+        result = subprocess.run([sys.executable, str(installed / 'scripts' / 'evidence.py'), 'doctor',
+                                 '--facts', str(self.facts_path()), '--skills-dir', str(self.root),
+                                 '--cache-dir', str(self.root / 'cache')],
+                                cwd=self.repo, capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('tdd required available', result.stdout)
+        self.assertEqual(listing(), before)
+        checked = install('--check')
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+
+    def test_tool_identity_binds_the_running_tool_not_only_the_recorded_paths(self):
+        original = self.script
+        self.tool_copy('tool-a')
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        self.assertEqual(self.complete('preflight', out).returncode, 0)
+        # An unmodified copy at another path is the same tool by content: the preflight holds.
+        self.tool_copy('tool-b')
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+        # A copy whose module differs is another tool: the recorded paths are unchanged, so only the
+        # running tool's own hashes can show that the old preflight cannot verify with it.
+        changed = self.tool_copy('tool-c')
+        with (changed / 'workflow.py').open('a') as handle:
+            handle.write('\n# another build of the tool\n')
+        seen = self.cli('next', self.record, '--json')
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        self.assertEqual(json.loads(seen.stdout)['id'], 'preflight')
+        stage = self.stage('preflight')
+        self.assertEqual(stage['status'], 'needs_verification')
+        self.assertIn('Verification tool changed', ' '.join(stage['invalidated_reason']))
+        # The tool preflight ran under still verifies it; reading with that tool recovers the stage.
+        self.script = original
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+
+    def test_registered_component_sources_must_be_component_documents(self):
+        renamed = self.root / 'renamed-document.md'
+        shutil.copyfile(ROOT / 'WORKFLOW.md', renamed)
+        for label, value, reason in (('workflow document', ROOT / 'WORKFLOW.md', 'workflow document'),
+                                     ('renamed copy of a workflow document', renamed, 'workflow document'),
+                                     ('arbitrary project file', self.repo / 'app.txt', 'not named as the component'),
+                                     ('file inside this tool', ROOT / 'scripts' / 'install.py',
+                                      'workflow installation')):
+            facts = self.facts_path()
+            source = json.loads(facts.read_text())
+            source['component_sources']['tdd'] = str(value)
+            facts.write_text(json.dumps(source))
+            refused = self.cli('plan', '--facts', facts, '--record', self.root / (label + '.json'))
+            self.assertEqual(refused.returncode, 2, label)
+            self.assertIn(reason, refused.stderr)
+            self.assertFalse((self.root / (label + '.json')).exists())
+            blocked = self.doctor(facts)
+            self.assertEqual(blocked.returncode, 2, label + ': ' + blocked.stdout)
+            self.assertIn('tdd required not_component', blocked.stdout)
+        # Positive example: the component's own SKILL.md plans, passes doctor and carries a receipt.
+        facts = self.facts_path()
+        self.assertEqual(self.cli('plan', '--facts', facts, '--record', self.record).returncode, 0)
+        self.assertEqual(self.doctor(facts).returncode, 0)
+        source = self.root / 'tdd' / 'SKILL.md'
+        event = ['component-event', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                 '--mode', 'read', '--status', 'success', '--source', source]
+        # A workflow document renamed as a proof is still a listing that shows nothing was executed.
+        proof = self.root / 'renamed-proof.md'
+        shutil.copyfile(ROOT / 'docs' / 'TOOLS.md', proof)
+        refused = self.cli(*event, '--proof', proof)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('workflow document', refused.stderr)
+        self.assertEqual(self.cli(*event, '--proof', self.proof).returncode, 0)
+        # A record that already holds such a registration (written before this rule, or by hand) cannot
+        # use it: no event, no receipt, and the ledger reports the source as unusable.
+        state = self.state()
+        state['component_sources']['tdd'] = str(self.repo / 'app.txt')
+        self.record.write_text(json.dumps(state))
+        refused = self.cli(*event, '--proof', self.proof)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('not named as the component', refused.stderr)
+        receipt = ['stage-receipt', self.record, '--stage', 'implement', '--obligation', 'tdd', '--mode',
+                   'read', '--verification', 'pass', '--adaptation', 'pc-0.3', '--source', self.repo / 'app.txt',
+                   '--artifact', self.proof, '--out', self.root / 'implement-1.json']
+        refused = self.cli(*receipt)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('not named as the component', refused.stderr)
+        self.assertIn('tdd 必需来源缺失', self.cli('next', self.record).stdout)
+
+    def test_doctor_blocks_a_required_component_found_but_not_registered(self):
+        skills = self.root / 'skills'
+        for component in ('tdd', 'code-review', 'interrogate'):
+            (skills / component).mkdir(parents=True)
+            (skills / component / 'SKILL.md').write_text('Synthetic ' + component + ' source.\n')
+        facts = self.facts_path(sources=())
+        blocked = self.doctor(facts, skills)
+        self.assertEqual(blocked.returncode, 2, blocked.stdout)
+        self.assertIn('BLOCKED', blocked.stdout)
+        self.assertIn('tdd required unregistered', blocked.stdout)
+        self.assertIn('register', blocked.stdout)
+        # An optional component is reported the same way and never blocks.
+        self.assertIn('interrogate optional unregistered', blocked.stdout)
+        report = json.loads(self.doctor(facts, skills, '--json').stdout)
+        self.assertEqual(report['blocked'], ['tdd'])
+        # Registering the canonical path clears the block; the cache still hits on the next read.
+        value = json.loads(facts.read_text())
+        value['component_sources'] = {'tdd': str(skills / 'tdd' / 'SKILL.md')}
+        facts.write_text(json.dumps(value))
+        cleared = self.doctor(facts, skills)
+        self.assertEqual(cleared.returncode, 0, cleared.stdout)
+        self.assertIn('tdd required available', cleared.stdout)
+        self.assertEqual(json.loads(self.doctor(facts, skills, '--json').stdout)['cache'], {
+            'path': str(self.root / 'cache' / 'capabilities.json'), 'hit': 2, 'miss': 0})
+
+    def test_receipt_refile_keeps_only_the_checks_that_pass_on_the_current_tree(self):
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'preflight-1.json'
+        old = self.run_check('check-old')
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt',
+                                      '--check', old).returncode, 0)
+        self.assertEqual(self.complete('preflight', out).returncode, 0)
+        (self.repo / 'app.txt').write_text('reflowed fixture\n')
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        new = self.run_check('check-new')
+        refiled_path = self.root / 'refiled.json'
+        refiled = self.cli('receipt-refile', self.record, '--receipt', out, '--stage', 'preflight',
+                           '--reason', 'reflow re-verified', '--check', new, '--out', refiled_path)
+        self.assertEqual(refiled.returncode, 0, refiled.stderr)
+        value = json.loads(refiled_path.read_text())
+        self.assertEqual([item['path'] for item in value['checks']], [str(Path(new).resolve())])
+        self.assertEqual([item['path'] for item in value['refile']['dropped_checks']],
+                         [str(Path(old).resolve())])
+        self.assertIn('stale', value['refile']['dropped_checks'][0]['reason'])
+        done = self.complete('preflight', refiled_path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+
+    def test_lightweight_check_verifies_v2_results_through_the_trusted_schema(self):
+        (self.repo / 'trusted_executables.json').write_text(json.dumps({'trusted_executables': [sys.executable]}))
+        self.git('add', '.')
+        self.git('commit', '-qm', 'trusted executables')
+        (self.repo / 'app.txt').write_text('fixture fixed\n')
+        base = ['lightweight-check', '--repo', self.repo, '--base', 'HEAD']
+        result = self.root / 'check-v2' / 'result.json'
+        self.assertEqual(self.cli('run', '--version', '2', '--out', result.parent, '--',
+                                  sys.executable, '-c', 'print("checked")').returncode, 0)
+        eligible = self.cli(*base, '--out', self.root / 'v2-ok.json', '--check', result, *self.light_declares())
+        self.assertEqual(eligible.returncode, 0, eligible.stderr)
+        self.assertEqual(json.loads((self.root / 'v2-ok.json').read_text())['status'], 'lightweight_eligible')
+
+        def forged(name, edit):
+            directory = self.root / name
+            shutil.copytree(result.parent, directory)
+            value = json.loads((directory / 'result.json').read_text())
+            edit(value)
+            # The v1 digest of an output log is what the untrusted v1 reading looks at.
+            (directory / 'output.log').write_text('forged\n')
+            value['output_sha256'] = hashlib.sha256(b'forged\n').hexdigest()
+            (directory / 'result.json').write_text(json.dumps(value))
+            return self.cli(*base, '--out', self.root / (name + '.json'), '--check', directory / 'result.json',
+                            *self.light_declares())
+
+        # v2 fields plus the v1 digest, an argv outside the repository's trusted list, and the same
+        # result with its version dropped: none of them is a check that ran under the trusted schema.
+        untrusted = forged('forged-digest', lambda value: None)
+        self.assertEqual(untrusted.returncode, 2, untrusted.stdout)
+        self.assertNotIn('Traceback', untrusted.stderr)
+        stranger = forged('forged-argv', lambda value: value['steps'][0].update(argv=['/bin/sh', '-c', 'true']))
+        self.assertEqual(stranger.returncode, 2, stranger.stdout)
+        unversioned = forged('forged-unversioned', lambda value: value.pop('version'))
+        self.assertEqual(unversioned.returncode, 2, unversioned.stdout)
+        self.assertFalse((self.root / 'forged-digest.json').exists())
+
+    def test_malformed_facts_and_capability_cache_are_reported_not_raised(self):
+        (self.repo / 'app.txt').write_text('fixture fixed\n')
+        check = self.run_check('check-light')
+        facts = self.root / 'malformed-facts.json'
+        for text in ('{"facts": []}', '{"facts": {"formal_decision": true}}', '{"facts": 3}', '{}'):
+            facts.write_text(text)
+            result = self.cli('lightweight-check', '--repo', self.repo, '--base', 'HEAD',
+                              '--facts', facts, '--check', check, '--out', self.root / 'judged.json',
+                              *self.light_declares())
+            self.assertEqual(result.returncode, 2, text)
+            self.assertTrue(result.stderr.startswith('ERROR:'), text + ': ' + result.stderr)
+        self.assertFalse((self.root / 'judged.json').exists())
+        facts = self.facts_path()
+        cache = self.root / 'cache'
+        cache.mkdir()
+        entries = {'skills_dirs': [str(self.root)], 'components': {'tdd': 'not-an-object'}}
+        for text in ('[]', json.dumps(entries)):
+            (cache / 'capabilities.json').write_text(text)
+            result = self.cli('doctor', '--facts', facts, '--skills-dir', self.root, '--cache-dir', cache)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn('Traceback', result.stderr)
+            self.assertIn('tdd required available', result.stdout)
+        value = json.loads(facts.read_text())
+        value['component_sources'] = []
+        facts.write_text(json.dumps(value))
+        refused = self.doctor(facts)
+        self.assertEqual(refused.returncode, 2)
+        self.assertTrue(refused.stderr.startswith('ERROR:'), refused.stderr)
+
+    def test_failed_pinned_receipt_does_not_block_a_retry_at_the_same_path(self):
+        self.assertEqual(self.plan().returncode, 0)
+        early = self.root / 'early.md'
+        early.write_text('pinned before the check\n')
+        check = self.run_check('check-pin')
+        late = self.root / 'late.md'
+        late.write_text('pinned after the check\n')
+        out = self.root / 'preflight-1.json'
+        refused = self.receipt('preflight', out, '--pin-input', late, '--check', check)
+        self.assertEqual(refused.returncode, 2)
+        self.assertFalse(out.exists())
+        self.assertFalse((self.root / 'preflight-1.inputs').exists())
+        retried = self.receipt('preflight', out, '--pin-input', early, '--check', check)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(self.complete('preflight', out).returncode, 0)
+
+    def test_rule_source_obligations_must_agree_with_the_stage_components(self):
+        scripts = self.tool_copy('rules')
+        rules = json.loads((scripts / 'workflow_rules.json').read_text())
+        verify = next(rule for rule in rules['stages'] if rule['id'] == 'verify')
+        verify['obligations'] = [item for item in verify['obligations'] if item['id'] != 'interrogate']
+        (scripts / 'workflow_rules.json').write_text(json.dumps(rules, ensure_ascii=False, indent=2) + '\n')
+        refused = self.cli('plan', '--facts', self.facts_path(), '--record', self.record)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('obligations', refused.stderr)
+        self.assertIn('verify', refused.stderr)
+        self.assertFalse(self.record.exists())
+
+    def legacy_record(self):
+        """The released tool's record restored into this fixture's paths; hashes are the real ones."""
+        for component in ('tdd', 'code-review'):
+            source = self.root / 'skills' / component / 'SKILL.md'
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text('Synthetic ' + component + ' source.\n')
+        for name, text in (('task.json', BASE_RECORD), ('preflight-1.json', BASE_RECEIPT)):
+            (self.root / name).write_text(text.replace('@ROOT@', str(self.root)))
+
+    def test_record_written_by_the_released_tool_is_read_and_closed_by_this_tool(self):
+        self.legacy_record()
+        seen = self.cli('next', self.record)
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+        self.assertIn('verify=output(必需,执行产物)+interrogate(可选,组件)', seen.stdout)
+        unfinished = self.cli('finish', self.record)
+        self.assertEqual(unfinished.returncode, 2)
+        for name in ('implement', 'verify', 'close'):
+            self.assertIn(name, unfinished.stderr)
+        source = self.root / 'skills' / 'tdd' / 'SKILL.md'
+        event = self.cli('component-event', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                         '--mode', 'read', '--status', 'success', '--source', source, '--proof', self.proof)
+        self.assertEqual(event.returncode, 0, event.stderr)
+        out = self.root / 'implement-1.json'
+        receipt = self.cli('stage-receipt', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                           '--mode', 'read', '--verification', 'pass', '--adaptation', 'pc-0.3',
+                           '--source', source, '--artifact', self.proof, '--input', self.repo / 'app.txt',
+                           '--out', out)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        done = self.complete('implement', out)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.stage('implement')['status'], 'passed')
+        revised = self.cli('plan', '--facts', self.facts_path(), '--record', self.record, '--reason', 'any change')
+        self.assertEqual(revised.returncode, 2)
+        self.assertIn('original', revised.stderr)
+
+    def test_legacy_output_receipt_carrying_a_document_source_is_demoted(self):
+        # Status quo recorded for a pending ruling: the receipt provenance rule also applies to
+        # released-tool ledgers whose output receipts carried --source, as the real failed ledger did.
+        self.legacy_record()
+        out = self.root / 'preflight-1.json'
+        receipt = json.loads(out.read_text())
+        receipt['sources'] = [{'path': str(ROOT / 'WORKFLOW.md'),
+                               'sha256': hashlib.sha256((ROOT / 'WORKFLOW.md').read_bytes()).hexdigest()}]
+        out.write_text(json.dumps(receipt))
+        seen = self.cli('next', self.record)
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        stage = self.stage('preflight')
+        self.assertEqual(stage['status'], 'needs_verification')
+        self.assertIn('carry no component sources', ' '.join(stage['invalidated_reason']))
+
+    def test_completed_implementation_keeps_preflight_tree_scoped(self):
+        # Status quo recorded for a pending ruling: the rule source scopes preflight to its dependencies,
+        # but a completed implementation keeps the whole tree bound (base test
+        # test_completed_existing_implementation_skips_work_and_binds_preflight_tree).
+        features = {'behavior_change': True, 'existing_implementation': True, 'implementation_complete': True}
+        self.assertEqual(self.plan(features=features).returncode, 0)
+        rule = next(item for item in json.loads((SCRIPTS / 'workflow_rules.json').read_text())['stages']
+                    if item['id'] == 'preflight')
+        self.assertEqual(rule['scope'], 'dependencies')
+        self.assertEqual(self.stage('preflight')['scope'], 'tree')
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        self.assertEqual(self.complete('preflight', out).returncode, 0)
+        (self.repo / 'feature.py').write_text('print("pure implementation")\n')
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        self.assertEqual(self.stage('preflight')['status'], 'needs_verification')
 
 
 if __name__ == '__main__':

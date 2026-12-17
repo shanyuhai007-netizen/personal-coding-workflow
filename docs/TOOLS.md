@@ -9,12 +9,12 @@
 - `plan`：把带依据的事实编译成累积义务，生成或修订任务台账；新票可用 `--version 2` 显式选择 v2 合并闸门
 - `next`：显示目标、阶段、所需组件与出口，选中首个依赖齐备的阶段
 - `component-event`：登记一条声明的 read/reuse 组件事件；native 需宿主适配器
-- `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件；output 回执不带 `--source`，组件回执创建时即核对 `component_sources` 登记的规范源路径，`--pin-input` 必须在检查之前确定
+- `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件；output 回执不带 `--source`，组件回执创建时即核对 `component_sources` 登记的规范源路径（登记的源必须是组件文档，规则见 [来源登记](COMPONENTS.md#来源登记)），被拒的回执不留 `.inputs` 快照目录，同一 `--out` 可直接重试，`--pin-input` 必须在检查之前确定
 - `stage-complete`：核验并登记阶段完成，绑定回执与上下文读数；可加 `--adaptation` 与全部回执的适配标识交叉核对并记入完成记录
 - `stage-resume`：具体修复或 owner 指令之后，为受阻阶段开启新的有限重试周期
 - `operation`：授权副作用之前持久化未知结果，重试前先对账
 - `review-input`：打印当前交付树与验收身份，供独立评审者领取
-- `receipt-refile`：把文件绑定回执重绑到当前 hash；有变化的输入必须附在当前树上通过的 `--check` 结果作为等价证明，否则新建回执
+- `receipt-refile`：把文件绑定回执重绑到当前 hash；有变化的输入必须附在当前树上通过的 `--check` 结果作为等价证明，否则新建回执；源回执自带的检查逐条按当前树复核，已过期、失败或缺失的移除并记入 `refile.dropped_checks`，仍通过者与新 `--check` 一并保留
 - `acceptance`：对照原始条件记录观察，不授予完成
 - `finish`：验收与全部阶段义务通过后收口台账；v2 记录同时核验关闭记录并写入收口记录，PR 放行须提供非空 `--pr`/`--base`/`--ci-sha`（CI 合并结果另给 `--ci-parent`），本地收口须显式 `--local-only`
 - `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁与按主机持久化区间登记表互斥（主机锁持有到 dispatch 行持久化完成，失败回滚并清理），未知角色、空 child session、倒置时间、未来 ended_at 与同主机编码区间重叠被拒（跨记录、活跃/闭区间与登记顺序无关）；关闭区间必须用 `--dispatch-id` 加 `--ended-at` 并复核重叠
@@ -28,9 +28,9 @@ v2 记录的选版、三类最小记录、严重度与关闭规则见 [执行说
 
 ## 只读预检与轻量判路
 
-`doctor` 在派发前只读核对命中组件：按待办阶段（`--record`）或 facts 编译出的阶段（`--facts`）选出组件义务，登记路径不存在时按 `--skills-dir`（默认 `~/.zcode/skills` 与 `~/.agents/skills`）查 `<name>/SKILL.md`，报告路径与 sha256；能力清单按主机与工具版本指纹缓存在 personal-coding 状态目录（`--cache-dir` 可改），每次只重算命中且指纹变化的组件。必需来源缺失退出 2 并打印 `BLOCKED`，可选来源未装标 `unavailable`，verify 阶段保留 output 回执即可。来源存在不表示宿主有原生调用能力。
+`doctor` 在派发前只读核对命中组件：按待办阶段（`--record`）或 facts 编译出的阶段（`--facts`）选出组件义务，登记路径不存在时按 `--skills-dir`（默认 `~/.zcode/skills` 与 `~/.agents/skills`）查 `<name>/SKILL.md`，报告路径与 sha256；能力清单按主机与工具版本指纹缓存在 personal-coding 状态目录（`--cache-dir` 可改），每次只重算命中且指纹变化的组件。必需来源缺失退出 2 并打印 `BLOCKED`，可选来源未装标 `unavailable`，verify 阶段保留 output 回执即可。规范路径上有副本但未登记标 `unregistered`：必需组件同样阻塞并提示登记规范路径，可选组件只报告。登记的源不是组件文档（流程文档、其改名副本、任意文件）标 `not_component` 并阻塞，与 `next`、component-event、stage-receipt 需要登记的口径一致。缓存文件不是本工具写出的结构时视为全部未命中并重建。所有命令都不在工具目录写字节码，安装副本运行 doctor 后 `install --check` 照常通过。来源存在不表示宿主有原生调用能力。
 
-`lightweight-check` 在提交前按实际 diff 重判 [WORKFLOW 小改硬判据](../WORKFLOW.md#1-进入任务)：相对 `--base` 只改一个文件、四项声明齐全（`--declare`）、`--facts` 无触发事实、`--check` 的 run 结果在当前树上通过。不满足时退出 2 并提示转全路径（已完成的检查可复用）；满足时也只在短记录里写明不产生合并权。
+`lightweight-check` 在提交前按实际 diff 重判 [WORKFLOW 小改硬判据](../WORKFLOW.md#1-进入任务)：相对 `--base` 只改一个文件、四项声明齐全（`--declare`）、`--facts` 无触发事实、`--check` 的 run 结果在当前树上通过。`--facts` 须是含 `facts` 对象的 JSON 对象，否则退出 2。v1 结果按当前树核验；v2 结果（`run --version 2`）按受信 schema 核验并绑定当前 HEAD，带 v2 字段却未按受信路径核验的结果一律拒绝。不满足时退出 2 并提示转全路径（已完成的检查可复用）；满足时也只在短记录里写明不产生合并权。
 
 ```sh
 python3 scripts/evidence.py doctor --facts /evidence/facts.json

@@ -26,6 +26,10 @@
 
 来源与许可以 npm registry 元数据及 GitHub 仓库 license 核实（2026-11-19）；登记不以推测填充，发现新的缺口时先标记再补证。
 
+## 来源登记
+
+`component_sources.<name>` 只接受组件文档：规范形 `<skills-dir>/<name>/SKILL.md`（doctor 的查找规则），或与组件同名的平铺文件 `<name>.md`。本工作流自身文档（WORKFLOW、ROUTING、EXECUTION 等）及其改名副本、工具安装目录内的文件、其他文件名（如项目的 `app.txt`）在 plan 登记与修订、doctor、component-event、stage-receipt 和回执核验中一律拒绝——读这些文件不等于加载组件。来源存在不表示宿主有原生调用能力。
+
 ## 设计参考致谢
 
 - [poteto verification-skill-example](https://github.com/poteto/verification-skill-example)：项目级产物验收与 feature map 的设计参考。

@@ -1649,6 +1649,11 @@ class WorkflowTests(unittest.TestCase):
             stage = next(s for s in rules['stages'] if s['id'] == stage_id)
             stage['components'] = list(required) + list(optional)
             stage['optional_components'] = list(optional)
+            # The declared mapping follows the components the copied rule names; plan refuses a
+            # rule source whose obligations disagree with them.
+            stage['obligations'] = [{'id': 'output', 'type': 'output', 'required': True}] * (not required) + [
+                {'id': component, 'type': 'component', 'required': component not in optional,
+                 'source': 'component_sources.' + component} for component in stage['components']]
         return self.copied_scripts(declare_optional)
 
     def plan_optional_research(self):

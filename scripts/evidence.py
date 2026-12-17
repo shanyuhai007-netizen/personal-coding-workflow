@@ -46,6 +46,8 @@ def is_ancestor(repo, ancestor, descendant='HEAD'):
 
 
 TRUSTED_CONFIG_NAME = 'trusted_executables.json'
+# Fields only a v2 run result carries; the v1 reading of a result never looks at them.
+V2_RESULT_FIELDS = ('version', 'steps', 'repo_root', 'trusted_config')
 TRUSTED_STEP_GUIDANCE = (
     "rewrite each check step as a direct argv list whose argv[0] is an exact absolute path "
     "listed in trusted_executables.json (no command strings, shell interpretation, pipes, "
@@ -439,6 +441,12 @@ def verify_check(result_path, repo, tree, head_value=None, require_trusted=False
             if 'template' in step and (not isinstance(step['template'], str) or not step['template']):
                 raise ValueError(_trusted_message(
                     'result step %d template must be a non-empty string' % position))
+    elif isinstance(result, dict) and set(result) & set(V2_RESULT_FIELDS):
+        # The v1 reading takes extra fields as an ordinary command record and never looks at the
+        # steps, so a result shaped as v2 is verified only through the trusted schema above.
+        raise ValueError(_trusted_message(
+            'v2-shaped check result must record version 2 steps schema and is verified only by the '
+            'trusted v2 path'))
     if result['exit_code'] != 0 or result['tree_before'] != tree or result['tree_after'] != tree:
         raise ValueError('Failed or stale verification check')
     if head_value is not None and result.get('head') != head_value:
@@ -762,8 +770,20 @@ def hit_components(stages):
     return hits
 
 
+def registration_hint(item):
+    """What unblocks a component doctor reports: the canonical copy to register, or an install."""
+    if not item['path']:
+        return 'install it, or install it and register its canonical path'
+    if item['status'] == 'registered_missing':
+        return 're-register the canonical path in component_sources'
+    return 'register its canonical path in component_sources: ' + item['path']
+
+
 def doctor(args):
     """Read-only capability pre-check: hit components, canonical paths, hashes; blocks on required gaps."""
+    # This command imports the ledger module; bytecode written next to it would be an unmanaged
+    # file in an installation, so doctor never writes any.
+    sys.dont_write_bytecode = True
     import workflow
     if bool(args.facts) == bool(args.record):
         raise ValueError('Pass exactly one of --facts (before planning) or --record (stages still owed)')
@@ -775,6 +795,8 @@ def doctor(args):
         stages = workflow.compile_stages(source['facts'], json.loads((Path(__file__).with_name(
             'workflow_rules.json')).read_text()))
         sources = source.get('component_sources', {})
+    if type(sources) is not dict:
+        raise ValueError('component_sources must be an object mapping each component name to a source path')
     dirs = ([Path(value).expanduser().resolve() for value in args.skills_dir] if args.skills_dir
             else [Path.home() / part for part in DEFAULT_SKILLS_DIRS])
     host = socket.gethostname()
@@ -786,6 +808,10 @@ def doctor(args):
         cache = json.loads(cache_path.read_text())
     except (OSError, ValueError):
         cache = {}
+    # A cache that is not the shape this tool writes proves no hit; it is rebuilt below.
+    if (not isinstance(cache, dict) or not isinstance(cache.get('components'), dict)
+            or not all(isinstance(entry, dict) for entry in cache['components'].values())):
+        cache = {}
     if cache.get('skills_dirs') != [str(value) for value in dirs]:
         cache = {'skills_dirs': [str(value) for value in dirs], 'components': {}}
     components, hit, miss = {}, 0, 0
@@ -793,11 +819,21 @@ def doctor(args):
         required = hit_components(stages)[name]
         registered = sources.get(name)
         canonical = [directory / name / 'SKILL.md' for directory in dirs]
-        found = next((candidate for candidate in ([Path(registered)] if registered else []) + canonical
-                      if candidate.is_file()), None)
-        status = 'available' if found else 'unavailable'
-        if registered and not Path(registered).is_file() and found and found != Path(registered):
-            status = 'registered_missing'
+        # A registered source that cannot stand for a component (a workflow document, a copy of
+        # one, an arbitrary file) is never used, even when its path exists; a canonical copy that
+        # is not registered is reported, so the ledger commands that need the registration agree.
+        problem = workflow.component_source_problem(name, registered) if registered else None
+        usable = bool(registered) and not problem and Path(registered).expanduser().is_file()
+        found = next((candidate for candidate in ([Path(registered).expanduser()] if usable else [])
+                      + canonical if candidate.is_file()), None)
+        if usable:
+            status = 'available'
+        elif problem:
+            status = 'not_component'
+        elif registered:
+            status = 'registered_missing' if found else 'unavailable'
+        else:
+            status = 'unregistered' if found else 'unavailable'
         entry = cache['components'].get(name)
         current = {'path': str(found) if found else None}
         if found:
@@ -812,7 +848,7 @@ def doctor(args):
             miss += 1
         components[name] = {'required': required, 'status': status, 'path': str(found) if found else None,
                             'registered': registered or None, 'sha256': digest,
-                            'canonical': [str(value) for value in canonical]}
+                            'canonical': [str(value) for value in canonical], 'problem': problem}
     cache_dir.mkdir(parents=True, exist_ok=True)
     write_json(cache_path, cache)
     blocked = sorted(name for name, item in components.items() if item['required'] and item['status'] != 'available')
@@ -826,17 +862,22 @@ def doctor(args):
             host, label, fingerprint, cache_path, hit, miss))
         for name, item in components.items():
             kind = 'required' if item['required'] else 'optional'
-            detail = item['path'] + ' sha256=' + item['sha256'] if item['sha256'] else (
-                'registered path missing; canonical copy at ' + item['path'] if item['status'] == 'registered_missing'
-                else 'not registered and not found under: ' + ', '.join(item['canonical']))
+            if item['sha256']:
+                detail = item['path'] + ' sha256=' + item['sha256']
+            elif item['status'] == 'not_component':
+                detail = 'registered source ' + item['problem'] + ('; canonical copy at ' + item['path']
+                                                                   if item['path'] else
+                                                                   '; not found under: ' + ', '.join(item['canonical']))
+            elif item['status'] == 'unregistered':
+                detail = 'found at the canonical path but not registered: ' + item['path']
+            else:
+                detail = 'not registered and not found under: ' + ', '.join(item['canonical'])
             print('%s %s %s %s' % (name, kind, item['status'], detail))
         if not components:
             print('no component obligations hit by the pending stages')
     if blocked:
-        hints = ['%s (%s; %s)' % (name, components[name]['status'],
-                                  're-register the canonical path in component_sources'
-                                  if components[name]['status'] == 'registered_missing'
-                                  else 'install it or register its canonical path') for name in blocked]
+        hints = ['%s (%s; %s)' % (name, components[name]['status'], registration_hint(components[name]))
+                 for name in blocked]
         print('BLOCKED: missing required component source before dispatch: ' + '; '.join(hints),
               file=sys.stderr if args.json else sys.stdout)
         return 2
@@ -862,7 +903,11 @@ def lightweight_check(args):
         problems.append('undeclared criteria (pass --declare for each one that holds): ' + ', '.join(undeclared))
     triggers = []
     if args.facts:
-        facts = json.loads(Path(args.facts).read_text())['facts']
+        document = json.loads(Path(args.facts).read_text())
+        facts = document.get('facts') if isinstance(document, dict) else None
+        if not isinstance(facts, dict) or not all(isinstance(fact, dict) for fact in facts.values()):
+            raise ValueError('--facts must hold a JSON object whose "facts" maps each fact name to an '
+                             'object with a value; pass the file the plan was made from')
         triggers = [name for name in LIGHT_TRIGGER_FACTS if facts.get(name, {}).get('value') is True]
         if triggers:
             problems.append('facts trigger the full path: ' + ', '.join(triggers))
@@ -870,7 +915,14 @@ def lightweight_check(args):
         problems.append('existing checks must directly verify the change; pass at least one --check run result')
     checks = [artifact(path) for path in args.check]
     for path in args.check:
-        verify_check(path, root, tree)
+        result = json.loads(Path(path).read_text())
+        if type(result) is not dict:
+            raise ValueError('Check result must be a JSON object: ' + str(path))
+        if result.get('version') == 2:
+            # A v2 result only means something through the trusted schema, and it binds the commit.
+            verify_check(path, root, tree, head_value=head(root), require_trusted=True)
+        else:
+            verify_check(path, root, tree)
     record = {'status': 'lightweight_eligible' if not problems else 'full_path_required',
               'base': base, 'head': head(root), 'tree': tree, 'files': files, 'checks': checks,
               'declarations': list(args.declare), 'fact_triggers': triggers, 'problems': problems,
@@ -967,8 +1019,10 @@ def main():
                          'receipt-refile', 'stage-resume', 'operation', 'component-event', 'review-input',
                          'dispatch', 'finding-close', 'retrospective', 'merge-gate'}
     workflow = None
+    # Commands import the ledger module (doctor among them); none leaves bytecode behind in an
+    # installation, where install --check reports every unmanaged file.
+    sys.dont_write_bytecode = True
     if (sys.argv[1:2] and sys.argv[1] in workflow_commands) or sys.argv[1:] in (['--help'], ['-h']):
-        sys.dont_write_bytecode = True
         import workflow
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
