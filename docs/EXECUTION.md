@@ -47,7 +47,7 @@ python3 scripts/evidence.py stage-receipt /evidence/task.json --stage implement 
 python3 scripts/evidence.py stage-complete /evidence/task.json --stage implement --receipt /evidence/implement-1.json --cost /evidence/implement-1-cost.json
 ```
 
-每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。命令输出直接重定向落盘（`>> 日志 2>&1`），退出码单独回显进日志，不经 tee 转手。
+每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件，也不带 `--source`（读 WORKFLOW 等流程文档不是组件回执）；组件回执创建时即核对登记的规范源路径。component-event 的 `--proof` 必须是实际执行证据（红绿日志、评审报告等），本工作流自身文档与组件源文件副本会被拒绝。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。preflight 绑定基线提交（须留在当前历史中）、核验工具、规则与所读依赖文件（`--input`/`--pin-input`）：纯实现改树或新增提交不失效，基线被改写、工具升级、规则或依赖文件变化才重跑；未给依赖文件则绑定完整树。`--pin-input` 必须在检查之前确定。命令输出直接重定向落盘（`>> 日志 2>&1`），退出码单独回显进日志，不经 tee 转手。
 
 关键检查用 `run` 直接传 argv（不经 shell；不要把检查写成 `| tee`/`| tail`，完整输出由 `run` 写入 `output.log`）；v2 记录检查加 `--version 2`，步骤只能是 argv 字符串数组且每步 `argv[0]` 必须精确等于被检仓库根 `trusted_executables.json` 中 `trusted_executables` 列出的绝对路径；多步检查用 `--steps <json>`（`{"steps": [["/abs/exe", "arg"], ...]}`，每步独立 argv 列表），仓库配置的固定 argv 数组模板可用 `--template <name>`：
 
@@ -94,7 +94,7 @@ close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、
 
 ## 修订、收口和副作用
 
-范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。
+范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。绑定已发布规则版本（如 0.7.2）的旧台账可直接读取和收口，修订须用原版本工具或另建计划。`receipt-refile` 只在输入等价可证时重建引用：有变化的输入必须附在当前树上通过的 `--check` 结果，仅凭理由不能换哈希。轻量任务提交前用 [lightweight-check](TOOLS.md#只读预检与轻量判路) 按实际 diff 重判，失守转本节流程。
 
 ```sh
 python3 scripts/evidence.py finish /evidence/task.json

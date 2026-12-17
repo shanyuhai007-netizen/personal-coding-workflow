@@ -9,12 +9,12 @@
 - `plan`：把带依据的事实编译成累积义务，生成或修订任务台账；新票可用 `--version 2` 显式选择 v2 合并闸门
 - `next`：显示目标、阶段、所需组件与出口，选中首个依赖齐备的阶段
 - `component-event`：登记一条声明的 read/reuse 组件事件；native 需宿主适配器
-- `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件
-- `stage-complete`：核验并登记阶段完成，绑定回执与上下文读数
+- `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件；output 回执不带 `--source`，组件回执创建时即核对 `component_sources` 登记的规范源路径，`--pin-input` 必须在检查之前确定
+- `stage-complete`：核验并登记阶段完成，绑定回执与上下文读数；可加 `--adaptation` 与全部回执的适配标识交叉核对并记入完成记录
 - `stage-resume`：具体修复或 owner 指令之后，为受阻阶段开启新的有限重试周期
 - `operation`：授权副作用之前持久化未知结果，重试前先对账
 - `review-input`：打印当前交付树与验收身份，供独立评审者领取
-- `receipt-refile`：语义未变仅 hash 变化时，把文件绑定回执重绑到当前 hash
+- `receipt-refile`：把文件绑定回执重绑到当前 hash；有变化的输入必须附在当前树上通过的 `--check` 结果作为等价证明，否则新建回执
 - `acceptance`：对照原始条件记录观察，不授予完成
 - `finish`：验收与全部阶段义务通过后收口台账；v2 记录同时核验关闭记录并写入收口记录，PR 放行须提供非空 `--pr`/`--base`/`--ci-sha`（CI 合并结果另给 `--ci-parent`），本地收口须显式 `--local-only`
 - `dispatch`：v2 派发记录，关联父需求、票号、角色、主机、主子 session、归属区间和实验组；编码角色受跨记录主机锁与按主机持久化区间登记表互斥（主机锁持有到 dispatch 行持久化完成，失败回滚并清理），未知角色、空 child session、倒置时间、未来 ended_at 与同主机编码区间重叠被拒（跨记录、活跃/闭区间与登记顺序无关）；关闭区间必须用 `--dispatch-id` 加 `--ended-at` 并复核重叠
@@ -25,6 +25,18 @@
 v2 记录的选版、三类最小记录、严重度与关闭规则见 [执行说明](EXECUTION.md#v2-合并安全闸门显式选版)；P2 独立确认排除该发现此前累积的全部提出者/重开者，发现 ID 拒绝空白/大小写变体，顶层发现状态取最新分类（已 blocking 保持阻断），`closeout.project_docs` 记录并在合并闸门复核项目文档摘要；v1 记录继续按原流程使用，v1 的 `reviewer_id` 比较保持原字节行为不走 v2 归一化。
 
 各命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，正文不重复。
+
+## 只读预检与轻量判路
+
+`doctor` 在派发前只读核对命中组件：按待办阶段（`--record`）或 facts 编译出的阶段（`--facts`）选出组件义务，登记路径不存在时按 `--skills-dir`（默认 `~/.zcode/skills` 与 `~/.agents/skills`）查 `<name>/SKILL.md`，报告路径与 sha256；能力清单按主机与工具版本指纹缓存在 personal-coding 状态目录（`--cache-dir` 可改），每次只重算命中且指纹变化的组件。必需来源缺失退出 2 并打印 `BLOCKED`，可选来源未装标 `unavailable`，verify 阶段保留 output 回执即可。来源存在不表示宿主有原生调用能力。
+
+`lightweight-check` 在提交前按实际 diff 重判 [WORKFLOW 小改硬判据](../WORKFLOW.md#1-进入任务)：相对 `--base` 只改一个文件、四项声明齐全（`--declare`）、`--facts` 无触发事实、`--check` 的 run 结果在当前树上通过。不满足时退出 2 并提示转全路径（已完成的检查可复用）；满足时也只在短记录里写明不产生合并权。
+
+```sh
+python3 scripts/evidence.py doctor --facts /evidence/facts.json
+python3 scripts/evidence.py doctor --record /evidence/task.json
+python3 scripts/evidence.py lightweight-check --repo /project --base HEAD --check /evidence/check-1/result.json --declare no-formal-decision --declare no-nontrivial-design --declare no-risk-trigger --declare single-work-unit --out /evidence/lightweight-1.json
+```
 
 从源仓库或已安装 skill 目录运行 `python3 scripts/evidence.py --help`。仅依赖 Python 3.10+ / Git；目标项目需已有 HEAD。工具产生的记录与日志留本地，不自动发布。
 
