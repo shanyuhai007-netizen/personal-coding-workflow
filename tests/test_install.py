@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import os
+import shutil
 import subprocess
 import sys
 
@@ -16,6 +17,15 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/install.py"
 spec = importlib.util.spec_from_file_location("workflow_install", SCRIPT)
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
+
+
+def document_hashes(scripts):
+    """The published documents the tool at `scripts` compares component sources with, by content."""
+    code = ('import json, sys; sys.path.insert(0, sys.argv[1]); import workflow; '
+            'print(json.dumps(sorted(workflow.workflow_document_hashes())))')
+    result = subprocess.run([sys.executable, '-B', '-c', code, str(scripts)], capture_output=True,
+                            text=True, check=False)
+    return json.loads(result.stdout)
 
 
 class WorkflowInstallTests(unittest.TestCase):
@@ -34,6 +44,18 @@ class WorkflowInstallTests(unittest.TestCase):
         for name in installer.FILES:
             (self.source / name).parent.mkdir(parents=True, exist_ok=True)
             (self.source / name).write_text("0.1.0\n" if name == "VERSION" else "original\n")
+
+    def fixture_repo(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        for args in (('init', '-q'), ('config', 'user.email', 'fixture@example.invalid'),
+                     ('config', 'user.name', 'Fixture')):
+            subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
+        (repo / 'app.txt').write_text('synthetic fixture\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'fixture'],
+                       check=True, capture_output=True)
+        return repo
 
     def test_install_and_repeat_keep_the_same_files(self):
         installer.install(self.source, self.dest)
@@ -245,13 +267,13 @@ class WorkflowInstallTests(unittest.TestCase):
 
     def test_install_ships_glossary_and_check_matches_marker(self):
         self.assertIn('GLOSSARY.md', installer.FILES)
-        self.assertEqual(len(installer.FILES), 26)
+        self.assertEqual(len(installer.FILES), 35)
         source = SCRIPT.parents[1]
         installer.install(source, self.dest)
         self.assertTrue((self.dest / 'GLOSSARY.md').is_file())
         marker = json.loads((self.dest / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 26)
+        self.assertEqual(len(marker['files']), 35)
         self.assertEqual(marker['files']['GLOSSARY.md'],
                          hashlib.sha256((source / 'GLOSSARY.md').read_bytes()).hexdigest())
         self.assertTrue(installer.install(source, self.dest, check=True).startswith('CURRENT'))
@@ -269,11 +291,106 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertTrue((installed / 'GLOSSARY.md').is_file())
         marker = json.loads((installed / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 26)
+        self.assertEqual(len(marker['files']), 35)
         result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode', '--check'],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('CURRENT', result.stdout)
+
+    def test_distribution_carries_every_markdown_document_the_tool_compares_by_content(self):
+        # workflow.py refuses a component source that is a copy of a published Markdown document by
+        # comparing it with the documents next to the running tool. A document left out of FILES is one
+        # an installed copy cannot refuse (PR #15 M3-2), so the repository list and FILES must agree.
+        source = SCRIPT.parents[1]
+        published = sorted(str(p.relative_to(source)) for p in
+                           [*source.glob('*.md'), *(source / 'docs').rglob('*.md')] if p.is_file())
+        self.assertEqual(published, sorted(name for name in installer.FILES if name.endswith('.md')))
+        # docs/COST.md reached main (PR #14) after the first list was written and is named too: a document
+        # that arrives between two rounds of this PR is exactly the one the list above must catch.
+        for name in ('AGENTS.md', 'docs/SPEC.md', 'docs/COST.md', 'README.md', 'CHANGELOG.md'):
+            self.assertIn(name, installer.FILES)
+        self.assertTrue(any(name.startswith('docs/adr/') for name in installer.FILES))
+        self.assertTrue(any(name.startswith('docs/agents/') for name in installer.FILES))
+        installer.install(source, self.dest)
+        self.assertEqual(document_hashes(self.dest / 'scripts'), document_hashes(source / 'scripts'))
+
+    def test_installed_copy_refuses_published_documents_as_component_sources(self):
+        # PR #15 M3-2: the refusal is by content of the documents next to the running tool, so it has
+        # to hold for the installed entry as well, not only for the source checkout.
+        home = self.root / 'home'
+        env = dict(os.environ, HOME=str(home))
+        result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode'],
+                                env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installed = home / '.zcode/skills/personal-coding'
+        repo = self.fixture_repo()
+        skills, flat = self.root / 'skills', self.root / 'flat'
+        (skills / 'code-review').mkdir(parents=True)
+        (skills / 'code-review' / 'SKILL.md').write_text('Synthetic code-review source.\n')
+        (skills / 'tdd').mkdir()
+        flat.mkdir()
+        as_skill, as_flat = skills / 'tdd' / 'SKILL.md', flat / 'tdd.md'
+        contract = self.root / 'contract.md'
+        contract.write_text('Local fixture behavior must be checked.\n')
+
+        def cli(*args):
+            return subprocess.run([sys.executable, '-E', str(installed / 'scripts/evidence.py'),
+                                   *map(str, args)], cwd=repo, capture_output=True, text=True, check=False)
+
+        def facts(tdd):
+            number = len(list(self.root.glob('facts-*.json')))
+            path = self.root / f'facts-{number}.json'
+            path.write_text(json.dumps({
+                'component_sources': {'tdd': str(tdd),
+                                      'code-review': str(skills / 'code-review' / 'SKILL.md')},
+                'task_id': 'installed-sources', 'goal': 'Exercise installed source registration',
+                'facts': {'intent': {'value': 'implement', 'evidence': 'synthetic fixture request'},
+                          'behavior_change': {'value': True, 'evidence': 'synthetic fixture contract'}},
+                'conditions': [{'id': 'local', 'source': str(contract), 'locator': 'line 1',
+                                'requirement': 'Local fixture behavior must be checked.',
+                                'target': 'local fixture'}]}))
+            return path
+
+        def doctor(path, directory):
+            return cli('doctor', '--facts', path, '--skills-dir', directory,
+                       '--cache-dir', self.root / 'cache')
+
+        # Every document that was missing from the distribution, plus the two root documents the
+        # review named and docs/COST.md, which arrived from main (PR #14) after that list was written:
+        # as a flat <name>.md and as <name>/SKILL.md.
+        named = [installed / name for name in
+                 ('docs/SPEC.md', 'docs/COST.md', 'AGENTS.md', 'README.md', 'CHANGELOG.md')]
+        named += sorted((installed / 'docs/adr').glob('*.md')) + sorted((installed / 'docs/agents').glob('*.md'))
+        for index, document in enumerate(named):
+            self.assertTrue(document.is_file(), document)
+            flat_facts = facts(as_flat)
+            shutil.copyfile(document, as_flat)
+            refused = cli('plan', '--facts', flat_facts, '--record', self.root / f'flat-{index}.json')
+            self.assertEqual(refused.returncode, 2, document.name + ' as a flat file')
+            self.assertIn('workflow document', refused.stderr)
+            blocked = doctor(flat_facts, flat)
+            self.assertEqual(blocked.returncode, 2, document.name + ': ' + blocked.stdout)
+            self.assertIn('tdd required not_component', blocked.stdout)
+            shutil.copyfile(document, as_skill)
+            refused = cli('plan', '--facts', facts(as_skill), '--record', self.root / f'skill-{index}.json')
+            self.assertEqual(refused.returncode, 2, document.name + ' as SKILL.md')
+            self.assertIn('workflow document', refused.stderr)
+            self.assertFalse(list(self.root.glob('flat-*.json')) + list(self.root.glob('skill-*.json')))
+        # A genuine component still registers from the installed entry: the canonical SKILL.md and a
+        # flat file named after the component.
+        as_skill.write_text('Synthetic tdd source.\n')
+        canonical = facts(as_skill)
+        accepted = cli('plan', '--facts', canonical, '--record', self.root / 'canonical.json')
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        report = doctor(canonical, skills)
+        self.assertEqual(report.returncode, 0, report.stdout)
+        self.assertIn('tdd required available', report.stdout)
+        as_flat.write_text('Synthetic tdd source, flat.\n')
+        accepted = cli('plan', '--facts', facts(as_flat), '--record', self.root / 'flat.json')
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        report = doctor(facts(as_flat), flat)
+        self.assertEqual(report.returncode, 0, report.stdout)
+        self.assertIn('tdd required available', report.stdout)
 
 
 if __name__ == "__main__":

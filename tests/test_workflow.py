@@ -683,20 +683,28 @@ class WorkflowTests(unittest.TestCase):
         result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', receipt, '--cost', self.cost)
         self.assertIn('not registered to this task', result.stderr)
 
-    def test_completed_existing_implementation_skips_work_and_binds_preflight_tree(self):
+    def test_completed_existing_implementation_skips_work_and_binds_preflight_dependencies(self):
+        # The rule source scopes preflight to its dependencies for every ticket: a completed
+        # implementation does not widen it to the tree (item 140 ruling of 2026-12-18).
         self.assertEqual(self.plan(behavior_change=True, nontrivial=True, existing_implementation=True,
                                    implementation_complete=True).returncode, 0)
-        task = self.state()
-        stages = {stage['id']: stage for stage in task['stages']}
+        stages = {stage['id']: stage for stage in self.state()['stages']}
         self.assertNotIn('implement', stages)
-        self.assertEqual(stages['preflight']['scope'], 'tree')
+        self.assertEqual(stages['preflight']['scope'], 'dependencies')
         self.assertTrue({'verify', 'standards', 'spec-review'} <= set(stages))
         self.assertEqual(self.complete('preflight').returncode, 0)
         preflight = self.state()['stages'][0]
         receipt = json.loads(Path(preflight['receipts'][0]).read_text())
-        self.assertIn('tree', receipt['input_identity'])
+        self.assertNotIn('tree', receipt['input_identity'])
+        # A pure implementation edit reuses the preflight; a changed dependency runs it again.
         (self.repo / 'app.txt').write_text('new code after preflight\n')
-        self.assertEqual(json.loads(self.cli('next', self.record, '--json').stdout)['id'], 'preflight')
+        seen = self.cli('next', self.record, '--json')
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        self.assertEqual(self.state()['stages'][0]['status'], 'passed')
+        self.assertNotEqual(json.loads(seen.stdout)['id'], 'preflight')
+        (self.root / 'facts.json').write_text((self.root / 'facts.json').read_text() + '\n')
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        self.assertEqual(self.state()['stages'][0]['status'], 'needs_verification')
 
     def test_failed_component_event_cannot_be_claimed_success(self):
         self.assertEqual(self.plan(behavior_change=True).returncode, 0)
@@ -851,8 +859,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(statuses['preflight'], 'needs_verification')
         self.assertEqual(statuses['research'], 'needs_verification')
         refiled = self.root / 'preflight-refiled.json'
+        # New hashes are only rebound behind a check that already passed on the new bytes.
+        recheck = self.root / 'preflight-refile-check'
+        self.assertEqual(self.cli('run', '--out', recheck, '--', sys.executable, '-c',
+                                  'print("fixture")').returncode, 0)
         result = self.cli('receipt-refile', self.record, '--receipt', preflight, '--stage', 'preflight',
-                          '--reason', 'comment reflow only; verified facts unchanged', '--out', refiled)
+                          '--reason', 'comment reflow only; verified facts unchanged',
+                          '--check', recheck / 'result.json', '--out', refiled)
         self.assertEqual(result.returncode, 0, result.stderr)
         new_receipt, old_receipt = json.loads(refiled.read_text()), json.loads(preflight.read_text())
         self.assertEqual(new_receipt['refile']['changed_paths'], [str((self.repo / 'app.txt').resolve())])
@@ -1644,6 +1657,11 @@ class WorkflowTests(unittest.TestCase):
             stage = next(s for s in rules['stages'] if s['id'] == stage_id)
             stage['components'] = list(required) + list(optional)
             stage['optional_components'] = list(optional)
+            # The declared mapping follows the components the copied rule names; plan refuses a
+            # rule source whose obligations disagree with them.
+            stage['obligations'] = [{'id': 'output', 'type': 'output', 'required': True}] * (not required) + [
+                {'id': component, 'type': 'component', 'required': component not in optional,
+                 'source': 'component_sources.' + component} for component in stage['components']]
         return self.copied_scripts(declare_optional)
 
     def plan_optional_research(self):
@@ -1738,8 +1756,12 @@ class WorkflowTests(unittest.TestCase):
         research = {s['id']: s for s in self.state()['stages']}['research']
         self.assertEqual(research['status'], 'needs_verification')
         refiled = self.root / 'grilling-refiled.json'
+        recheck = self.root / 'grilling-refile-check'
+        self.assertEqual(self.cli('run', '--out', recheck, '--', sys.executable, '-c',
+                                  'print("fixture")').returncode, 0)
         result = self.cli('receipt-refile', self.record, '--receipt', grilling, '--stage', 'research',
-                          '--reason', 'fixture whitespace drift only', '--out', refiled)
+                          '--reason', 'fixture whitespace drift only',
+                          '--check', recheck / 'result.json', '--out', refiled)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(refiled.read_text())['obligation_id'], 'grilling')
 

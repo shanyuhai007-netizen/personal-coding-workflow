@@ -8,12 +8,19 @@ from pathlib import Path
 import shutil
 import tempfile
 
+# Every Markdown document of the repository, top level and docs/, is distributed: the running tool
+# refuses a component source that is a copy of one, by comparing it with the documents next to itself
+# (workflow.py workflow_document_hashes). tests/test_install.py checks the two lists agree.
 FILES = (
-    'VERSION', 'SKILL.md', 'WORKFLOW.md', 'GLOSSARY.md', 'ADAPTERS.md', 'README.md',
+    'VERSION', 'SKILL.md', 'WORKFLOW.md', 'GLOSSARY.md', 'ADAPTERS.md', 'README.md', 'AGENTS.md',
     'PROJECT.template.md', 'TASK.template.md', 'RELEASE.template.md', 'ROUTING.md',
     'scripts/evidence.py', 'scripts/workflow.py', 'scripts/acceptance.py', 'scripts/workflow_rules.json',
     'scripts/zcode_hook.py', 'scripts/zcode_reading.py', 'docs/EXECUTION.md', 'docs/ZCODE.md', 'docs/TOOLS.md', 'docs/COMPONENTS.md', 'docs/BENCHMARK.md',
-    'docs/COMPATIBILITY.md', 'docs/VISUAL.md', 'docs/CONTEXT.md', 'LICENSE', 'CHANGELOG.md',
+    'docs/COMPATIBILITY.md', 'docs/VISUAL.md', 'docs/CONTEXT.md', 'docs/SPEC.md', 'docs/COST.md', 'LICENSE', 'CHANGELOG.md',
+    'docs/adr/0001-rotate-per-ticket-keep-thinking-in-main-session.md',
+    'docs/adr/0002-stop-at-first-clean-round-and-cap-review-rounds.md',
+    'docs/adr/0003-fix-rounds-in-fresh-subcontexts-judge-context-use.md',
+    'docs/agents/domain.md', 'docs/agents/issue-tracker.md', 'docs/agents/triage-labels.md',
 )
 MARKER = '.personal-coding-install.json'
 ROOTS = {'codex': '.agents/skills', 'claude': '.claude/skills', 'zcode': '.zcode/skills'}

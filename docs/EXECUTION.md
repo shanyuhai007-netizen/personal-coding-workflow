@@ -4,7 +4,7 @@
 
 ## 建立计划
 
-首次读取 [规则源](../scripts/workflow_rules.json)，将相关事实及依据写入 facts.json。台账面向 WORKFLOW.md 全路径任务；满足其小改硬判据的轻量任务不建 facts、计划与回执，保留检查日志和验证性本地提交即可，判据失守再进入本节流程。没有提供的可选布尔事实按 false 处理，所以 Agent 必须复核遗漏；goal 是原请求的具体目标。 推翻、替换或实质改写既有 ADR 或设计契约时填 `formal_decision=true`，即使任务入口是 bug 修复。以旧 ADR 和复现证据为依据，在写新 ADR 或实现前完成计划生成的 `fact-review`。修补 ADR 错字、链接或忠实执行已批准决定沿用原事实。实施中才发现设计反转时先 replan，再继续该阶段。component_sources 是实际可读的规范组件路径，不能指向另一目录中的同名文件。实际文件存在不表示宿主有原生调用能力。接续已有完整实现时明确填 `existing_implementation` 与 `implementation_complete`，计划会核验当前树并跳过implement，只补缺失的验收/评审；事实本身仍需在preflight核验。台账各子命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，本文不逐项重复。
+首次读取 [规则源](../scripts/workflow_rules.json)，将相关事实及依据写入 facts.json。规则源各阶段声明的 `obligations` 必须与其 `components` 推导出的映射一致：`plan` 与 `doctor` 先对规则源的全部阶段校验（含本次事实未选中的阶段与 question intent），再按事实选阶段，遇到不一致的规则源直接拒绝；未声明 `obligations` 的阶段取推导出的映射。台账面向 WORKFLOW.md 全路径任务；满足其小改硬判据的轻量任务不建 facts、计划与回执，保留检查日志和验证性本地提交即可，判据失守再进入本节流程。没有提供的可选布尔事实按 false 处理，所以 Agent 必须复核遗漏；goal 是原请求的具体目标。 推翻、替换或实质改写既有 ADR 或设计契约时填 `formal_decision=true`，即使任务入口是 bug 修复。以旧 ADR 和复现证据为依据，在写新 ADR 或实现前完成计划生成的 `fact-review`。修补 ADR 错字、链接或忠实执行已批准决定沿用原事实。实施中才发现设计反转时先 replan，再继续该阶段。component_sources 是实际可读的规范组件路径，只接受组件文档（[来源登记](COMPONENTS.md#来源登记)）：`SKILL.md` 须在与组件同名的目录下，平铺的 `<name>.md` 可用，不能指向另一目录的 `SKILL.md` 或本工具的发布文档及其改名副本。实际文件存在不表示宿主有原生调用能力。接续已有完整实现时明确填 `existing_implementation` 与 `implementation_complete`，计划跳过implement，只补缺失的验收/评审，preflight 与其他票一样按依赖绑定（未给依赖文件则回退绑定完整树）；事实本身仍需在preflight核验。台账各子命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，本文不逐项重复。
 
 ```json
 {
@@ -47,7 +47,7 @@ python3 scripts/evidence.py stage-receipt /evidence/task.json --stage implement 
 python3 scripts/evidence.py stage-complete /evidence/task.json --stage implement --receipt /evidence/implement-1.json --cost /evidence/implement-1-cost.json
 ```
 
-每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。命令输出直接重定向落盘（`>> 日志 2>&1`），退出码单独回显进日志，不经 tee 转手。
+每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件，也不带 `--source`（读 WORKFLOW 等流程文档不是组件回执）；组件回执创建时即核对登记的规范源路径；登记的源必须是组件文档（[来源登记](COMPONENTS.md#来源登记)），plan 登记与修订、doctor、component-event、stage-receipt 和回执核验一律拒绝本工作流文档、其改名副本、工具安装目录内的文件和其他文件名。component-event 的 `--proof` 必须是实际执行证据（红绿日志、评审报告等），本工作流自身文档（含改名副本）与组件源文件副本会被拒绝。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。preflight 绑定基线提交（须留在当前历史中）、核验工具、规则与所读依赖文件（`--input`/`--pin-input`）：纯实现改树或新增提交不失效，基线被改写、工具升级、规则或依赖文件变化才重跑；核验工具按模块名比对当前运行工具的 hash，记录中的旧路径不再是依据——换用改动过的副本即失效，内容未变的副本或原工具照常通过；未给依赖文件则绑定完整树。`--pin-input` 必须在检查之前确定。命令输出直接重定向落盘（`>> 日志 2>&1`），退出码单独回显进日志，不经 tee 转手。
 
 关键检查用 `run` 直接传 argv（不经 shell；不要把检查写成 `| tee`/`| tail`，完整输出由 `run` 写入 `output.log`）；v2 记录检查加 `--version 2`，步骤只能是 argv 字符串数组且每步 `argv[0]` 必须精确等于被检仓库根 `trusted_executables.json` 中 `trusted_executables` 列出的绝对路径；多步检查用 `--steps <json>`（`{"steps": [["/abs/exe", "arg"], ...]}`，每步独立 argv 列表），仓库配置的固定 argv 数组模板可用 `--template <name>`：
 
@@ -64,7 +64,7 @@ v2 不对证据命令做 shell 解释、不组合管道；每步成败由直接 
 早期组件回执（diagnose/web/react 等）按当时相关文件绑定，预期修改不应设计成回折，两条低成本路径：
 
 - **预定修改对象在回执落成时封存**：`stage-receipt --pin-input <path>` 把该输入的字节副本存入 `<回执名>.inputs/`，身份绑定快照而非活文件。任务随后按计划修改该文件不再使回执待验证；快照被改动即失效。tree 绑定阶段（verify、两轴评审、close 等）不接受 pin——最终证据仍须对应最终交付树。
-- **语义未变仅 hash 变化时重录**：`receipt-refile --receipt <旧回执> --stage <id> --reason <语义未变的依据> --out <新回执>` 以当前 hash 重发。工具逐字复制其余字段、封存源回执 hash、记录变更路径，agent 只确认语义。仅 file 绑定回执可 refile；tree/条件绑定的失效必须重做对应工作。同一文件不能同时作为 `--input` 与 `--pin-input`。
+- **语义未变仅 hash 变化时重录**：`receipt-refile --receipt <旧回执> --stage <id> --reason <语义未变的依据> --out <新回执>` 以当前 hash 重发。工具逐字复制其余字段、封存源回执 hash、记录变更路径，agent 只确认语义。仅 file 绑定回执可 refile；tree/条件绑定的失效必须重做对应工作。同一文件不能同时作为 `--input` 与 `--pin-input`。源回执自带的检查按当前树逐条复核：已过期、失败或缺失的移除并记入 `refile.dropped_checks`，仍通过者与新的 `--check` 一并保留；新 `--check` 无论输入是否有变化都在当前树上核验，不通过则拒绝（退出 2）且不写新回执。doctor 门控的阶段（interaction-verify）重录后必须仍带 doctor 检查，重录无法补加，缺失即拒绝，此时新建回执；verify 阶段绑定完整树，其回执不可 refile。
 
 每次next/完成/finish重新核验输入、源、产物、事件hash和前置条件。变化使相关项及依赖返回待验证；仅因依赖回折的阶段在依赖恢复且回执仍可验证时自动回升通过（降级与回升均记入台账 `invalidation_history`/`revalidations`），计划修订显式要求的 preflight 重核（`recheck_required`）不被自动回升替代，需重新 stage-complete 才清除。旧回执保留。
 
@@ -94,7 +94,7 @@ close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、
 
 ## 修订、收口和副作用
 
-范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。
+范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。绑定已发布规则版本（如 0.7.2）的旧台账由原写入者收口，旧证据不覆盖；读取与 `stage-complete`/`finish` 沿用其写入时的规则语义（output 回执携带 `--source`、固定输入与检查先后的旧写法照旧核验，新写回执照旧接受），回执来源、组件来源登记与固定输入规则只约束当前规则的记录，旧台账的 doctor、component-event、stage-receipt 与回执核验因此口径一致；修订须用原版本工具或另建计划。无法识别的规则 hash 一律拒绝（退出 2），不按新规则接受。`receipt-refile` 只在输入等价可证时重建引用：有变化的输入必须附在当前树上通过的 `--check` 结果，仅凭理由不能换哈希。轻量任务提交前用 [lightweight-check](TOOLS.md#只读预检与轻量判路) 按实际 diff 重判，失守转本节流程。
 
 ```sh
 python3 scripts/evidence.py finish /evidence/task.json
