@@ -1623,13 +1623,15 @@ def receipt(args):
     if len(set(pins)) != len(pins):
         raise ValueError('Duplicate pinned inputs')
     expected = task.get('component_sources', {}).get(args.obligation)
-    if args.obligation == 'output' and args.source:
+    # Rules added after a release bind records of the current rules. A record of the released rules is
+    # written as the released tool wrote it (item 140 ruling), here as in doctor and verification: an
+    # output receipt may carry --source, and the registration it was written with stands.
+    legacy = released(task)
+    if args.obligation == 'output' and args.source and not legacy:
         raise ValueError('output receipts verify execution artifacts and carry no --source; component '
                          'sources belong to the component obligation receipt')
-    # The registration rule binds records of the current rules; a record of the released rules keeps
-    # the registration it was written with (item 140 ruling), here as in doctor and verification.
     problem = (component_source_problem(args.obligation, expected)
-               if args.obligation != 'output' and expected and not released(task) else None)
+               if args.obligation != 'output' and expected and not legacy else None)
     if problem:
         raise ValueError('Target component canonical source is not a component source: the registered source '
                          + problem)
@@ -1689,7 +1691,10 @@ def receipt_body(args, task, stage, out, inputs, pinned):
         data['review'] = ev.artifact(args.review)
     if not args.adaptation.strip():
         raise ValueError('Adaptation is required')
-    pins_before_checks(task, pinned, data['checks'], out.parent)
+    # The pin order binds records of the current rules too: the released tool fixed a pinned input
+    # before or after the checks, and verification of a released record reads it that way.
+    if not released(task):
+        pins_before_checks(task, pinned, data['checks'], out.parent)
     out.parent.mkdir(parents=True, exist_ok=True)
     save(out, data)
     print(out)

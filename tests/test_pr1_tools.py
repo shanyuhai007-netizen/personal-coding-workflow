@@ -1111,6 +1111,46 @@ class Pr1ToolTests(unittest.TestCase):
         # The same receipt on a record of the current rules stays refused (see
         # test_canonical_component_receipt_passes_and_forged_output_receipt_fails_verification).
 
+    def test_released_record_takes_new_receipts_as_the_released_tool_wrote_them(self):
+        # PR #15 Low2 (item 140 ruling of 2026-12-18): the receipt rules added after the release bind
+        # records of the current rules only. On a ledger the released 0.7.2 tool planned, stage-receipt
+        # writes what that tool wrote: an output receipt that carries --source, and a pinned input fixed
+        # after the verification check. Verification already reads both that way. On a record of the
+        # current rules each stays refused (test_output_receipt_rejects_component_sources_at_creation,
+        # test_pin_captured_after_the_verification_check_is_rejected).
+        self.legacy_record()
+        document = self.root / 'WORKFLOW.md'
+        shutil.copyfile(ROOT / 'WORKFLOW.md', document)
+        sourced = self.root / 'preflight-2.json'
+        result = self.receipt('preflight', sourced, '--source', document, '--input', self.repo / 'app.txt')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(sourced.read_text())['sources'][0]['path'], str(document))
+        self.assertEqual(self.complete('preflight', sourced).returncode, 0)
+        check = self.run_check('check-released')
+        late = self.root / 'late.md'
+        late.write_text('pinned after the check, as the released tool allowed\n')
+        pinned = self.root / 'preflight-3.json'
+        result = self.receipt('preflight', pinned, '--pin-input', late, '--check', check)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(late), json.loads(pinned.read_text())['input_identity']['pinned'])
+        self.assertEqual(self.complete('preflight', pinned).returncode, 0)
+        seen = self.cli('next', self.record)
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+        # A rules hash this tool does not know never takes that branch: refused, nothing written.
+        state = self.state()
+        state['rules_hash'] = 'f' * 64
+        self.record.write_text(json.dumps(state))
+        refused = self.root / 'preflight-4.json'
+        for extra in (['--source', document], ['--pin-input', late, '--check', check]):
+            denied = self.cli('stage-receipt', self.record, '--stage', 'preflight', '--obligation', 'output',
+                              '--mode', 'read', '--verification', 'pass', '--adaptation', 'pc-0.3',
+                              '--artifact', self.proof, '--input', self.repo / 'app.txt', '--out', refused,
+                              *extra)
+            self.assertEqual(denied.returncode, 2, ' '.join(map(str, extra)))
+            self.assertIn('Unsupported or changed rules', denied.stderr)
+            self.assertFalse(refused.exists())
+
     def test_completed_implementation_preflight_binds_its_dependencies(self):
         # Item 140 ruling of 2026-12-18: the rule source scopes preflight to its dependencies for every
         # ticket, so a completed implementation no longer widens it to the tree.

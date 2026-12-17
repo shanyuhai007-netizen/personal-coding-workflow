@@ -9,7 +9,7 @@
 - `plan`：把带依据的事实编译成累积义务，生成或修订任务台账；新票可用 `--version 2` 显式选择 v2 合并闸门；记录绑定规则 hash，已发布规则版本（如 0.7.2）的旧台账可读取并按其原规则语义 `stage-complete`/`finish`，修订须用原版本工具或另建计划（见 [执行说明](EXECUTION.md)）
 - `next`：显示目标、阶段、所需组件与出口，选中首个依赖齐备的阶段
 - `component-event`：登记一条声明的 read/reuse 组件事件；native 需宿主适配器
-- `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件；output 回执不带 `--source`，组件回执创建时即核对 `component_sources` 登记的规范源路径（登记的源必须是组件文档，规则见 [来源登记](COMPONENTS.md#来源登记)；已发布规则版本的旧台账沿用其写入时的登记），被拒的回执不留 `.inputs` 快照目录，同一 `--out` 可直接重试，`--pin-input` 必须在检查之前确定
+- `stage-receipt`：为单个义务写回执，绑定输入、源、检查与组件事件；output 回执不带 `--source`，组件回执创建时即核对 `component_sources` 登记的规范源路径（登记的源必须是组件文档，规则见 [来源登记](COMPONENTS.md#来源登记)；已发布规则版本的旧台账沿用其写入时的写法：登记、output `--source` 与固定输入顺序），被拒的回执不留 `.inputs` 快照目录，同一 `--out` 可直接重试，`--pin-input` 必须在检查之前确定
 - `stage-complete`：核验并登记阶段完成，绑定回执与上下文读数；可加 `--adaptation` 与全部回执的适配标识交叉核对并记入完成记录
 - `stage-resume`：具体修复或 owner 指令之后，为受阻阶段开启新的有限重试周期
 - `operation`：授权副作用之前持久化未知结果，重试前先对账
@@ -114,6 +114,6 @@ python3 scripts/evidence.py validate /path/to/evidence/task.json --repo /path/to
 
 ## 安装恢复
 
-`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)和文档（含根目录 `GLOSSARY.md` 术语权威）；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
+`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)和文档（含根目录 `GLOSSARY.md` 术语权威，以及仓库发布的全部 Markdown 文档——根目录与 `docs/` 下：组件来源的内容比对读取运行中工具旁的这些文档，见 [来源登记](COMPONENTS.md#来源登记)，`tests/test_install.py` 核对仓库清单与 `FILES` 一致）；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
 
 安装中断后直接重跑原安装命令，先恢复旧目录或采用已经切换好的完整目录，再验证本地改动。`--check` 始终只读，遇未完成事务报错。恢复后的用户改动仍拒绝覆盖；先备份、比较并显式迁移。stage 残留供检查与回退，工具不自动删掉用户资料；恢复逻辑同时接受旧版日志中的同级 `.previous-` 备份名与新版状态目录绝对路径。回退时用已知旧版本源重新安装，被替换目录正常转入状态目录备份。并发安装不支持；不要在客户端同时写安装目录时升级。恢复面向进程中断，不保证断电场景。

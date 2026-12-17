@@ -94,7 +94,7 @@ close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、
 
 ## 修订、收口和副作用
 
-范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。绑定已发布规则版本（如 0.7.2）的旧台账由原写入者收口，旧证据不覆盖；读取与 `stage-complete`/`finish` 沿用其写入时的规则语义（output 回执携带 `--source`、固定输入与检查先后的旧写法照旧核验），回执来源、组件来源登记与固定输入规则只约束当前规则的记录，旧台账的 doctor、component-event、stage-receipt 与回执核验因此口径一致；修订须用原版本工具或另建计划。无法识别的规则 hash 一律拒绝（退出 2），不按新规则接受。`receipt-refile` 只在输入等价可证时重建引用：有变化的输入必须附在当前树上通过的 `--check` 结果，仅凭理由不能换哈希。轻量任务提交前用 [lightweight-check](TOOLS.md#只读预检与轻量判路) 按实际 diff 重判，失守转本节流程。
+范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。绑定已发布规则版本（如 0.7.2）的旧台账由原写入者收口，旧证据不覆盖；读取与 `stage-complete`/`finish` 沿用其写入时的规则语义（output 回执携带 `--source`、固定输入与检查先后的旧写法照旧核验，新写回执照旧接受），回执来源、组件来源登记与固定输入规则只约束当前规则的记录，旧台账的 doctor、component-event、stage-receipt 与回执核验因此口径一致；修订须用原版本工具或另建计划。无法识别的规则 hash 一律拒绝（退出 2），不按新规则接受。`receipt-refile` 只在输入等价可证时重建引用：有变化的输入必须附在当前树上通过的 `--check` 结果，仅凭理由不能换哈希。轻量任务提交前用 [lightweight-check](TOOLS.md#只读预检与轻量判路) 按实际 diff 重判，失守转本节流程。
 
 ```sh
 python3 scripts/evidence.py finish /evidence/task.json
