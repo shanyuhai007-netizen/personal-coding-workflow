@@ -28,7 +28,7 @@
 
 ## 来源登记
 
-`component_sources.<name>` 只接受组件文档：规范形 `<skills-dir>/<name>/SKILL.md`（doctor 的查找规则），或与组件同名的平铺文件 `<name>.md`。本工作流自身文档（WORKFLOW、ROUTING、EXECUTION 等）及其改名副本、工具安装目录内的文件、其他文件名（如项目的 `app.txt`）在 plan 登记与修订、doctor、component-event、stage-receipt 和回执核验中一律拒绝——读这些文件不等于加载组件。来源存在不表示宿主有原生调用能力。
+`component_sources.<name>` 只接受组件文档：规范形 `<skills-dir>/<name>/SKILL.md`（doctor 的查找规则），或与组件同名的平铺文件 `<name>.md`。本工作流自身文档（WORKFLOW、ROUTING、EXECUTION 等）及其改名副本、工具安装目录内的文件、其他文件名（如项目的 `app.txt`）在 plan 登记与修订、doctor、component-event、stage-receipt 和回执核验中一律拒绝——读这些文件不等于加载组件；回执核验中的这条规则只约束当前规则的记录，已发布规则版本的旧台账按其写入时的语义核验。来源存在不表示宿主有原生调用能力。
 
 ## 设计参考致谢
 

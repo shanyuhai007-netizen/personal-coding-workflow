@@ -683,20 +683,28 @@ class WorkflowTests(unittest.TestCase):
         result = self.cli('stage-complete', self.record, '--stage', 'implement', '--receipt', receipt, '--cost', self.cost)
         self.assertIn('not registered to this task', result.stderr)
 
-    def test_completed_existing_implementation_skips_work_and_binds_preflight_tree(self):
+    def test_completed_existing_implementation_skips_work_and_binds_preflight_dependencies(self):
+        # The rule source scopes preflight to its dependencies for every ticket: a completed
+        # implementation does not widen it to the tree (item 140 ruling of 2026-12-18).
         self.assertEqual(self.plan(behavior_change=True, nontrivial=True, existing_implementation=True,
                                    implementation_complete=True).returncode, 0)
-        task = self.state()
-        stages = {stage['id']: stage for stage in task['stages']}
+        stages = {stage['id']: stage for stage in self.state()['stages']}
         self.assertNotIn('implement', stages)
-        self.assertEqual(stages['preflight']['scope'], 'tree')
+        self.assertEqual(stages['preflight']['scope'], 'dependencies')
         self.assertTrue({'verify', 'standards', 'spec-review'} <= set(stages))
         self.assertEqual(self.complete('preflight').returncode, 0)
         preflight = self.state()['stages'][0]
         receipt = json.loads(Path(preflight['receipts'][0]).read_text())
-        self.assertIn('tree', receipt['input_identity'])
+        self.assertNotIn('tree', receipt['input_identity'])
+        # A pure implementation edit reuses the preflight; a changed dependency runs it again.
         (self.repo / 'app.txt').write_text('new code after preflight\n')
-        self.assertEqual(json.loads(self.cli('next', self.record, '--json').stdout)['id'], 'preflight')
+        seen = self.cli('next', self.record, '--json')
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        self.assertEqual(self.state()['stages'][0]['status'], 'passed')
+        self.assertNotEqual(json.loads(seen.stdout)['id'], 'preflight')
+        (self.root / 'facts.json').write_text((self.root / 'facts.json').read_text() + '\n')
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        self.assertEqual(self.state()['stages'][0]['status'], 'needs_verification')
 
     def test_failed_component_event_cannot_be_claimed_success(self):
         self.assertEqual(self.plan(behavior_change=True).returncode, 0)

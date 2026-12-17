@@ -479,9 +479,15 @@ class Pr1ToolTests(unittest.TestCase):
         revised = self.cli('plan', '--facts', self.facts, '--record', self.record, '--reason', 'any change')
         self.assertEqual(revised.returncode, 2)
         self.assertIn('original', revised.stderr)
+        # A rules hash this tool does not know is refused everywhere; it never reads as a released record.
         task['rules_hash'] = 'f' * 64
         self.record.write_text(json.dumps(task))
-        self.assertEqual(self.cli('next', self.record).returncode, 2)
+        for command in (['next', self.record], ['finish', self.record],
+                        ['stage-complete', self.record, '--stage', 'preflight', '--receipt', out,
+                         '--cost', self.cost]):
+            refused = self.cli(*command)
+            self.assertEqual(refused.returncode, 2, ' '.join(map(str, command)))
+            self.assertIn('Unsupported or changed rules', refused.stderr)
 
     # ⑤ lightweight path
     def test_lightweight_check_judges_the_actual_diff(self):
@@ -798,7 +804,7 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertIn('verify', refused.stderr)
         self.assertFalse(self.record.exists())
 
-    def legacy_record(self):
+    def legacy_record(self, sourced=False):
         """The released tool's record restored into this fixture's paths; hashes are the real ones."""
         for component in ('tdd', 'code-review'):
             source = self.root / 'skills' / component / 'SKILL.md'
@@ -806,6 +812,14 @@ class Pr1ToolTests(unittest.TestCase):
             source.write_text('Synthetic ' + component + ' source.\n')
         for name, text in (('task.json', BASE_RECORD), ('preflight-1.json', BASE_RECEIPT)):
             (self.root / name).write_text(text.replace('@ROOT@', str(self.root)))
+        if sourced:
+            # What stage-receipt --source wrote under the released rules: a real artifact of a
+            # workflow document on an output receipt.
+            document = self.root / 'WORKFLOW.md'
+            shutil.copyfile(ROOT / 'WORKFLOW.md', document)
+            receipt = json.loads((self.root / 'preflight-1.json').read_text())
+            receipt['sources'] = [{'path': str(document), 'sha256': hashlib.sha256(document.read_bytes()).hexdigest()}]
+            (self.root / 'preflight-1.json').write_text(json.dumps(receipt))
 
     def test_record_written_by_the_released_tool_is_read_and_closed_by_this_tool(self):
         self.legacy_record()
@@ -834,35 +848,72 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertEqual(revised.returncode, 2)
         self.assertIn('original', revised.stderr)
 
-    def test_legacy_output_receipt_carrying_a_document_source_is_demoted(self):
-        # Status quo recorded for a pending ruling: the receipt provenance rule also applies to
-        # released-tool ledgers whose output receipts carried --source, as the real failed ledger did.
-        self.legacy_record()
-        out = self.root / 'preflight-1.json'
-        receipt = json.loads(out.read_text())
-        receipt['sources'] = [{'path': str(ROOT / 'WORKFLOW.md'),
-                               'sha256': hashlib.sha256((ROOT / 'WORKFLOW.md').read_bytes()).hexdigest()}]
-        out.write_text(json.dumps(receipt))
+    def test_released_tool_ledger_with_a_sourced_receipt_closes_under_its_own_rules(self):
+        # Item 140 ruling of 2026-12-18: a record bound to the released 0.7.2 rules is verified with
+        # the semantics it was written under. Its output receipt may carry --source, as the real failed
+        # ledger's did; the provenance rule binds records of the current rules only.
+        self.legacy_record(sourced=True)
         seen = self.cli('next', self.record)
         self.assertEqual(seen.returncode, 0, seen.stderr)
-        stage = self.stage('preflight')
-        self.assertEqual(stage['status'], 'needs_verification')
-        self.assertIn('carry no component sources', ' '.join(stage['invalidated_reason']))
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+        source = self.root / 'skills' / 'tdd' / 'SKILL.md'
+        event = self.cli('component-event', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                         '--mode', 'read', '--status', 'success', '--source', source, '--proof', self.proof)
+        self.assertEqual(event.returncode, 0, event.stderr)
+        implement = self.root / 'implement-1.json'
+        receipt = self.cli('stage-receipt', self.record, '--stage', 'implement', '--obligation', 'tdd',
+                           '--mode', 'read', '--verification', 'pass', '--adaptation', 'pc-0.3',
+                           '--source', source, '--event', event.stdout.strip(), '--artifact', self.proof,
+                           '--input', self.repo / 'app.txt', '--out', implement)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        self.assertEqual(self.complete('implement', implement).returncode, 0)
+        verify = self.root / 'verify-1.json'
+        self.assertEqual(self.receipt('verify', verify, '--input', self.repo / 'app.txt',
+                                      '--check', self.run_check('check-verify')).returncode, 0)
+        self.assertEqual(self.complete('verify', verify).returncode, 0)
+        raw = self.root / 'observation.txt'
+        raw.write_text('Observed fixture operation returns expected result locally.\n')
+        report = self.root / 'acceptance-report.json'
+        report.write_text(json.dumps([{'id': 'local', 'status': 'pass', 'behavior': 'Run fixture operation',
+                                       'target': 'local fixture', 'observation': 'Returned expected fixture result',
+                                       'evidence': [str(raw)]}]))
+        self.assertEqual(self.cli('acceptance', self.record, '--report', report).returncode, 0)
+        close = self.root / 'close-1.json'
+        self.assertEqual(self.receipt('close', close, '--input', self.repo / 'app.txt').returncode, 0)
+        self.assertEqual(self.complete('close', close).returncode, 0)
+        finished = self.cli('finish', self.record)
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertEqual(self.state()['status'], 'VERIFIED')
+        # The same receipt on a record of the current rules stays refused (see
+        # test_canonical_component_receipt_passes_and_forged_output_receipt_fails_verification).
 
-    def test_completed_implementation_keeps_preflight_tree_scoped(self):
-        # Status quo recorded for a pending ruling: the rule source scopes preflight to its dependencies,
-        # but a completed implementation keeps the whole tree bound (base test
-        # test_completed_existing_implementation_skips_work_and_binds_preflight_tree).
+    def test_completed_implementation_preflight_binds_its_dependencies(self):
+        # Item 140 ruling of 2026-12-18: the rule source scopes preflight to its dependencies for every
+        # ticket, so a completed implementation no longer widens it to the tree.
         features = {'behavior_change': True, 'existing_implementation': True, 'implementation_complete': True}
         self.assertEqual(self.plan(features=features).returncode, 0)
         rule = next(item for item in json.loads((SCRIPTS / 'workflow_rules.json').read_text())['stages']
                     if item['id'] == 'preflight')
-        self.assertEqual(rule['scope'], 'dependencies')
-        self.assertEqual(self.stage('preflight')['scope'], 'tree')
+        self.assertNotIn('implement', [stage['id'] for stage in self.state()['stages']])
+        self.assertEqual((self.stage('preflight')['scope'], rule['scope']), ('dependencies', 'dependencies'))
+        # Without an enumerable dependency the preflight fails closed on the whole tree.
+        unenumerated = self.root / 'preflight-unenumerated.json'
+        self.assertEqual(self.receipt('preflight', unenumerated).returncode, 0)
+        self.assertIn('tree', json.loads(unenumerated.read_text())['input_identity'])
+        contract = self.repo / 'AGENTS.md'
+        contract.write_text('# fixture contract\n')
         out = self.root / 'preflight-1.json'
-        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        self.assertEqual(self.receipt('preflight', out, '--input', contract).returncode, 0)
         self.assertEqual(self.complete('preflight', out).returncode, 0)
+        self.assertNotIn('tree', json.loads(out.read_text())['input_identity'])
+        # Dependencies unchanged: a pure implementation edit reuses the preflight.
         (self.repo / 'feature.py').write_text('print("pure implementation")\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'implement')
+        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+        # A dependency changed: the preflight runs again.
+        contract.write_text('# fixture contract changed\n')
         self.assertEqual(self.cli('next', self.record).returncode, 0)
         self.assertEqual(self.stage('preflight')['status'], 'needs_verification')
 

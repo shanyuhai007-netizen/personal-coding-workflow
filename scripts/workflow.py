@@ -153,8 +153,9 @@ def component_availability(task):
                 continue
             name = obligation['id']
             expected = registered.get(name)
-            # A registration that cannot stand for a component is as unusable as a missing one.
-            available = (bool(expected) and component_source_problem(name, expected) is None
+            # A registration that cannot stand for a component is as unusable as a missing one; a
+            # record of the released rules keeps the registration it was written with.
+            available = (bool(expected) and (released(task) or component_source_problem(name, expected) is None)
                          and Path(expected).expanduser().is_file())
             previous = availability.get(name, {'required': False})
             availability[name] = {'status': 'available' if available else 'missing',
@@ -221,9 +222,9 @@ def compile_stages(facts, rules):
         if rule['id'] == 'implement' and facts.get('implementation_complete', {}).get('value', False):
             continue
         if selected(rule['when'], facts):
+            # Every stage takes the scope of its rule, preflight included: a completed implementation
+            # binds the preflight to its dependencies like any other ticket (item 140 ruling).
             stage = {k: v for k, v in rule.items() if k not in ('when', 'after', 'optional_components')}
-            if rule['id'] == 'preflight' and facts.get('implementation_complete', {}).get('value', False):
-                stage['scope'] = 'tree'
             optional = [c for c in stage['components'] if c in rule.get('optional_components', [])]
             stage.update(status='pending', receipts=[], attempts=0, goal_refs=['user-goal'],
                          required_obligations=[c for c in stage['components'] if c not in optional],
@@ -355,6 +356,11 @@ def load(path, repo=None):
         raise ValueError('Task repository identity mismatch')
     task['record_path'] = str(Path(path).resolve())
     return task
+
+
+def released(task):
+    """Whether the record is bound to a released rule source and keeps the semantics it was written under."""
+    return task.get('rules_hash') in LEGACY_RULES_HASHES
 
 
 def stage_by_id(task, name):
@@ -919,11 +925,15 @@ def verify_receipt(task, stage, receipt_path):
     if stage['id'] in ('standards', 'spec-review', 'close') and not {'conditions', 'acceptance'} <= receipt['input_identity'].keys():
         raise ValueError('Original conditions and acceptance identity required; recheck legacy review/closure')
     verify_identity(task, receipt['input_identity'])
-    if receipt['obligation_id'] == 'output' and receipt.get('sources'):
+    # Rules added after a release bind records of the current rules only: a ledger of a released rule
+    # source is read and closed with the semantics it was written under (item 140 ruling).
+    current = not released(task)
+    if current and receipt['obligation_id'] == 'output' and receipt.get('sources'):
         raise ValueError('output receipts verify execution artifacts and carry no component sources; '
                          'a workflow document is not a component receipt')
-    pins_before_checks(task, receipt['input_identity'].get('pinned', {}), receipt.get('checks', []),
-                       receipt_path.parent)
+    if current:
+        pins_before_checks(task, receipt['input_identity'].get('pinned', {}), receipt.get('checks', []),
+                           receipt_path.parent)
     refs = receipt['sources'] + receipt['artifacts']
     if receipt.get('refile'):
         refs.append(receipt['refile']['source_receipt'])
@@ -951,7 +961,7 @@ def verify_receipt(task, stage, receipt_path):
     if receipt['obligation_id'] != 'output':
         expected = task.get('component_sources', {}).get(receipt['obligation_id'])
         actual = [str(ev.resolve_file(receipt_path.parent, item['path']).resolve()) for item in receipt['sources']]
-        problem = component_source_problem(receipt['obligation_id'], expected) if expected else None
+        problem = component_source_problem(receipt['obligation_id'], expected) if expected and current else None
         if not expected or problem or str(Path(expected).resolve()) not in actual:
             raise ValueError('Target component canonical source identity missing'
                              + (': the registered source ' + problem if problem else ''))

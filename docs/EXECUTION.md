@@ -4,7 +4,7 @@
 
 ## 建立计划
 
-首次读取 [规则源](../scripts/workflow_rules.json)，将相关事实及依据写入 facts.json。规则源各阶段声明的 `obligations` 必须与其 `components` 推导出的映射一致，`plan` 遇到不一致的规则源直接拒绝。台账面向 WORKFLOW.md 全路径任务；满足其小改硬判据的轻量任务不建 facts、计划与回执，保留检查日志和验证性本地提交即可，判据失守再进入本节流程。没有提供的可选布尔事实按 false 处理，所以 Agent 必须复核遗漏；goal 是原请求的具体目标。 推翻、替换或实质改写既有 ADR 或设计契约时填 `formal_decision=true`，即使任务入口是 bug 修复。以旧 ADR 和复现证据为依据，在写新 ADR 或实现前完成计划生成的 `fact-review`。修补 ADR 错字、链接或忠实执行已批准决定沿用原事实。实施中才发现设计反转时先 replan，再继续该阶段。component_sources 是实际可读的规范组件路径，只接受组件文档（[来源登记](COMPONENTS.md#来源登记)），不能指向另一目录中的同名文件。实际文件存在不表示宿主有原生调用能力。接续已有完整实现时明确填 `existing_implementation` 与 `implementation_complete`，计划会核验当前树并跳过implement，只补缺失的验收/评审；事实本身仍需在preflight核验。台账各子命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，本文不逐项重复。
+首次读取 [规则源](../scripts/workflow_rules.json)，将相关事实及依据写入 facts.json。规则源各阶段声明的 `obligations` 必须与其 `components` 推导出的映射一致，`plan` 遇到不一致的规则源直接拒绝。台账面向 WORKFLOW.md 全路径任务；满足其小改硬判据的轻量任务不建 facts、计划与回执，保留检查日志和验证性本地提交即可，判据失守再进入本节流程。没有提供的可选布尔事实按 false 处理，所以 Agent 必须复核遗漏；goal 是原请求的具体目标。 推翻、替换或实质改写既有 ADR 或设计契约时填 `formal_decision=true`，即使任务入口是 bug 修复。以旧 ADR 和复现证据为依据，在写新 ADR 或实现前完成计划生成的 `fact-review`。修补 ADR 错字、链接或忠实执行已批准决定沿用原事实。实施中才发现设计反转时先 replan，再继续该阶段。component_sources 是实际可读的规范组件路径，只接受组件文档（[来源登记](COMPONENTS.md#来源登记)），不能指向另一目录中的同名文件。实际文件存在不表示宿主有原生调用能力。接续已有完整实现时明确填 `existing_implementation` 与 `implementation_complete`，计划跳过implement，只补缺失的验收/评审，preflight 与其他票一样按依赖绑定（未给依赖文件则回退绑定完整树）；事实本身仍需在preflight核验。台账各子命令的参数语义（取值含义、何时必填）以 `python3 scripts/evidence.py <命令> --help` 为准，本文不逐项重复。
 
 ```json
 {
@@ -94,7 +94,7 @@ close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、
 
 ## 修订、收口和副作用
 
-范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。绑定已发布规则版本（如 0.7.2）的旧台账可直接读取和收口，修订须用原版本工具或另建计划；其中带 `--source`（流程文档）的旧 output 回执在 `next` 时按现行回执来源规则回到待验证，需重做该阶段回执。`receipt-refile` 只在输入等价可证时重建引用：有变化的输入必须附在当前树上通过的 `--check` 结果，仅凭理由不能换哈希。轻量任务提交前用 [lightweight-check](TOOLS.md#只读预检与轻量判路) 按实际 diff 重判，失守转本节流程。
+范围变化后更新facts，重新plan并提供 `--reason`。阶段义务取并集，修订不能静默删除欠项；原始facts与理由保留。规则hash变化必须显式迁移记录；当前版本不支持自动规则迁移，使用原版本完成旧任务，或另建计划明确核验复用旧成果。绑定已发布规则版本（如 0.7.2）的旧台账由原写入者收口，旧证据不覆盖；读取与 `stage-complete`/`finish` 沿用其写入时的规则语义（output 回执携带 `--source`、固定输入与检查先后的旧写法照旧核验），回执来源、组件来源登记与固定输入规则只约束当前规则的记录；修订须用原版本工具或另建计划。无法识别的规则 hash 一律拒绝（退出 2），不按新规则接受。`receipt-refile` 只在输入等价可证时重建引用：有变化的输入必须附在当前树上通过的 `--check` 结果，仅凭理由不能换哈希。轻量任务提交前用 [lightweight-check](TOOLS.md#只读预检与轻量判路) 按实际 diff 重判，失守转本节流程。
 
 ```sh
 python3 scripts/evidence.py finish /evidence/task.json
