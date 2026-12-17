@@ -27,8 +27,10 @@ SESSION_ID = re.compile(r'sess(?:_subagent_agent)?_[0-9a-f-]{36}')
 ROLLOUT = 'model-io-'
 ABORTED = ('abort', 'aborted', 'cancel', 'cancelled', 'canceled')
 BASIS = ('Sum of the recorded usage of every request under the selected roots, one request per (host, session, '
-         'request id); a group lists in unknown_fields every field that at least one of its requests lacks, and '
-         'each of its sums is then a known lower bound, never an estimate. Nothing is read from a context reading.')
+         'request id) and one per record that carries no request id, so a request recorded with an id in one file and '
+         'without one in another is counted twice; a group lists in unknown_fields every field that at least one of its '
+         'requests lacks, and each of its sums is then a known lower bound, never an estimate. Nothing is read from a '
+         'context reading.')
 INPUT_BASIS = ('input_tokens is the host inputTokens, which already includes cached input: cache_read_tokens and '
                'cache_write_tokens are reported as parts of it and are never added to it. output_tokens is counted '
                'on its own. total_tokens is the host totalTokens as recorded, not recomputed.')
@@ -73,34 +75,41 @@ def request_of(session, request, when, model, query, attempt, finish, failed, us
             'finish': finish, 'failed': failed, 'usage': usage}
 
 
+def failed_of(finish, record, box):
+    """Whether a record says that its request failed: by a finish reason "error", or by an error that is not empty
+    in the record or in the response or payload it carries. "error": null has not failed."""
+    return finish == 'error' or bool(record.get('error')) or bool(box.get('error'))
+
+
 def rollout_request(record, session):
     """What one model-io record says about its request; None for a record of any other type."""
     if record.get('type') != 'model_io':
         return None
     response = record.get('response')
     response = response if isinstance(response, dict) else {}
+    finish = reading.text(response.get('finishReason'))
     return request_of(session=reading.text(record.get('sessionId')) or session,
                       request=reading.text(record.get('requestId')), when=moment(record.get('completedAt')),
                       model=model_name(record.get('model')), query=reading.text(record.get('querySource')) or UNKNOWN,
-                      attempt=reading.nonnegative_int(record.get('attempt')),
-                      finish=reading.text(response.get('finishReason')),
-                      failed=response.get('finishReason') == 'error' or 'error' in record, usage=usage_of(response))
+                      attempt=reading.nonnegative_int(record.get('attempt')), finish=finish,
+                      failed=failed_of(finish, record, response), usage=usage_of(response))
 
 
 def transcript_request(record, session):
-    """What one model_complete entry of a child's transcript says about its request; None for any other entry."""
+    """What one model_complete entry of a child's transcript says about its request; None for any other entry.
+    ZCode writes no requestId, attempt or model into it (independent review, 2026-12-17, 767 entries: one traceId
+    for a whole session, sequenceNumber 0 on every entry), so an entry that carries no requestId stands for a
+    request of its own."""
     if record.get('type') != 'model_complete':
         return None
     payload = record.get('payload')
     payload = payload if isinstance(payload, dict) else {}
-    trace, step = reading.text(record.get('traceId')), reading.nonnegative_int(record.get('sequenceNumber'))
+    finish = reading.text(payload.get('finishReason')) or reading.text(payload.get('stopReason'))
     return request_of(session=reading.text(record.get('sessionId')) or session,
-                      request=reading.text(record.get('requestId')) or reading.text(payload.get('requestId'))
-                      or ('%s#%d' % (trace, step) if trace and step is not None else None),
+                      request=reading.text(record.get('requestId')) or reading.text(payload.get('requestId')),
                       when=moment(record.get('timestamp')), model=model_name(payload.get('model') or record.get('model')),
-                      query=SUBAGENT_QUERY, attempt=reading.nonnegative_int(payload.get('attempt')),
-                      finish=reading.text(payload.get('finishReason')),
-                      failed=payload.get('finishReason') == 'error' or 'error' in record, usage=usage_of(payload))
+                      query=SUBAGENT_QUERY, attempt=reading.nonnegative_int(payload.get('attempt')), finish=finish,
+                      failed=failed_of(finish, record, payload), usage=usage_of(payload))
 
 
 def read(path, take, session, host):
@@ -126,8 +135,24 @@ def read(path, take, session, host):
     return hits, bad, others
 
 
+def entry_of(session, entry, path):
+    """One session's mapping entry as this tool uses it; the Problem names the session, the file and what is wrong
+    with it. parent, ledger and stages may be absent or null: any other shape of them cannot be used."""
+    where = 'mapping entry of session %s in %s' % (session, path)
+    if not isinstance(entry, dict):
+        raise Problem(where + ' is not an object', 2)
+    parent, ledger, stages = (entry.get(name) for name in ('parent', 'ledger', 'stages'))
+    if parent is not None and not isinstance(parent, str):
+        raise Problem(where + ' has a "parent" that is not a string', 2)
+    if ledger is not None and not isinstance(ledger, str):
+        raise Problem(where + ' has a "ledger" that is not a path', 2)
+    if stages is not None and (not isinstance(stages, list) or any(not isinstance(stage, dict) for stage in stages)):
+        raise Problem(where + ' has "stages" that are not a list of objects', 2)
+    return {'parent': parent, 'ledger': ledger, 'stages': stages or []}
+
+
 def links_of(paths):
-    """Session entries of the mapping files, merged; the ValueError names the file that cannot be used."""
+    """Session entries of the mapping files, merged; the Problem names what cannot be used."""
     links = {}
     for path in paths:
         try:
@@ -137,16 +162,23 @@ def links_of(paths):
         sessions = document.get('sessions') if isinstance(document, dict) else None
         if not isinstance(sessions, dict):
             raise Problem('mapping file has no "sessions" object: %s' % path, 2)
-        links.update(sessions)
+        for session, entry in sessions.items():
+            links[session] = entry_of(session, entry, path)
     return links
+
+
+def mapped_parent(session, links):
+    """The parent that the mapping gives to a child session; None for a main session, whatever its entry says."""
+    entry = links.get(session)
+    return (entry['parent'] or None) if entry and session.startswith(reading.SUBAGENT) else None
 
 
 def windows(entry, session):
     """Stage windows of one session's mapping entry as (from, until, stage), start included and end excluded;
-    the explicit windows come first, then one window per stage completion of the ledger."""
-    entry = entry if isinstance(entry, dict) else {}
+    the explicit windows come first, then one window per stage completion of the ledger. The first ledger window
+    opens at the beginning of time and stages that completed at one moment keep the order of the ledger."""
     found = []
-    for stage in entry.get('stages') or []:
+    for stage in entry['stages']:
         start, end = moment(stage.get('from')), moment(stage.get('until'))
         if start is None or end is None or start > end or not reading.text(stage.get('stage')):
             raise Problem('stage window of session %s needs from, until and stage' % session, 2)
@@ -168,7 +200,7 @@ def windows(entry, session):
     if not completions:
         raise Problem('ledger %s has no stage completion' % ledger, 2)
     start = float('-inf')
-    for end, name in sorted(completions):
+    for end, name in sorted(completions, key=lambda completion: completion[0]):
         found.append((start, end, name))
         start = end
     return found
@@ -182,36 +214,40 @@ def stage_of(when, session_windows):
 
 
 def sources(root, named, everything, links):
-    """Record files under one root: those of the named sessions and of their children, or of every session."""
+    """Sessions under one root that the run takes, each with its record files and its parent: those named and their
+    children, or every one. A parent is read from the directory a child sits in under agents/, or else from the
+    mapping; the mapping's parent is for child sessions only."""
     rollout, agents = root / 'cli' / 'rollout', root / 'cli' / 'agents'
-    files = {}
+    files, transcripts, children = {}, {}, {}
     for path in sorted(rollout.glob(ROLLOUT + '*.jsonl')):
         session = path.name[len(ROLLOUT):-len('.jsonl')]
         if SESSION_ID.fullmatch(session):
             files.setdefault(session, []).append((path, rollout_request, session))
-    transcripts = {}
-    for path in sorted(agents.glob('*/agent_*/transcript.jsonl')):
-        parent, child = path.parent.parent.name, reading.SUBAGENT + path.parent.name[len('agent_'):]
-        if SESSION_ID.fullmatch(parent) and SESSION_ID.fullmatch(child):
-            transcripts.setdefault(child, [parent, []])[1].append((path, transcript_request, child))
+    for path in sorted(agents.glob('*/agent_*')):
+        parent, child = path.parent.name, reading.SUBAGENT + path.name[len('agent_'):]
+        if not path.is_dir() or not (SESSION_ID.fullmatch(parent) and SESSION_ID.fullmatch(child)):
+            continue
+        children.setdefault(child, parent)  # A child sits in a directory under its parent.
+        transcript = path / 'transcript.jsonl'
+        if transcript.is_file():
+            transcripts.setdefault(child, []).append((transcript, transcript_request, child))
     chosen = {}
     for session in named:
         chosen.setdefault(session, None)
-        for path in agents.glob(session + '/agent_*'):
-            if path.is_dir() and not session.startswith(reading.SUBAGENT):  # A child sits in a directory under its parent.
-                chosen.setdefault(reading.SUBAGENT + path.name[len('agent_'):], session)
-        for child, entry in links.items():
-            if isinstance(entry, dict) and entry.get('parent') == session:
+        for child, parent in children.items():
+            if parent == session:
+                chosen.setdefault(child, session)
+        for child in links:
+            if child.startswith(reading.SUBAGENT) and links[child]['parent'] == session:
                 chosen.setdefault(child, session)
     if everything:
-        for session in [*files, *transcripts]:
+        for session in [*files, *transcripts, *children]:  # A child directory without records is taken too.
             chosen.setdefault(session, None)
     found = []
     for session, parent in chosen.items():
-        if session in transcripts:
-            parent = parent or transcripts[session][0]
+        parent = parent or children.get(session) or mapped_parent(session, links)
         found.append({'session': session, 'parent': parent, 'named': session in named,
-                      'paths': [*files.get(session, []), *transcripts.get(session, [None, []])[1]]})
+                      'paths': [*files.get(session, []), *transcripts.get(session, [])]})
     return sorted(found, key=lambda item: item['session'])
 
 
@@ -229,16 +265,16 @@ def missing_reason(root, chosen):
 
 
 def unique(hits, notes):
-    """One request per (host, session, request id); a hit without an id stands alone. Where a request was recorded
-    more than once the first complete record is kept and every other one is counted."""
+    """One request per (host, session, request id); a hit without an id stands alone, is a request of its own and
+    is counted in records_without_request_id. Where a request was recorded more than once the first complete record
+    is kept and every other one is counted."""
     kept, order = {}, []
     for hit in hits:
         key = (hit['host'], hit['session'], hit['request'] or hit['place'])
-        if hit['request'] is None:
-            notes['records_without_request_id'] += 1
         if key not in kept:
             kept[key] = hit
             order.append(key)
+            notes['records_without_request_id'] += hit['request'] is None
             continue
         notes['duplicate_records_dropped'] += 1
         if hit['usage'] != kept[key]['usage']:
@@ -274,9 +310,11 @@ def observe(requests, notes):
     cache = ('cache_read_tokens', 'cache_write_tokens')
     whole = ('input_tokens', 'output_tokens', 'total_tokens')
     return {
-        'basis': 'Counted on the records that carry them: a failure is response.finishReason "error" or an error field, '
+        'basis': 'Counted on the records that carry them: a failure is a finishReason "error" (the stopReason of a '
+                 'transcript entry) or an error that is not empty in the record or in its response or payload, '
                  'an abort is a finishReason in %s, a retry is attempt above 1; attempts that left no record are not '
-                 'visible. Compaction and idle time leave nothing in a record, so both are unknown (null), not zero.' % (ABORTED,),
+                 'visible, and neither is a retry in a transcript, which records no attempt. Compaction and idle time '
+                 'leave nothing in a record, so both are unknown (null), not zero.' % (ABORTED,),
         'finish_reasons': dict(sorted(Counter(request['finish'] or UNKNOWN for request in requests).items())),
         'failed_requests': sum(request['failed'] for request in requests),
         'aborted_requests': sum(request['finish'] in ABORTED for request in requests),
@@ -377,7 +415,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--session', action='append',
                         help='Session id, sess_<uuid> or sess_subagent_agent_<uuid>; repeatable. A main session brings its children')
-    parser.add_argument('--all', action='store_true', help='Every session that has records under the roots')
+    parser.add_argument('--all', action='store_true',
+                        help='Every session that has records under the roots, and every child directory without records')
     parser.add_argument('--root', action='append',
                         help='Directory holding cli/rollout and cli/agents (default: ~/.zcode); repeatable, one per host')
     parser.add_argument('--host',
@@ -392,6 +431,8 @@ def main():
     if odd:
         return unavailable('Not a session id with --session: %s (pass sess_<uuid> or sess_subagent_agent_<uuid>)'
                            % ', '.join(odd), 2)
+    if args.host is not None and not args.host.strip():
+        return unavailable('--host labels the root in the request key and must not be empty', 2)
     if args.host and len(roots) != 1:
         return unavailable('--host labels exactly one --root; %d given' % len(roots), 2)
     try:
