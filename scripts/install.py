@@ -16,7 +16,7 @@ FILES = (
     'PROJECT.template.md', 'TASK.template.md', 'RELEASE.template.md', 'ROUTING.md',
     'scripts/evidence.py', 'scripts/workflow.py', 'scripts/acceptance.py', 'scripts/workflow_rules.json',
     'scripts/zcode_hook.py', 'scripts/zcode_reading.py', 'docs/EXECUTION.md', 'docs/ZCODE.md', 'docs/TOOLS.md', 'docs/COMPONENTS.md', 'docs/BENCHMARK.md',
-    'docs/COMPATIBILITY.md', 'docs/VISUAL.md', 'docs/CONTEXT.md', 'docs/SPEC.md', 'LICENSE', 'CHANGELOG.md',
+    'docs/COMPATIBILITY.md', 'docs/VISUAL.md', 'docs/CONTEXT.md', 'docs/SPEC.md', 'docs/COST.md', 'LICENSE', 'CHANGELOG.md',
     'docs/adr/0001-rotate-per-ticket-keep-thinking-in-main-session.md',
     'docs/adr/0002-stop-at-first-clean-round-and-cap-review-rounds.md',
     'docs/adr/0003-fix-rounds-in-fresh-subcontexts-judge-context-use.md',

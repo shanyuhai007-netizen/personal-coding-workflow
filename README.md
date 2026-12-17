@@ -15,7 +15,7 @@ python3 scripts/install.py --target codex
 python3 scripts/install.py --target codex --check
 ```
 
-目标可换为 `claude` 或 `zcode`，分别放到 `~/.agents/skills/`、`~/.claude/skills/`、`~/.zcode/skills/` 下的 `personal-coding/`。安装会分发 34 个受管文件（含根目录 `GLOSSARY.md` 和全部发布的 Markdown 文档）并写入 marker；只更新本包，不下载第三方 skill，不改全局入口、hooks 或权限。升级前修改、未托管文件和同版本漂移会被拒绝；升级会保留前一完整目录。中断后重跑，见 [恢复说明](docs/TOOLS.md#安装恢复)。
+目标可换为 `claude` 或 `zcode`，分别放到 `~/.agents/skills/`、`~/.claude/skills/`、`~/.zcode/skills/` 下的 `personal-coding/`。安装会分发 35 个受管文件（含根目录 `GLOSSARY.md` 和全部发布的 Markdown 文档）并写入 marker；只更新本包，不下载第三方 skill，不改全局入口、hooks 或权限。升级前修改、未托管文件和同版本漂移会被拒绝；升级会保留前一完整目录。中断后重跑，见 [恢复说明](docs/TOOLS.md#安装恢复)。
 
 此 Git 仓库是唯一产品源码；安装目录是锁版本副本，旧文档包是历史基准。更新需审阅新版本、运行测试后重新安装。安装成功、客户端发现、模型实际选择、完整任务通过是四层不同证据。源码仍为实验候选；仓库 `0.7.2` 的隔离安装与全量测试结果见 [版本记录](CHANGELOG.md)，共享安装副本需按上述纪律在审阅后更新。
 

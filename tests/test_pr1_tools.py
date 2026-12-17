@@ -1124,7 +1124,9 @@ class Pr1ToolTests(unittest.TestCase):
         sourced = self.root / 'preflight-2.json'
         result = self.receipt('preflight', sourced, '--source', document, '--input', self.repo / 'app.txt')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(sourced.read_text())['sources'][0]['path'], str(document))
+        # The tool stores the resolved path (evidence.py artifact), and a temp directory can sit behind a
+        # symlink (macOS /var → /private/var): the expectation is resolved as well.
+        self.assertEqual(json.loads(sourced.read_text())['sources'][0]['path'], str(document.resolve()))
         self.assertEqual(self.complete('preflight', sourced).returncode, 0)
         check = self.run_check('check-released')
         late = self.root / 'late.md'
@@ -1132,7 +1134,7 @@ class Pr1ToolTests(unittest.TestCase):
         pinned = self.root / 'preflight-3.json'
         result = self.receipt('preflight', pinned, '--pin-input', late, '--check', check)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(str(late), json.loads(pinned.read_text())['input_identity']['pinned'])
+        self.assertIn(str(late.resolve()), json.loads(pinned.read_text())['input_identity']['pinned'])
         self.assertEqual(self.complete('preflight', pinned).returncode, 0)
         seen = self.cli('next', self.record)
         self.assertEqual(seen.returncode, 0, seen.stderr)

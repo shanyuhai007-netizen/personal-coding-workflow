@@ -267,13 +267,13 @@ class WorkflowInstallTests(unittest.TestCase):
 
     def test_install_ships_glossary_and_check_matches_marker(self):
         self.assertIn('GLOSSARY.md', installer.FILES)
-        self.assertEqual(len(installer.FILES), 34)
+        self.assertEqual(len(installer.FILES), 35)
         source = SCRIPT.parents[1]
         installer.install(source, self.dest)
         self.assertTrue((self.dest / 'GLOSSARY.md').is_file())
         marker = json.loads((self.dest / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 34)
+        self.assertEqual(len(marker['files']), 35)
         self.assertEqual(marker['files']['GLOSSARY.md'],
                          hashlib.sha256((source / 'GLOSSARY.md').read_bytes()).hexdigest())
         self.assertTrue(installer.install(source, self.dest, check=True).startswith('CURRENT'))
@@ -291,7 +291,7 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertTrue((installed / 'GLOSSARY.md').is_file())
         marker = json.loads((installed / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 34)
+        self.assertEqual(len(marker['files']), 35)
         result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode', '--check'],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -305,7 +305,9 @@ class WorkflowInstallTests(unittest.TestCase):
         published = sorted(str(p.relative_to(source)) for p in
                            [*source.glob('*.md'), *(source / 'docs').rglob('*.md')] if p.is_file())
         self.assertEqual(published, sorted(name for name in installer.FILES if name.endswith('.md')))
-        for name in ('AGENTS.md', 'docs/SPEC.md', 'README.md', 'CHANGELOG.md'):
+        # docs/COST.md reached main (PR #14) after the first list was written and is named too: a document
+        # that arrives between two rounds of this PR is exactly the one the list above must catch.
+        for name in ('AGENTS.md', 'docs/SPEC.md', 'docs/COST.md', 'README.md', 'CHANGELOG.md'):
             self.assertIn(name, installer.FILES)
         self.assertTrue(any(name.startswith('docs/adr/') for name in installer.FILES))
         self.assertTrue(any(name.startswith('docs/agents/') for name in installer.FILES))
@@ -354,8 +356,10 @@ class WorkflowInstallTests(unittest.TestCase):
                        '--cache-dir', self.root / 'cache')
 
         # Every document that was missing from the distribution, plus the two root documents the
-        # review named: as a flat <name>.md and as <name>/SKILL.md.
-        named = [installed / name for name in ('docs/SPEC.md', 'AGENTS.md', 'README.md', 'CHANGELOG.md')]
+        # review named and docs/COST.md, which arrived from main (PR #14) after that list was written:
+        # as a flat <name>.md and as <name>/SKILL.md.
+        named = [installed / name for name in
+                 ('docs/SPEC.md', 'docs/COST.md', 'AGENTS.md', 'README.md', 'CHANGELOG.md')]
         named += sorted((installed / 'docs/adr').glob('*.md')) + sorted((installed / 'docs/agents').glob('*.md'))
         for index, document in enumerate(named):
             self.assertTrue(document.is_file(), document)
