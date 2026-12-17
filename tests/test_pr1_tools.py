@@ -397,10 +397,20 @@ class Pr1ToolTests(unittest.TestCase):
 
     def test_record_bound_to_legacy_rules_reads_without_migration_but_is_not_revised(self):
         self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        self.assertEqual(self.complete('preflight', out).returncode, 0)
         task = self.state()
+        # Released-shape stages carry no derived obligations map; closing still verifies the stored
+        # receipts and derives the mapping again from the stage components.
+        for stage in task['stages']:
+            stage.pop('obligations', None)
         task['rules_hash'] = LEGACY_RULES_HASH
         self.record.write_text(json.dumps(task))
-        self.assertEqual(self.cli('next', self.record).returncode, 0)
+        seen = self.cli('next', self.record)
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+        self.assertEqual(self.stage('preflight')['status'], 'passed')
+        self.assertIn('verify=output(必需,执行产物)+interrogate(可选,组件)', seen.stdout)
         revised = self.cli('plan', '--facts', self.facts, '--record', self.record, '--reason', 'any change')
         self.assertEqual(revised.returncode, 2)
         self.assertIn('original', revised.stderr)
