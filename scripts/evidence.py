@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -726,6 +727,165 @@ def validate(record, repo):
     return 0
 
 
+STATE_ENV = 'PERSONAL_CODING_STATE_ROOT'
+DEFAULT_SKILLS_DIRS = ('.zcode/skills', '.agents/skills')
+LIGHT_DECLARATIONS = ('no-formal-decision', 'no-nontrivial-design', 'no-risk-trigger', 'single-work-unit')
+LIGHT_TRIGGER_FACTS = ('formal_decision', 'nontrivial', 'multi_unit', 'performance', 'business_unknown',
+                       'unfamiliar_api', 'interaction', 'visual_change', 'ui', 'react')
+
+
+def state_root():
+    value = os.environ.get(STATE_ENV)
+    return Path(value).expanduser() if value else Path.home() / '.local/state/personal-coding'
+
+
+def tool_fingerprint():
+    """Version label and short fingerprint of the installed tool plus its rule source."""
+    scripts = Path(__file__).resolve().parent
+    version = scripts.parent / 'VERSION'
+    label = version.read_text().strip() if version.is_file() else 'source'
+    parts = [label] + [hashlib.sha256((scripts / name).read_bytes()).hexdigest()
+                       for name in ('workflow_rules.json', 'evidence.py', 'workflow.py')]
+    return label, hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:16]
+
+
+def hit_components(stages):
+    """Component obligations of the stages still owed: name -> required somewhere."""
+    import workflow
+    hits = {}
+    for stage in stages:
+        if stage.get('status') == 'passed':
+            continue
+        for obligation in workflow.obligations_of(stage):
+            if obligation['type'] == 'component':
+                hits[obligation['id']] = hits.get(obligation['id'], False) or obligation['required']
+    return hits
+
+
+def doctor(args):
+    """Read-only capability pre-check: hit components, canonical paths, hashes; blocks on required gaps."""
+    import workflow
+    if bool(args.facts) == bool(args.record):
+        raise ValueError('Pass exactly one of --facts (before planning) or --record (stages still owed)')
+    if args.record:
+        task = workflow.load(args.record)
+        stages, sources = task['stages'], task.get('component_sources', {})
+    else:
+        source = json.loads(Path(args.facts).read_text())
+        stages = workflow.compile_stages(source['facts'], json.loads((Path(__file__).with_name(
+            'workflow_rules.json')).read_text()))
+        sources = source.get('component_sources', {})
+    dirs = ([Path(value).expanduser().resolve() for value in args.skills_dir] if args.skills_dir
+            else [Path.home() / part for part in DEFAULT_SKILLS_DIRS])
+    host = socket.gethostname()
+    label, fingerprint = tool_fingerprint()
+    cache_dir = (Path(args.cache_dir).expanduser() if args.cache_dir
+                 else state_root() / 'capabilities' / (host + '-' + fingerprint))
+    cache_path = cache_dir / 'capabilities.json'
+    try:
+        cache = json.loads(cache_path.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    if cache.get('skills_dirs') != [str(value) for value in dirs]:
+        cache = {'skills_dirs': [str(value) for value in dirs], 'components': {}}
+    components, hit, miss = {}, 0, 0
+    for name in sorted(hit_components(stages)):
+        required = hit_components(stages)[name]
+        registered = sources.get(name)
+        canonical = [directory / name / 'SKILL.md' for directory in dirs]
+        found = next((candidate for candidate in ([Path(registered)] if registered else []) + canonical
+                      if candidate.is_file()), None)
+        status = 'available' if found else 'unavailable'
+        if registered and not Path(registered).is_file() and found and found != Path(registered):
+            status = 'registered_missing'
+        entry = cache['components'].get(name)
+        current = {'path': str(found) if found else None}
+        if found:
+            info = found.stat()
+            current.update(size=info.st_size, mtime_ns=info.st_mtime_ns)
+        if entry and all(entry.get(key) == value for key, value in current.items()):
+            digest = entry.get('sha256')
+            hit += 1
+        else:
+            digest = sha(found) if found else None
+            cache['components'][name] = {**current, 'sha256': digest}
+            miss += 1
+        components[name] = {'required': required, 'status': status, 'path': str(found) if found else None,
+                            'registered': registered or None, 'sha256': digest,
+                            'canonical': [str(value) for value in canonical]}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    write_json(cache_path, cache)
+    blocked = sorted(name for name, item in components.items() if item['required'] and item['status'] != 'available')
+    report = {'host': host, 'tool': label, 'fingerprint': fingerprint, 'cache': {
+        'path': str(cache_path), 'hit': hit, 'miss': miss}, 'components': components, 'blocked': blocked,
+        'attestation': 'read-only pre-check of declared sources; a present source does not prove host invocation'}
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print('doctor: host %s | tool %s (%s) | cache %s | cached %d / hashed %d' % (
+            host, label, fingerprint, cache_path, hit, miss))
+        for name, item in components.items():
+            kind = 'required' if item['required'] else 'optional'
+            detail = item['path'] + ' sha256=' + item['sha256'] if item['sha256'] else (
+                'registered path missing; canonical copy at ' + item['path'] if item['status'] == 'registered_missing'
+                else 'not registered and not found under: ' + ', '.join(item['canonical']))
+            print('%s %s %s %s' % (name, kind, item['status'], detail))
+        if not components:
+            print('no component obligations hit by the pending stages')
+    if blocked:
+        hints = ['%s (%s; %s)' % (name, components[name]['status'],
+                                  're-register the canonical path in component_sources'
+                                  if components[name]['status'] == 'registered_missing'
+                                  else 'install it or register its canonical path') for name in blocked]
+        print('BLOCKED: missing required component source before dispatch: ' + '; '.join(hints),
+              file=sys.stderr if args.json else sys.stdout)
+        return 2
+    return 0
+
+
+def lightweight_check(args):
+    """Re-judge the lightweight criteria on the actual diff; eligibility never grants merge rights."""
+    root = outside_repo(args.repo, args.out)
+    base = git(root, 'rev-parse', '--verify', args.base + '^{commit}')
+    if not is_ancestor(root, base):
+        raise ValueError('Base is not an ancestor of HEAD; pass the task start or an explicit baseline')
+    out = Path(args.out).resolve()
+    if out.exists():
+        raise ValueError('Record already exists; keep every re-judgement as a new file')
+    tree = code_tree(root)
+    files = git(root, 'diff', '--name-only', base, tree, '--').splitlines()
+    problems = []
+    if len(files) != 1:
+        problems.append('single file: %d files changed since base %s' % (len(files), base))
+    undeclared = [name for name in LIGHT_DECLARATIONS if name not in args.declare]
+    if undeclared:
+        problems.append('undeclared criteria (pass --declare for each one that holds): ' + ', '.join(undeclared))
+    triggers = []
+    if args.facts:
+        facts = json.loads(Path(args.facts).read_text())['facts']
+        triggers = [name for name in LIGHT_TRIGGER_FACTS if facts.get(name, {}).get('value') is True]
+        if triggers:
+            problems.append('facts trigger the full path: ' + ', '.join(triggers))
+    if not args.check:
+        problems.append('existing checks must directly verify the change; pass at least one --check run result')
+    checks = [artifact(path) for path in args.check]
+    for path in args.check:
+        verify_check(path, root, tree)
+    record = {'status': 'lightweight_eligible' if not problems else 'full_path_required',
+              'base': base, 'head': head(root), 'tree': tree, 'files': files, 'checks': checks,
+              'declarations': list(args.declare), 'fact_triggers': triggers, 'problems': problems,
+              'notice': 'lightweight eligibility never grants merge rights; a pilot PR still needs the '
+                        'records and merge checks it demands',
+              'at': time.time(), 'attestation': 'declarations are caller-declared; the diff and checks are recomputed'}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_json(out, record)
+    print(json.dumps(record, ensure_ascii=False, indent=2))
+    if problems:
+        raise ValueError('Lightweight criteria not met; switch to the full path (facts, plan, receipts) and '
+                         'reuse completed checks: ' + '; '.join(problems))
+    return 0
+
+
 def add_evidence_parsers(sub, workflow=None):
     """Build the CLI surface: evidence commands plus workflow ledger commands when the module is given."""
     snap = sub.add_parser('snapshot', help='Capture full worktree diff without touching real index')
@@ -775,6 +935,29 @@ def add_evidence_parsers(sub, workflow=None):
     val = sub.add_parser('validate', help='Check supplied evidence records against current tree')
     val.add_argument('record', help='Path to the task.json record to check')
     val.add_argument('--repo', default='.', help='Path to the project repository the record binds')
+    doc = sub.add_parser('doctor', help='Read-only capability pre-check: component sources hit by the pending '
+                                        'stages, with hashes cached per host and tool version; blocks on a '
+                                        'missing required source')
+    doc.add_argument('--facts', help='facts.json to check before planning; exactly one of --facts/--record')
+    doc.add_argument('--record', help='task.json whose stages still owed select the components to check')
+    doc.add_argument('--skills-dir', action='append',
+                     help='Directory holding <name>/SKILL.md copies; repeatable; defaults to '
+                          '~/.zcode/skills and ~/.agents/skills')
+    doc.add_argument('--cache-dir', help='Directory for the capability cache; defaults to a per-host, '
+                                         'per-tool-version directory under the personal-coding state root')
+    doc.add_argument('--json', action='store_true', help='Print the capability report as JSON')
+    light = sub.add_parser('lightweight-check', help='Re-judge the lightweight path criteria on the actual '
+                                                     'diff and checks; never grants merge rights')
+    light.add_argument('--repo', default='.', help='Path to the project repository the diff is judged in')
+    light.add_argument('--base', required=True, help='Commit the task started from; the diff is base to the '
+                                                     'current worktree')
+    light.add_argument('--check', action='append', default=[],
+                       help='run result.json that directly verifies the change on the current tree; repeatable')
+    light.add_argument('--facts', help='facts.json whose trigger facts are checked mechanically')
+    light.add_argument('--declare', action='append', default=[],
+                       help='Criterion the caller asserts: ' + ', '.join(LIGHT_DECLARATIONS) + '; repeatable')
+    light.add_argument('--out', required=True,
+                       help='New file outside the repository for the short judgement record')
     if workflow is not None:
         workflow.add_parsers(sub)
 
@@ -810,6 +993,10 @@ def main():
             return component(args)
         if args.command == 'validate':
             return validate(args.record, args.repo)
+        if args.command == 'doctor':
+            return doctor(args)
+        if args.command == 'lightweight-check':
+            return lightweight_check(args)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, StopIteration) as exc:
         print('ERROR: ' + str(exc), file=sys.stderr)
         return 2

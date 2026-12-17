@@ -75,6 +75,74 @@ def finding_id_key(value):
 
 REVIEW_IDENTITY_KEYS = ('tree', 'head', 'acceptance', 'acceptance_revision', 'conditions')
 
+# Rules hash of each released rule source whose records stay readable: their stages are stored in
+# the record, so read/close commands keep working; revising them needs the original tool version.
+LEGACY_RULES_HASHES = {'a0f9a2f40e4db15ae2e4cefea5b75dd6da98f19901123d6d2d2bc2ee026c88ad': '0.7.2'}
+TOOL_MODULES = ('evidence.py', 'workflow.py', 'acceptance.py')
+# Reading these never loads a component, so they cannot serve as a component execution proof.
+WORKFLOW_DOCUMENTS = ('SKILL.md', 'WORKFLOW.md', 'ROUTING.md', 'ADAPTERS.md', 'EXECUTION.md', 'TOOLS.md',
+                      'COMPONENTS.md', 'ZCODE.md', 'CONTEXT.md', 'VISUAL.md', 'GLOSSARY.md')
+
+
+def tool_identity():
+    """Hashes of the modules that verify evidence; a preflight bound to them cannot outlive an upgrade."""
+    scripts = Path(__file__).resolve().parent
+    return {str(scripts / name): ev.sha(scripts / name) for name in TOOL_MODULES}
+
+
+def obligations_of(stage):
+    """Typed obligations of a stage: declared components, plus 'output' when no component is required."""
+    optional = stage.get('optional_obligations', [])
+    derived = [{'id': component, 'type': 'component', 'required': component not in optional,
+                'source': 'component_sources.' + component} for component in stage['components']]
+    if not stage['required_obligations']:
+        derived.insert(0, {'id': 'output', 'type': 'output', 'required': True})
+    return derived
+
+
+def component_availability(task):
+    """Declared component sources that exist now; gaps are reported, required gaps block before dispatch."""
+    availability = {}
+    for stage in task['stages']:
+        for obligation in obligations_of(stage):
+            if obligation['type'] != 'component':
+                continue
+            name = obligation['id']
+            expected = task.get('component_sources', {}).get(name)
+            available = bool(expected) and Path(expected).is_file()
+            previous = availability.get(name, {'required': False})
+            availability[name] = {'status': 'available' if available else 'missing',
+                                  'required': previous['required'] or obligation['required'],
+                                  'path': str(Path(expected).resolve()) if available else None}
+    return availability
+
+
+def tree_blob_sha(repo, tree, relative):
+    """sha256 of the bytes a recorded tree holds at a repository-relative path; None when absent."""
+    result = subprocess.run(['git', '-C', str(repo), 'cat-file', 'blob', tree + ':' + relative],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if result.returncode != 0:
+        return None
+    return hashlib.sha256(result.stdout).hexdigest()
+
+
+def pins_before_checks(task, pinned, checks, parent):
+    """Pinned inputs are fixed before the checks run: the checked tree already holds the pinned bytes,
+    or the source was last modified no later than the earliest check started."""
+    if not pinned or not checks:
+        return
+    results = [read(ev.resolve_file(parent, ref['path'])) for ref in checks]
+    repo = Path(task['repo']).resolve()
+    for origin, snapshot in pinned.items():
+        path = Path(origin).resolve()
+        relative = path.relative_to(repo).as_posix() if path.is_relative_to(repo) else None
+        if relative and all(tree_blob_sha(repo, result['tree_before'], relative) == snapshot['sha256']
+                            for result in results):
+            continue
+        if snapshot.get('source_mtime', 0) > min(result['started_at'] for result in results):
+            raise ValueError('Pinned input was captured after the verification check; pin inputs before '
+                             'running checks: ' + origin)
+
 
 @contextmanager
 def locked(path):
@@ -114,6 +182,8 @@ def compile_stages(facts, rules):
             stage.update(status='pending', receipts=[], attempts=0, goal_refs=['user-goal'],
                          required_obligations=[c for c in stage['components'] if c not in optional],
                          optional_obligations=optional[:])
+            # The rule table's mapping is derived here, so a stage never carries two disagreeing maps.
+            stage['obligations'] = obligations_of(stage)
             stages.append(stage)
     set_dependencies(stages, rules)
     return stages
@@ -174,6 +244,9 @@ def plan(args):
             old = load(path, root)
             if old['task_id'] != source['task_id']:
                 raise ValueError('Cannot replace another task')
+            if old['rules_hash'] != ev.sha(RULES):
+                raise ValueError('Record binds the released ' + LEGACY_RULES_HASHES[old['rules_hash']] +
+                                 ' rules; revise it with the original tool version or create a new record')
             old_version = 2 if is_v2(old) else 1
             if not explicit_version:
                 version = old_version
@@ -223,7 +296,7 @@ def plan(args):
 
 def load(path, repo=None):
     task = read(path)
-    if task.get('schema') not in (1, 2) or task['rules_hash'] != ev.sha(RULES):
+    if task.get('schema') not in (1, 2) or task['rules_hash'] not in {ev.sha(RULES)} | set(LEGACY_RULES_HASHES):
         raise ValueError('Unsupported or changed rules; explicitly revise plan')
     if repo is not None and Path(task['repo']).resolve() != Path(repo).resolve():
         raise ValueError('Task repository identity mismatch')
@@ -264,6 +337,13 @@ def identity(task, stage, inputs, pinned=None):
         value['pinned'] = pinned
     if stage.get('scope') == 'tree':
         value['tree'] = ev.code_tree(task['repo'])
+    if stage.get('scope') == 'dependencies':
+        # Preflight verified a baseline, the verifying tool and the files it read; later
+        # implementation edits the tree without touching any of them.
+        value.update(base=ev.head(task['repo']), tools=tool_identity(), rules=ev.sha(RULES))
+        if not value['files'] and not pinned:
+            # Dependencies that cannot be enumerated fall back to the whole tree.
+            value['tree'] = ev.code_tree(task['repo'])
     if is_v2(task) and (stage.get('scope') == 'tree' or stage['id'] in ('standards', 'spec-review', 'close')):
         value['head'] = ev.head(task['repo'])
     if stage['id'] in ('standards', 'spec-review', 'close'):
@@ -286,6 +366,13 @@ def verify_identity(task, value):
         raise ValueError('Changed code tree')
     if 'head' in value and ev.head(task['repo']) != value['head']:
         raise ValueError('Changed code commit; re-sign checks and review on the current HEAD')
+    if 'base' in value and not ev.is_ancestor(task['repo'], value['base']):
+        raise ValueError('Baseline commit left the repository history; re-run preflight on the current baseline')
+    for path, expected in value.get('tools', {}).items():
+        if not Path(path).is_file() or ev.sha(path) != expected:
+            raise ValueError('Verification tool changed since preflight; re-run preflight with the current tool')
+    if 'rules' in value and value['rules'] != ev.sha(RULES):
+        raise ValueError('Rules changed since preflight; re-run preflight')
     for key in ('conditions', 'acceptance'):
         if key in value and value[key] != digest(task.get(key)):
             raise ValueError('Changed ' + key + '; recheck review/closure inputs')
@@ -776,6 +863,11 @@ def verify_receipt(task, stage, receipt_path):
     if stage['id'] in ('standards', 'spec-review', 'close') and not {'conditions', 'acceptance'} <= receipt['input_identity'].keys():
         raise ValueError('Original conditions and acceptance identity required; recheck legacy review/closure')
     verify_identity(task, receipt['input_identity'])
+    if receipt['obligation_id'] == 'output' and receipt.get('sources'):
+        raise ValueError('output receipts verify execution artifacts and carry no component sources; '
+                         'a workflow document is not a component receipt')
+    pins_before_checks(task, receipt['input_identity'].get('pinned', {}), receipt.get('checks', []),
+                       receipt_path.parent)
     refs = receipt['sources'] + receipt['artifacts']
     if receipt.get('refile'):
         refs.append(receipt['refile']['source_receipt'])
@@ -924,6 +1016,18 @@ def view(task):
                          '，作废 ' + str(totals['voided']) + '，无结果 ' + str(totals['pending']))
     if clean_round_registered(task):
         lines.append('干净轮已登记，评审到此为止，建议项记后续事项')
+    # Obligation names and source gaps come from one mapping; a pending optional gap is not a debt.
+    lines.append('义务映射：' + ' | '.join(
+        s['id'] + '=' + '+'.join(o['id'] + ('(必需,执行产物)' if o['type'] == 'output' else
+                                             '(必需,组件)' if o['required'] else '(可选,组件)')
+                                 for o in obligations_of(s)) for s in task['stages']))
+    availability = component_availability(task)
+    if availability:
+        lines.append('组件来源：' + '；'.join(
+            name + (' 可用' if item['status'] == 'available' else
+                    ' 必需来源缺失（派前阻塞：安装或登记规范路径后再派）' if item['required'] else
+                    ' 不可用（可选，未装；保留执行产物验证输出）')
+            for name, item in sorted(availability.items())))
     return '\n'.join(lines)
 
 
@@ -1330,6 +1434,9 @@ def operate(args):
             failures = obligation_failures(stage, receipts)
             if failures:
                 raise ValueError('Stage obligation set mismatch: ' + '; '.join(failures))
+            if getattr(args, 'adaptation', '') and {r['adaptation'] for r in receipts} != {args.adaptation}:
+                raise ValueError('Adaptation mismatch: completion declares ' + args.adaptation +
+                                 ' but receipts carry ' + ', '.join(sorted({r['adaptation'] for r in receipts})))
             if is_v2(task) and stage['id'] in REVIEW_AXES:
                 key = review_round_key(receipts[0])
                 if duplicate_review_round(stage, key):
@@ -1342,6 +1449,8 @@ def operate(args):
                 raise ValueError('; '.join(errors))
             stage.pop('recheck_required', None)
             completion = {'at': time.time()}
+            if getattr(args, 'adaptation', ''):
+                completion['adaptation'] = args.adaptation
             if stage['id'] in REVIEW_AXES:
                 reviewed = receipts[0]
                 review_keys = ['tree', 'acceptance', 'acceptance_revision']
@@ -1436,6 +1545,14 @@ def receipt(args):
         raise ValueError('Inputs are live-bound or pinned, not both: ' + ', '.join(overlap))
     if len(set(pins)) != len(pins):
         raise ValueError('Duplicate pinned inputs')
+    expected = task.get('component_sources', {}).get(args.obligation)
+    if args.obligation == 'output' and args.source:
+        raise ValueError('output receipts verify execution artifacts and carry no --source; component '
+                         'sources belong to the component obligation receipt')
+    if args.obligation != 'output' and (not expected or str(Path(expected).resolve()) not in
+                                        {str(Path(p).resolve()) for p in args.source}):
+        raise ValueError('Target component canonical source identity missing; pass --source ' +
+                         str(expected or 'matching the registered component source for ' + args.obligation))
     if pins and stage.get('scope') == 'tree':
         # Final gates must keep binding the delivered tree; pinned snapshots would weaken that.
         raise ValueError('Tree-scoped stages bind the full tree; inputs cannot be pinned here')
@@ -1446,7 +1563,7 @@ def receipt(args):
         for index, source in enumerate(pins):
             target = store / (str(index) + '-' + Path(source).name)
             shutil.copyfile(source, target)
-            pinned[source] = ev.artifact(target)
+            pinned[source] = {**ev.artifact(target), 'source_mtime': os.stat(source).st_mtime}
     event_ref = None
     if args.event:
         event_ref = ev.artifact(args.event)
@@ -1478,6 +1595,7 @@ def receipt(args):
         data['review'] = ev.artifact(args.review)
     if not args.adaptation.strip():
         raise ValueError('Adaptation is required')
+    pins_before_checks(task, pinned, data['checks'], out.parent)
     out.parent.mkdir(parents=True, exist_ok=True)
     save(out, data)
     print(out)
@@ -1497,12 +1615,41 @@ def refile(args):
     if source.get('obligation_id') not in declared_obligations(stage) + ['output']:
         raise ValueError('Unexpected obligation')
     previous = source.get('input_identity')
-    if not previous or set(previous) - {'files', 'pinned'}:
+    if not previous or set(previous) - {'files', 'pinned', 'base', 'tools', 'rules'}:
         raise ValueError('Only file-bound receipts can be refiled; tree/condition-bound work needs a fresh receipt')
     files = {str(Path(p).resolve()): ev.sha(p) for p in previous['files']}
     changed = sorted(path for path, value in files.items() if previous['files'][path] != value)
+    # New hashes cannot be swapped in on a claim: each changed input needs a passing check that
+    # ran after its last modification, or the stage gets a fresh receipt.
+    checks = [ev.artifact(p) for p in args.check]
+    if changed:
+        if not checks:
+            raise ValueError('Input equivalence is unproven: changed inputs need --check results that pass '
+                             'on the current bytes, or create a fresh receipt')
+        tree = ev.code_tree(task['repo'])
+        started = None
+        for ref in checks:
+            if is_v2(task):
+                result = ev.verify_check(ref['path'], task['repo'], tree, head_value=ev.head(task['repo']),
+                                         require_trusted=True)
+            else:
+                result = read(ref['path'])
+                if (result['exit_code'] != 0 or result['tree_before'] != tree or result['tree_after'] != tree
+                        or ev.sha(Path(ref['path']).parent / 'output.log') != result['output_sha256']):
+                    raise ValueError('Refile checks must pass on the current tree: ' + ref['path'])
+            started = result['started_at'] if started is None else min(started, result['started_at'])
+        late = [path for path in changed
+                if not Path(path).is_file() or Path(path).stat().st_mtime > started]
+        if late:
+            raise ValueError('Input equivalence is unproven: these inputs changed after the refile check; '
+                             'run the check on the current bytes or create a fresh receipt: ' + ', '.join(late))
     data = {key: value for key, value in source.items() if key not in ('input_identity', 'refile')}
+    if checks:
+        data['checks'] = source.get('checks', []) + checks
     identity_value = {'files': files}
+    for key in ('base', 'tools', 'rules'):
+        if key in previous:
+            identity_value[key] = previous[key]
     if 'pinned' in previous:
         identity_value['pinned'] = previous['pinned']
     data['input_identity'] = identity_value
@@ -1633,6 +1780,17 @@ def component_event(args):
         if not expected or source != Path(expected).resolve():
             raise ValueError('Source path does not match the registered component')
         proof = ev.artifact(args.proof)
+        proof_path = Path(args.proof).resolve()
+        # The proof must be execution output: this workflow's documents, and the component source
+        # itself (copied or renamed), are listings that show nothing was executed.
+        if (proof_path.resolve().is_relative_to(Path(__file__).resolve().parent.parent)
+                or proof_path.name in WORKFLOW_DOCUMENTS):
+            raise ValueError('Execution proof is a workflow document; reading WORKFLOW/ROUTING/EXECUTION '
+                             'does not load a component; pass the actual execution trace')
+        if Path(proof['path']).stat().st_size == 0:
+            raise ValueError('Execution proof must be nonempty')
+        if proof_path.read_bytes() == source.read_bytes():
+            raise ValueError('Execution proof is a source listing, not an execution trace')
         events_dir = Path(str(path) + '.events')
         events_dir.mkdir(exist_ok=True)
         index = len(list(events_dir.glob('manual-*.json')))
@@ -2355,6 +2513,9 @@ def add_parsers(sub):
                            help='Parent commit equal to current HEAD when ci_sha is a CI merge result commit')
         if name == 'stage-complete':
             p.add_argument('--stage', required=True, help='Id of the stage completing now')
+            p.add_argument('--adaptation', default='',
+                           help='When given, every bound receipt must carry exactly this adaptation '
+                                'identifier; the completion then records it')
             p.add_argument('--receipt', action='append', required=True,
                            help='Receipt file to bind; repeat once per obligation receipt of the stage')
             p.add_argument('--cost', help='Required cost JSON: {basis, last_request, main_total?, child_total?, tokens?, '
@@ -2370,6 +2531,9 @@ def add_parsers(sub):
                           ('reason', 'Why the change is semantics-neutral and only hashes moved'),
                           ('out', 'Path of the new receipt file; the old receipt stays on record')):
         p.add_argument('--' + name, required=True, help=meaning)
+    p.add_argument('--check', action='append', default=[],
+                   help='run-tool result.json that passes on the current tree; repeatable. Required when any '
+                        'bound input changed: it is the only proof that the new bytes were verified')
     p = sub.add_parser('stage-receipt', help='Write one receipt per obligation, binding inputs, sources, '
                                              'checks and the component event for later verification')
     p.add_argument('record', help='Path to the task.json ledger the receipt binds to')

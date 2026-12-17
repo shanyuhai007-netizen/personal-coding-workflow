@@ -851,8 +851,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(statuses['preflight'], 'needs_verification')
         self.assertEqual(statuses['research'], 'needs_verification')
         refiled = self.root / 'preflight-refiled.json'
+        # New hashes are only rebound behind a check that already passed on the new bytes.
+        recheck = self.root / 'preflight-refile-check'
+        self.assertEqual(self.cli('run', '--out', recheck, '--', sys.executable, '-c',
+                                  'print("fixture")').returncode, 0)
         result = self.cli('receipt-refile', self.record, '--receipt', preflight, '--stage', 'preflight',
-                          '--reason', 'comment reflow only; verified facts unchanged', '--out', refiled)
+                          '--reason', 'comment reflow only; verified facts unchanged',
+                          '--check', recheck / 'result.json', '--out', refiled)
         self.assertEqual(result.returncode, 0, result.stderr)
         new_receipt, old_receipt = json.loads(refiled.read_text()), json.loads(preflight.read_text())
         self.assertEqual(new_receipt['refile']['changed_paths'], [str((self.repo / 'app.txt').resolve())])
@@ -1738,8 +1743,12 @@ class WorkflowTests(unittest.TestCase):
         research = {s['id']: s for s in self.state()['stages']}['research']
         self.assertEqual(research['status'], 'needs_verification')
         refiled = self.root / 'grilling-refiled.json'
+        recheck = self.root / 'grilling-refile-check'
+        self.assertEqual(self.cli('run', '--out', recheck, '--', sys.executable, '-c',
+                                  'print("fixture")').returncode, 0)
         result = self.cli('receipt-refile', self.record, '--receipt', grilling, '--stage', 'research',
-                          '--reason', 'fixture whitespace drift only', '--out', refiled)
+                          '--reason', 'fixture whitespace drift only',
+                          '--check', recheck / 'result.json', '--out', refiled)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(refiled.read_text())['obligation_id'], 'grilling')
 

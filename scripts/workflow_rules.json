@@ -30,6 +30,14 @@
       "goal": "核对目标、授权、当前树和旧产物",
       "when": {},
       "components": [],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        }
+      ],
+      "scope": "dependencies",
       "done_when": "目标、边界、完成条件及可复用产物已核验",
       "after": []
     },
@@ -43,6 +51,14 @@
       },
       "components": [
         "grilling"
+      ],
+      "obligations": [
+        {
+          "id": "grilling",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.grilling"
+        }
       ],
       "done_when": "必要业务歧义解决，已有批准继续复用",
       "after": [
@@ -64,6 +80,14 @@
       "components": [
         "research"
       ],
+      "obligations": [
+        {
+          "id": "research",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.research"
+        }
+      ],
       "done_when": "关键事实有一手出处及适用边界",
       "after": [
         "preflight"
@@ -79,6 +103,14 @@
       },
       "components": [
         "diagnosing-bugs"
+      ],
+      "obligations": [
+        {
+          "id": "diagnosing-bugs",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.diagnosing-bugs"
+        }
       ],
       "done_when": "最小复现已运行，根因有区分实验",
       "after": [
@@ -96,6 +128,14 @@
       "components": [
         "diagnosing-bugs"
       ],
+      "obligations": [
+        {
+          "id": "diagnosing-bugs",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.diagnosing-bugs"
+        }
+      ],
       "done_when": "指标单位、负载、分桶、样本和停止条件明确",
       "after": [
         "preflight"
@@ -110,6 +150,13 @@
         ]
       },
       "components": [],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        }
+      ],
       "done_when": "实际环境的原始样本及同口径汇总可追溯",
       "after": [
         "protocol"
@@ -125,6 +172,13 @@
         "design_nontrivial": true
       },
       "components": [],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        }
+      ],
       "independent": true,
       "done_when": "从原始材料独立核验关键事实、语义和推论；取不到独立上下文不得判通过",
       "after": [
@@ -145,6 +199,13 @@
         "design_nontrivial": true
       },
       "components": [],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        }
+      ],
       "done_when": "范围、可观察条件与依赖齐备，已有批准核验后复用",
       "after": [
         "clarify",
@@ -168,6 +229,14 @@
       "components": [
         "modern-web-guidance"
       ],
+      "obligations": [
+        {
+          "id": "modern-web-guidance",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.modern-web-guidance"
+        }
+      ],
       "done_when": "有关平台指导已应用到当前改动",
       "after": [
         "preflight"
@@ -186,6 +255,14 @@
       },
       "components": [
         "vercel-react-best-practices"
+      ],
+      "obligations": [
+        {
+          "id": "vercel-react-best-practices",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.vercel-react-best-practices"
+        }
       ],
       "done_when": "相关React规则已核验并应用",
       "after": [
@@ -206,6 +283,20 @@
       "components": [
         "ui-taste-loop",
         "frontend-design"
+      ],
+      "obligations": [
+        {
+          "id": "ui-taste-loop",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.ui-taste-loop"
+        },
+        {
+          "id": "frontend-design",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.frontend-design"
+        }
       ],
       "done_when": "方向、场景、截图集合和预算明确；已有批准核验后复用",
       "after": [
@@ -231,6 +322,14 @@
       "components": [
         "tdd"
       ],
+      "obligations": [
+        {
+          "id": "tdd",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.tdd"
+        }
+      ],
       "done_when": "公共边界逐切片red→green；已有实现可核验复用；首版最小可收口快照已落盘（报告骨架、已有证据指针、未验项声明）",
       "after": [
         "clarify",
@@ -255,6 +354,13 @@
         ]
       },
       "components": [],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        }
+      ],
       "scope": "tree",
       "done_when": "范围内文档完成，相称检查通过；首版最小可收口快照已落盘（报告骨架、已有证据指针、未验项声明）",
       "after": [
@@ -279,6 +385,13 @@
         ]
       },
       "components": [],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        }
+      ],
       "done_when": "范围内视觉实现完成，必要行为检查通过；首版最小可收口快照已落盘（报告骨架、已有证据指针、未验项声明）",
       "after": [
         "visual-direction",
@@ -301,6 +414,14 @@
       "components": [
         "web-gui-tester"
       ],
+      "obligations": [
+        {
+          "id": "web-gui-tester",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.web-gui-tester"
+        }
+      ],
       "doctor_check": true,
       "done_when": "关键交互路径在运行界面有实际操作记录，截图与测试报告可追溯；捕获的 doctor 检查证明运行实例为当前工作区/代码/端口/隔离数据集",
       "after": [
@@ -321,6 +442,14 @@
       },
       "components": [
         "ui-taste-loop"
+      ],
+      "obligations": [
+        {
+          "id": "ui-taste-loop",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.ui-taste-loop"
+        }
       ],
       "done_when": "按视觉适配协议核验最终截图，必需缺陷已处理、无重要回退、审计及真值有依据；取不到独立上下文不得判通过",
       "after": [
@@ -346,6 +475,19 @@
       "optional_components": [
         "interrogate"
       ],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        },
+        {
+          "id": "interrogate",
+          "type": "component",
+          "required": false,
+          "source": "component_sources.interrogate"
+        }
+      ],
       "scope": "tree",
       "done_when": "适用成功/失败/交互/恢复路径有实际观察",
       "after": [
@@ -369,6 +511,14 @@
       },
       "components": [
         "code-review"
+      ],
+      "obligations": [
+        {
+          "id": "code-review",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.code-review"
+        }
       ],
       "scope": "tree",
       "independent": true,
@@ -397,6 +547,14 @@
       "components": [
         "code-review"
       ],
+      "obligations": [
+        {
+          "id": "code-review",
+          "type": "component",
+          "required": true,
+          "source": "component_sources.code-review"
+        }
+      ],
       "scope": "tree",
       "independent": true,
       "done_when": "完整交付树Spec评审无未解决必要发现；深度随通道余量定并披露，取不到独立上下文不得判通过",
@@ -414,6 +572,13 @@
       "goal": "封存证据并核对本地收口",
       "when": {},
       "components": [],
+      "obligations": [
+        {
+          "id": "output",
+          "type": "output",
+          "required": true
+        }
+      ],
       "scope": "tree",
       "done_when": "必需阶段和条件齐备，未覆盖项及外部授权单列",
       "after": [
