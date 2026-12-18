@@ -47,6 +47,8 @@ python3 scripts/evidence.py stage-receipt /evidence/task.json --stage implement 
 python3 scripts/evidence.py stage-complete /evidence/task.json --stage implement --receipt /evidence/implement-1.json --cost /evidence/implement-1-cost.json
 ```
 
+上面的命令是逐条的示例，不是从一份新计划连着跑完的脚本：`component-event` 把事件写到 `<台账>.events/manual-<序号>.json` 并打印这个路径，`stage-receipt` 的 `--event` 指的是另存的一份副本（可省略，见下文）；`stage-receipt` 靠 `--input`（或 `--pin-input`）绑定与本阶段有关的文件，缺了退出 2（`Stage needs relevant input files`）；`stage-complete` 只在该阶段的前置阶段都完成后登记，前面的 preflight、diagnose 还没完成时退出 2（`Dependencies unmet`）。
+
 每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件，也不带 `--source`（读 WORKFLOW 等流程文档不是组件回执）；组件回执创建时即核对登记的规范源路径；登记的源必须是组件文档（[来源登记](COMPONENTS.md#来源登记)），plan 登记与修订、doctor、component-event、stage-receipt 和回执核验一律拒绝本工作流文档、其改名副本、工具安装目录内的文件和其他文件名。component-event 的 `--proof` 必须是实际执行证据（红绿日志、评审报告等），本工作流自身文档（含改名副本）与组件源文件副本会被拒绝。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。preflight 绑定基线提交（须留在当前历史中）、核验工具、规则与所读依赖文件（`--input`/`--pin-input`）：纯实现改树或新增提交不失效，基线被改写、工具升级、规则或依赖文件变化才重跑；核验工具按模块名比对当前运行工具的 hash，记录中的旧路径不再是依据——换用改动过的副本即失效，内容未变的副本或原工具照常通过；未给依赖文件则绑定完整树。`--pin-input` 必须在检查之前确定。命令输出直接重定向落盘（`>> 日志 2>&1`），退出码单独回显进日志，不经 tee 转手。
 
 关键检查用 `run` 直接传 argv（不经 shell；不要把检查写成 `| tee`/`| tail`，完整输出由 `run` 写入 `output.log`）；v2 记录检查加 `--version 2`，步骤只能是 argv 字符串数组且每步 `argv[0]` 必须精确等于被检仓库根 `trusted_executables.json` 中 `trusted_executables` 列出的绝对路径；多步检查用 `--steps <json>`（`{"steps": [["/abs/exe", "arg"], ...]}`，每步独立 argv 列表），仓库配置的固定 argv 数组模板可用 `--template <name>`：
@@ -72,7 +74,7 @@ verify receipt另外必须提供至少一个 `--check /evidence/check/result.jso
 
 reuse提供 `--reuse-check <当前适用性核验文件>`；所需组件仍须对应源。degraded、失败、unknown不能满足必需阶段。receipt输出路径不可重用，以便保留返工历史。
 
-阶段成本：全路径阶段每次 `stage-complete` 都带 `--cost <json文件>`，其中的 `last_request` 是上下文读数：最近一次请求的上下文大小。读数只有两种形状：`{"tokens": 非负整数, "basis": "来源、会话或回合范围、是否含缓存输入"}`，或读不到时写 `{"basis": "unavailable"}`，不估数；台账原样保存。缺 `--cost`，或既没有 `last_request` 也没有 `cumulative` 的完成被拒绝。其余字段 `basis` 必填（说明计量来源），`tokens`/`duration_ms` 可选、取非负数。成本存入阶段 `costs`，与完成时间戳一起保留历史；回执落成另记 `at` 时间戳，下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。
+阶段成本：全路径阶段每次 `stage-complete` 都带 `--cost <json文件>`，其中的 `last_request` 是上下文读数：最近一次请求的上下文大小。读数只有两种形状：`{"tokens": 非负整数, "basis": "来源、会话或回合范围、是否含缓存输入"}`，或读不到时写 `{"basis": "unavailable"}`，不估数；台账原样保存。缺 `--cost`，或既没有 `last_request` 也没有 `cumulative` 的完成被拒绝。其余字段 `basis` 必填（说明计量来源），`tokens`/`duration_ms` 可选、取非负数。成本存入阶段 `costs`，与完成时间戳一起保留历史；回执落成另记 `at` 时间戳，下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。逐请求用量、`--stage-cost` 的阶段归属和用量留存归档的口径见[成本口径](COST.md)。
 
 成本文件是一个完整的对象：顶层 `basis` 都要有，`last_request` 与 `cumulative` 至少一个（`cumulative` 是到阶段边界的累计用量，由 `cost_rollup.py --stage-cost` 产生，形状与校验见 [COST.md](COST.md#阶段成本)；`last_request` 只是末次请求的快照，不求和）；上面两种读数形状只是 `last_request` 这一个字段的值，单独拿它当整个文件会被拒绝。两种情形各一例，数字为合成值。读到的：
 

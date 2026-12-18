@@ -1,6 +1,6 @@
 # 本地证据工具
 
-新的任务闭环使用 [计划/阶段/收口](EXECUTION.md)；可选自动观察见 [ZCode适配](ZCODE.md)。下文validate保留旧记录兼容，只检查声明，不校验任务预期义务集合。
+新的任务闭环使用 [计划/阶段/收口](EXECUTION.md)；可选自动观察见 [ZCode适配](ZCODE.md)。逐请求用量、[阶段成本](COST.md#阶段成本)读数和[用量留存归档](COST.md#用量留存归档)的命令与口径见[成本口径](COST.md)。下文validate保留旧记录兼容，只检查声明，不校验任务预期义务集合。
 
 ## 台账命令
 
@@ -81,7 +81,7 @@ python3 scripts/evidence.py archive --file /path/to/driver.py --file /path/to/sa
 python3 scripts/evidence.py verify-archive /path/to/durable/benchmark-1
 ```
 
-逐个选脱敏文件，名称须唯一。输出 manifest.json 和副本；先验证副本与任务指针，再清理临时源。archive 不自动脱敏、不递归搬整个会话；目录类型自行选文件。改变归档内容后 hash 校验失败。证据是否适合入 git 由项目数据约束决定。
+逐个选脱敏文件，名称须唯一。输出 manifest.json 和副本；先验证副本与任务指针，再清理临时源。archive 不自动脱敏、不递归搬整个会话；目录类型自行选文件。改变归档内容后 hash 校验失败。证据是否适合入 git 由项目数据约束决定。这里归档的是证据文件；用量读数的留存归档是另一组命令，见[用量留存归档](COST.md#用量留存归档)。
 
 ## 非平凡任务的完成记录校验
 
@@ -116,6 +116,6 @@ python3 scripts/evidence.py validate /path/to/evidence/task.json --repo /path/to
 
 ## 安装恢复
 
-`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)和文档（含根目录 `GLOSSARY.md` 术语权威，以及仓库发布的全部 Markdown 文档——根目录与 `docs/` 下：组件来源的内容比对读取运行中工具旁的这些文档，见 [来源登记](COMPONENTS.md#来源登记)，`tests/test_install.py` 核对仓库清单与 `FILES` 一致）；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
+`install.py` 只在源仓库运行，按 `scripts/install.py` 中的 `FILES` 白名单分发工作流规则、CLI、可选ZCode adapter、ZCode专用的只读[上下文读数命令](ZCODE.md#上下文读数)、只读的[成本聚合与归档脚本](COST.md#命令)（`cost_rollup.py`、`cost_archive.py`，0.8.0 起随包分发，共 37 个受管文件）和文档（含根目录 `GLOSSARY.md` 术语权威，以及仓库发布的全部 Markdown 文档——根目录与 `docs/` 下：组件来源的内容比对读取运行中工具旁的这些文档，见 [来源登记](COMPONENTS.md#来源登记)，`tests/test_install.py` 核对仓库清单与 `FILES` 一致）；不自动安装专业组件或启用hooks。升级采用完整staging、事务日志和目录切换；被替换旧版备份到客户端技能扫描路径之外的状态目录 `~/.local/state/personal-coding/backups/<宿主>/<技能名>/<版本>/`（可用 `PERSONAL_CODING_STATE_ROOT` 重定向），每目录仅保留最近一份，更旧版本从 git 历史找回。两个rename之间可能短暂没有目标目录，客户端应在升级结束后重新加载。
 
 安装中断后直接重跑原安装命令，先恢复旧目录或采用已经切换好的完整目录，再验证本地改动。`--check` 始终只读，遇未完成事务报错。恢复后的用户改动仍拒绝覆盖；先备份、比较并显式迁移。stage 残留供检查与回退，工具不自动删掉用户资料；恢复逻辑同时接受旧版日志中的同级 `.previous-` 备份名与新版状态目录绝对路径。回退时用已知旧版本源重新安装，被替换目录正常转入状态目录备份。并发安装不支持；不要在客户端同时写安装目录时升级。恢复面向进程中断，不保证断电场景。

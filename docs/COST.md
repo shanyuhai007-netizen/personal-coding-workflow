@@ -1,6 +1,6 @@
 # 成本聚合口径
 
-[成本聚合命令](#命令)把 ZCode 逐请求记录汇总成一份稳定 JSON，本文件是这份 JSON 的唯一契约。它回答的是「这张票实际用了多少 token」；[上下文读数](ZCODE.md#上下文读数)的 `last_request` 只是最近一次请求的上下文快照，不求和、不跨阶段累加，不能当账单。聚合与归档脚本（`cost_rollup.py`、`cost_archive.py`）只读，不写宿主记录，也不改 `scripts/evidence.py`、`scripts/workflow.py`；`scripts/workflow.py` 的 `stage-complete --cost` 通过 [`--stage-cost` 的累计读数](#阶段成本)接入本 JSON。
+[成本聚合命令](#命令)把 ZCode 逐请求记录汇总成一份稳定 JSON，本文件是这份 JSON 的唯一契约。它回答的是「这张票实际用了多少 token」；[上下文读数](ZCODE.md#上下文读数)的 `last_request` 只是最近一次请求的上下文快照，不求和、不跨阶段累加，不能当账单。聚合与归档脚本（`cost_rollup.py`、`cost_archive.py`）只读，不写宿主记录，也不改 `scripts/evidence.py`、`scripts/workflow.py`；两者自 0.8.0 起在 `scripts/install.py` 的分发白名单里，随包安装，下文命令在源仓库和安装副本里路径相同（[安装](../README.md#安装)）；`scripts/workflow.py` 的 `stage-complete --cost` 通过 [`--stage-cost` 的累计读数](#阶段成本)接入本 JSON。
 
 ## 口径
 
@@ -96,7 +96,7 @@ python3 scripts/cost_archive.py rollup --session sess_<uuid> --map /evidence/sta
 
 `archive` 读 `--root`（默认 `~/.zcode`），`--host` 是必填的宿主标签（字母、数字、点、下划线、连字符），它的批次放在这个标签之下，标签也是请求键的一部分。`cleanup --dry-run` 只列出会删的批次，`cleanup --host` 只处理一个宿主。`rollup` 的 `--session`（可重复）与 `--all` 必须且只能给一个，含义同聚合命令；带 `--root` 时只能给一个根，并且必须用 `--host` 说明它的归档写在哪个标签下，归档与活记录按请求键合并，两处都有的请求只计一次。
 
-每次运行在 stdout 打印一个 JSON 对象：成功退出 0，选择有误退出 2，冲突退出 3，读不到、没有记录或归档不通过 `verify` 退出 1。读不到时打印 `{"basis": "unavailable", "reason": …}` 并把原因写到 stderr；`verify` 例外，它总是打印自己的报告（`ok`、`problems`、每个批次的 `state`），结果由退出码表示。`rollup` 打印[JSON](#json)一节的全部键，另加一节 `archive`：`root`、`hosts`、`batches`、`entries`、`sources_archived`、`sources_still_live`、`sources_rotated`、`records_not_taken`。合计跨宿主，`--host` 不过滤归档：`hosts`、`batches`、`entries`、`records_not_taken` 说的是读到的全部批次，不论宿主。`sources_archived`、`sources_still_live`、`sources_rotated` 只数 `--host` 的批次（没给 `--host` 时数读到的全部批次）：别的宿主的来源路径是另一台机器上的文件，同一路径在本机存在与否不说明 `--root` 下还剩什么。没有 `--root` 时 `sources_still_live`、`sources_rotated` 为 `null`。归档里的 `duplicate_records_dropped` 和 `conflicting_duplicates` 把读到的各批 manifest 的 `duplicates` 与活记录合在一起，按记录位置去重：一条记录无论几个批次都见过只计一次；各批 manifest 的 `counts` 仍是它当次所见。带 `--root` 时活记录与归档条目按请求键合并，每个活记录都对上一条归档条目，所以这两个数会接近活记录数。坏行数和其他记录类型不进 `observations`，在 manifest `sources` 各来源的 `bad_lines` 和 `other_record_types` 里，`counts` 里没有它们。归档脚本与聚合命令一样不在 `scripts/install.py` 的分发白名单里，只在源仓库可用。
+每次运行在 stdout 打印一个 JSON 对象：成功退出 0，选择有误退出 2，冲突退出 3，读不到、没有记录或归档不通过 `verify` 退出 1。读不到时打印 `{"basis": "unavailable", "reason": …}` 并把原因写到 stderr；`verify` 例外，它总是打印自己的报告（`ok`、`problems`、每个批次的 `state`），结果由退出码表示。`rollup` 打印[JSON](#json)一节的全部键，另加一节 `archive`：`root`、`hosts`、`batches`、`entries`、`sources_archived`、`sources_still_live`、`sources_rotated`、`records_not_taken`。合计跨宿主，`--host` 不过滤归档：`hosts`、`batches`、`entries`、`records_not_taken` 说的是读到的全部批次，不论宿主。`sources_archived`、`sources_still_live`、`sources_rotated` 只数 `--host` 的批次（没给 `--host` 时数读到的全部批次）：别的宿主的来源路径是另一台机器上的文件，同一路径在本机存在与否不说明 `--root` 下还剩什么。没有 `--root` 时 `sources_still_live`、`sources_rotated` 为 `null`。归档里的 `duplicate_records_dropped` 和 `conflicting_duplicates` 把读到的各批 manifest 的 `duplicates` 与活记录合在一起，按记录位置去重：一条记录无论几个批次都见过只计一次；各批 manifest 的 `counts` 仍是它当次所见。带 `--root` 时活记录与归档条目按请求键合并，每个活记录都对上一条归档条目，所以这两个数会接近活记录数。坏行数和其他记录类型不进 `observations`，在 manifest `sources` 各来源的 `bad_lines` 和 `other_record_types` 里，`counts` 里没有它们。归档脚本与聚合命令一样在 `scripts/install.py` 的分发白名单里（0.8.0 起），安装副本的 `scripts/` 下同样可用。
 
 ## 限制
 
@@ -107,4 +107,4 @@ python3 scripts/cost_archive.py rollup --session sess_<uuid> --map /evidence/sta
 - 同一主机的台账与 rollout 才能按时刻对齐；跨主机合并需分别运行并各自给 `--host`。
 - devbox 实测（2026-12-18）：主会话的 model-io 记录每条带 `requestId`，`traceId` 在一个会话里是常量，不能当请求键；记录里没有 `error` 键。失败、非空 `error` 字段和 transcript 的 `stopReason` 取值只在合成测试里覆盖过，devbox 上没有留下任何 transcript。
 - 真实样本的证据缺口：PR #16 描述引用的 devbox 只读样本（128 个请求 = main_turn 76 + project_memory_extract 35 + session_title 17，辅助请求 52 且用量齐全 52/52，`usage_complete` 126/128）只留在仓外证据目录的一段对比摘要里，原始 JSON 没有随变更留存，本机已无法按同一组记录复算，引用时按证据缺口对待。仓外留存的两次较晚读取是 162 个请求 = 110 + 35 + 17（辅助请求 51 且用量齐全 51/51，`usage_complete` 161/162）和 140 = 88 + 35 + 17（辅助请求 52 且用量齐全 52/52，`usage_complete` 140/140）：辅助部分与上面一致，主会话部分随会话进行而变化，两次都不是那组数字，也不能代替它。
-- 本命令不在 `scripts/install.py` 的分发白名单里，只在源仓库可用；从其他文档链到本文件的入口和安装白名单由后续变更接入。
+- 两个脚本 0.8.0 才进入分发白名单：版本号为 0.7.2 的安装副本（26 个或 35 个受管文件）里没有它们，重跑安装命令升级后才有。
