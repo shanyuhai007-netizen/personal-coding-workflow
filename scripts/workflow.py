@@ -1432,6 +1432,23 @@ def closeout_record(task, args=None):
     return record
 
 
+def adaptation_mismatch(task, stage, receipt_paths, declared):
+    """The refusal for a declared adaptation the bound receipts contradict, read from the receipts alone;
+    None when nothing is declared, the receipts agree, or one fails verification, which the completion
+    then reports in its own order."""
+    if not declared:
+        return None
+    try:
+        receipts = [verify_receipt(task, stage, p) for p in receipt_paths]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    carried = sorted({r['adaptation'] for r in receipts})
+    if carried == [declared]:
+        return None
+    return DeclarationMismatch('Adaptation mismatch: completion declares ' + declared +
+                               ' but receipts carry ' + ', '.join(carried))
+
+
 def operate(args):
     # An explicitly empty adaptation is neither omitted nor an identifier: refused before the record is read.
     if getattr(args, 'adaptation', None) is not None and not args.adaptation.strip():
@@ -1480,6 +1497,11 @@ def operate(args):
         stage = stage_by_id(task, args.stage)
         if any(v['stage_id'] == stage['id'] and v['status'] == 'unknown' for v in task.get('operations', {}).values()):
             raise ValueError('Operation outcome unknown; reconcile before retry or completion')
+        # The cross-check reads the receipts only, so it comes before every budget, cap and dependency
+        # decision: none of them may record a state for an argument the receipts already contradict.
+        mismatch = adaptation_mismatch(task, stage, args.receipt, getattr(args, 'adaptation', None))
+        if mismatch is not None:
+            raise mismatch
         if stage['attempts'] >= task['max_attempts']:
             raise ValueError('Stage budget exhausted; preserve evidence and resolve blocker')
         capped = review_cap_reason(stage, review_round_limit())
@@ -1523,10 +1545,6 @@ def operate(args):
             failures = obligation_failures(stage, receipts)
             if failures:
                 raise ValueError('Stage obligation set mismatch: ' + '; '.join(failures))
-            declared, carried = getattr(args, 'adaptation', None), sorted({r['adaptation'] for r in receipts})
-            if declared and carried != [declared]:
-                raise DeclarationMismatch('Adaptation mismatch: completion declares ' + declared +
-                                          ' but receipts carry ' + ', '.join(carried))
             if is_v2(task) and stage['id'] in REVIEW_AXES:
                 key = review_round_key(receipts[0])
                 if duplicate_review_round(stage, key):
@@ -1563,7 +1581,7 @@ def operate(args):
                                                   **({'child_peak': peak} if peak is not None else {})})
             # One completion can recover dependencies; cascade revalidation immediately.
             refresh(task)
-        except (DuplicateReviewRound, DeclarationMismatch):
+        except DuplicateReviewRound:
             # A refused call, not a failed attempt: the record is left as it was, budget included.
             stage['receipts'] = old_receipts
             raise
@@ -1731,13 +1749,14 @@ def current_check(task, ref, tree):
 def refile(args):
     """Rebind a file-bound receipt to current hashes after a semantics-neutral change."""
     task = load(args.record)
+    # The stage is named before the receipt is read: an unplanned name is reported like every other command.
+    stage = stage_by_id(task, args.stage)
     source_path = Path(args.receipt).resolve()
     source = read(source_path)
     if (source.get('task_id'), source.get('stage_id')) != (task['task_id'], args.stage):
         raise ValueError('Receipt task/stage identity mismatch')
     if not args.reason.strip():
         raise ValueError('Refile needs an explicit reason for why semantics are unchanged')
-    stage = stage_by_id(task, args.stage)
     if source.get('obligation_id') not in declared_obligations(stage) + ['output']:
         raise ValueError('Unexpected obligation')
     previous = source.get('input_identity')
@@ -2579,7 +2598,9 @@ def add_parsers(sub):
     p.add_argument('--late', action='store_true', help='Backfill an observed applied operation without a begin record')
     p = sub.add_parser('review-input', help='Print the current tree and acceptance identity for an independent reviewer')
     p.add_argument('record', help='Path to the task.json ledger to dispatch from')
-    p.add_argument('--stage', required=True, choices=REVIEW_AXES,
+    # No argparse choices: an unplanned name is reported as Unknown stage by the stage lookup, like
+    # every other --stage command; a planned stage outside the axes is refused by review_input.
+    p.add_argument('--stage', required=True,
                    help='Review axis to dispatch: standards or spec-review')
     p.add_argument('--void-reason',
                    help='Void the dispatched round still awaiting its result, recording this reason, '

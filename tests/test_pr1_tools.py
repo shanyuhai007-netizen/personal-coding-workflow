@@ -252,6 +252,54 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertEqual(complete.stderr.strip(), 'ERROR: Unknown stage: implament')
         self.assertEqual(self.record.read_bytes(), raw)
 
+    def test_adaptation_mismatch_is_refused_before_unmet_dependencies_save_the_record(self):
+        # On a stage whose dependencies are unmet, a mistyped --adaptation is the refused call, not the
+        # dependency refusal: nothing is saved for it. The agreeing declaration is refused by the
+        # dependencies with their own wording, as before.
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'implement-1.json'
+        self.assertEqual(self.receipt('implement', out, '--input', self.repo / 'app.txt').returncode, 0)
+        raw = self.record.read_bytes()
+        refused = self.complete('implement', out, '--adaptation', 'pc-x')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('ERROR: Adaptation mismatch: completion declares pc-x but receipts carry pc-0.3',
+                      refused.stderr)
+        self.assertNotIn('Dependencies unmet', refused.stderr)
+        self.assertEqual(self.record.read_bytes(), raw)
+        stage = self.stage('implement')
+        self.assertEqual((stage['status'], stage['attempts'], stage['receipts']), ('pending', 0, []))
+        self.assertNotIn('last_error', stage)
+        unmet = self.complete('implement', out, '--adaptation', 'pc-0.3')
+        self.assertEqual(unmet.returncode, 2)
+        self.assertIn('ERROR: Dependencies unmet: preflight', unmet.stderr)
+        self.assertEqual(self.stage('implement')['status'], 'pending')
+
+    def test_every_stage_option_names_an_unplanned_stage_the_same_way(self):
+        # review-input no longer lets argparse name the stage, and receipt-refile looks the stage up
+        # before reading the receipt: both report the stage like the other --stage commands.
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        raw = self.record.read_bytes()
+        named = self.cli('review-input', self.record, '--stage', 'implament')
+        refiled = self.cli('receipt-refile', self.record, '--receipt', out, '--stage', 'implament',
+                           '--reason', 'comment only', '--out', self.root / 'refiled.json')
+        resumed = self.cli('stage-resume', self.record, '--stage', 'implament', '--reason', 'fixed',
+                           '--proof', self.proof)
+        operation = self.cli('operation', self.record, '--stage', 'implament', '--operation-id', 'op-1',
+                             '--result', 'begin')
+        for result in (named, refiled, resumed, operation):
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stderr.strip(), 'ERROR: Unknown stage: implament')
+            self.assertEqual(result.stdout, '')
+        self.assertEqual(self.record.read_bytes(), raw)
+        self.assertFalse((self.root / 'refiled.json').exists())
+        # A planned stage outside the review axes still cannot take a review dispatch.
+        axis = self.cli('review-input', self.record, '--stage', 'implement')
+        self.assertEqual(axis.returncode, 2)
+        self.assertIn('Select a Standards or Spec review stage', axis.stderr)
+        self.assertEqual(self.record.read_bytes(), raw)
+
     def test_documented_commands_and_options_exist_in_the_cli(self):
         sub = subparsers()
         commands = set(sub.choices)

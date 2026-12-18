@@ -1166,6 +1166,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(finish.returncode, 0)
         self.assertIn('stage standards is blocked', finish.stderr)
 
+    def test_adaptation_mismatch_at_the_review_round_cap_is_refused_before_the_cap_records_anything(self):
+        # At the cap a mistyped --adaptation is still the refused call, not the cap: the stage is not
+        # recorded as blocked and the record stays byte-identical. The agreeing declaration then caps.
+        self.three_review_rounds()
+        self.reobserve()
+        path = self.make_receipt('standards', 'code-review', reviewer='reviewer-a')
+        before = self.record.read_bytes()
+        refused = self.cli('stage-complete', self.record, '--stage', 'standards', '--receipt', path,
+                           '--cost', self.cost, '--adaptation', 'pc-x')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('Adaptation mismatch: completion declares pc-x but receipts carry synthetic pc contract',
+                      refused.stderr)
+        self.assertNotIn('Review round cap', refused.stderr)
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(self.stage('standards')['status'], 'needs_verification')
+        self.assertNotIn('blocked_by', self.stage('standards'))
+        capped = self.cli('stage-complete', self.record, '--stage', 'standards', '--receipt', path,
+                          '--cost', self.cost, '--adaptation', 'synthetic pc contract')
+        self.assertEqual(capped.returncode, 2)
+        self.assertIn('Review round cap reached for standards', capped.stderr)
+        self.assertEqual(self.stage('standards')['blocked_by'], 'review_round_cap')
+
     def test_replayed_completion_on_a_passed_capped_review_stage_changes_nothing(self):
         # A review round reviews one fixed tree; replaying its receipt is not another round, so nothing is recorded.
         self.three_review_rounds()
