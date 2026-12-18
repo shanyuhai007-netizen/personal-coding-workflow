@@ -1091,6 +1091,55 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn('Cost ' + key, result.stderr)
                 self.assertEqual(self.state(), before)
 
+    def test_stage_complete_rejects_a_number_or_basis_that_is_not_a_measurement(self):
+        # NaN never compares below zero, and null or a list reads as non-empty once wrapped in str().
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        cost = self.root / 'not-a-measurement.json'
+        before = self.state()
+        for bad, error in (({'tokens': float('nan'), 'basis': 'x'}, 'tokens must be a non-negative number'),
+                           ({'tokens': float('inf'), 'basis': 'x'}, 'tokens must be a non-negative number'),
+                           ({'duration_ms': float('nan'), 'basis': 'x'}, 'duration_ms must be a non-negative number'),
+                           ({'duration_ms': float('inf'), 'basis': 'x'}, 'duration_ms must be a non-negative number'),
+                           ({'basis': None}, 'non-empty basis'),
+                           ({'basis': 7}, 'non-empty basis'),
+                           ({'basis': ['x']}, 'non-empty basis'),
+                           ({'basis': '  '}, 'non-empty basis')):
+            with self.subTest(bad=bad):
+                cost.write_text(json.dumps({**bad, 'last_request': COST['last_request']}))
+                result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                                  '--cost', cost)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(self.state(), before)
+        # A finite number is a measurement, a fractional one included.
+        cost.write_text(json.dumps({**COST, 'duration_ms': 12.5}))
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt, '--cost', cost)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state()['stages'][0]['costs'][-1]['duration_ms'], 12.5)
+
+    def test_refusal_without_a_usable_cost_file_gives_the_shape_of_the_whole_file(self):
+        # {"basis": "unavailable"} is one unreadable reading, not a cost file: a reader offered only that
+        # shape passes it as the file and is refused again the same way.
+        self.assertEqual(self.plan().returncode, 0)
+        receipt = self.make_receipt('preflight')
+        cost = self.root / 'reading-as-file.json'
+        cost.write_text(json.dumps({'basis': 'unavailable'}))
+        before = self.state()
+        refusals = (self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt),
+                    self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt,
+                             '--cost', cost))
+        for refused in refusals:
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('not of the file', refused.stderr)
+            self.assertIn('"last_request": {"basis": "unavailable"}', refused.stderr)
+            self.assertEqual(self.state(), before)
+        # The shape the refusal gives is the file the completion accepts.
+        cost.write_text(json.dumps({'basis': 'fixture records rotated', 'last_request': {'basis': 'unavailable'}}))
+        accepted = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt, '--cost', cost)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(self.state()['stages'][0]['costs'][-1]['last_request'], {'basis': 'unavailable'})
+
     def test_stage_complete_records_child_peak_of_declared_child_costs(self):
         # Each --child-cost file is a child context's own cost file; the ledger keeps the highest reading.
         self.assertEqual(self.plan().returncode, 0)
@@ -1196,6 +1245,13 @@ class WorkflowTests(unittest.TestCase):
     def stage(self, stage_id):
         return {s['id']: s for s in self.state()['stages']}[stage_id]
 
+    def assert_failure_record(self, stage, status):
+        """What every failed completion writes: the stage status, its error and one attempt-history entry
+        carrying the same error; the task is blocked exactly when the stage is."""
+        self.assertEqual(stage['status'], status)
+        self.assertEqual(stage['last_error'], stage['attempt_history'][-1]['error'])
+        self.assertEqual(self.state()['status'], 'BLOCKED' if status == 'blocked' else 'IN_PROGRESS')
+
     def review_round(self):
         """Review a fresh observation on the Standards axis; the result is the completion's."""
         self.reobserve()
@@ -1220,11 +1276,12 @@ class WorkflowTests(unittest.TestCase):
         for key in ('attempts', 'receipts', 'completions'):
             self.assertEqual(stage.get(key), passed.get(key))
         self.assertEqual(stage['status'], 'blocked')
-        self.assertEqual(stage['last_error'], stage['attempt_history'][-1]['error'])
+        self.assert_failure_record(stage, 'blocked')
+        # The same failure record as a failed completion, minus the attempt it did not spend.
+        self.assertEqual(set(stage['attempt_history'][-1]), {'error', 'at'})
         self.assertIn('owner', stage['last_error'])
         # The stage carries why it is blocked: only this resume restarts the round count.
         self.assertEqual(stage['blocked_by'], 'review_round_cap')
-        self.assertEqual(self.state()['status'], 'BLOCKED')
         self.assertEqual(json.loads(self.cli('next', self.record, '--json').stdout)['id'], 'spec-review')
         self.assertTrue(self.table_row(self.cli('next', self.record), 'standards').rstrip().endswith('受阻 |'))
         finish = self.cli('finish', self.record)
@@ -1305,6 +1362,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('replayed completion', result.stderr)
         stage = self.stage('standards')
         self.assertEqual((stage['status'], stage['attempts']), ('needs_verification', 1))
+        # A failed completion spends an attempt: its history entry names it, nothing marks the stage blocked.
+        self.assert_failure_record(stage, 'needs_verification')
+        self.assertEqual(set(stage['attempt_history'][-1]), {'attempt', 'error', 'at'})
+        self.assertEqual(stage['attempt_history'][-1]['attempt'], 1)
+        self.assertNotIn('blocked_by', stage)
 
     def test_a_replayed_receipt_on_a_passed_non_review_stage_still_records(self):
         # Only review rounds are bound to one fixed tree: an ordinary stage resubmitting

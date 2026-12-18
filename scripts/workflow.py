@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -423,9 +424,9 @@ def identity(task, stage, inputs, pinned=None):
         if not value['files'] and not pinned:
             # Dependencies that cannot be enumerated fall back to the whole tree.
             value['tree'] = ev.code_tree(task['repo'])
-    if is_v2(task) and (stage.get('scope') == 'tree' or stage['id'] in ('standards', 'spec-review', 'close')):
+    if is_v2(task) and (stage.get('scope') == 'tree' or stage['id'] in ACCEPTANCE_STAGES):
         value['head'] = ev.head(task['repo'])
-    if stage['id'] in ('standards', 'spec-review', 'close'):
+    if stage['id'] in ACCEPTANCE_STAGES:
         value['acceptance'] = digest(task.get('acceptance'))
         value['acceptance_revision'] = len(task.get('acceptance_history', []))
         value['conditions'] = digest(task.get('conditions'))
@@ -463,6 +464,8 @@ def verify_identity(task, value):
 
 
 REVIEW_AXES = ('standards', 'spec-review')
+# Stages whose receipts bind the original conditions and the acceptance: both review axes, and close.
+ACCEPTANCE_STAGES = (*REVIEW_AXES, 'close')
 REVIEW_ROUND_CAP = 'review_round_cap'  # blocked_by value of a review stage the cap stopped.
 
 
@@ -947,7 +950,7 @@ def verify_receipt(task, stage, receipt_path):
         raise ValueError('Component adaptation is required')
     if receipt['verification'] != 'pass':
         raise ValueError('Stage verification is not pass')
-    if stage['id'] in ('standards', 'spec-review', 'close') and not {'conditions', 'acceptance'} <= receipt['input_identity'].keys():
+    if stage['id'] in ACCEPTANCE_STAGES and not {'conditions', 'acceptance'} <= receipt['input_identity'].keys():
         raise ValueError('Original conditions and acceptance identity required; recheck legacy review/closure')
     verify_identity(task, receipt['input_identity'])
     # Rules added after a release bind records of the current rules only: a ledger of a released rule
@@ -1015,7 +1018,7 @@ def receipt_problems(task, stage):
         if failures:
             raise ValueError('Stage obligation set mismatch: ' + '; '.join(failures))
         if stage.get('independent'):
-            others = [read(p) for s in task['stages'] if s['id'] in ('standards', 'spec-review')
+            others = [read(p) for s in task['stages'] if s['id'] in REVIEW_AXES
                       and s['id'] != stage['id'] and s['status'] == 'passed' for p in s['receipts']]
             if is_v2(task):
                 same_reviewer = any(reviewer_key(a.get('reviewer_id')) == reviewer_key(b.get('reviewer_id'))
@@ -1242,20 +1245,25 @@ def verify_stage_cost(cost):
 
 
 def declared_cost(path):
-    unread = ('Stage completion needs --cost carrying cumulative, the usage of the requests up to the stage boundary, '
-              'or last_request, the context size of the latest request; '
-              'pass {"basis": "unavailable"} when it cannot be read')
+    unread = ('Stage completion needs --cost, a JSON object with basis, the non-empty source of its measurement, '
+              'and at least one of cumulative, the usage of the requests up to the stage boundary, or last_request, '
+              'the context size of the latest request; {"basis": "unavailable"} is the shape of one part that cannot '
+              'be read, not of the file, which is then {"basis": "<why it cannot be read>", '
+              '"last_request": {"basis": "unavailable"}}')
     if not path:
         raise ValueError(unread)
     cost = read(path)
-    if not isinstance(cost, dict) or not str(cost.get('basis', '')).strip():
+    if not isinstance(cost, dict) or not isinstance(cost.get('basis'), str) or not cost['basis'].strip():
         raise ValueError('Cost declaration needs a non-empty basis describing its measurement source')
     if 'cumulative' in cost:
         verify_stage_cost(cost['cumulative'])
     if 'last_request' not in cost and 'cumulative' not in cost:
         raise ValueError(unread)
     for key in ('tokens', 'duration_ms'):
-        if key in cost and (type(cost[key]) not in (int, float) or cost[key] < 0):
+        # NaN is never below zero and infinity never negative: a measurement is a finite number.
+        value = cost.get(key)
+        if key in cost and (type(value) not in (int, float) or value < 0
+                            or type(value) is float and not math.isfinite(value)):
             raise ValueError('Cost ' + key + ' must be a non-negative number')
     for key in ('last_request', 'main_total', 'child_total'):
         if key in cost:
@@ -1567,6 +1575,20 @@ def adaptation_mismatch(task, stage, receipt_paths, declared):
                                ' but receipts carry ' + ', '.join(carried))
 
 
+def register_failure(task, stage, error, status, attempt=None, blocked_by=None):
+    """Put one failed completion on the record: the stage status and its error, what blocks the stage when
+    something does, one attempt-history entry naming the attempt it spent (none when the completion was refused
+    before spending one), and the task status that follows. The caller saves, once the record is whole."""
+    stage['status'] = status
+    stage['last_error'] = error
+    if blocked_by is not None:
+        stage['blocked_by'] = blocked_by
+    entry = {} if attempt is None else {'attempt': attempt}
+    entry.update(error=error, at=time.time())
+    stage.setdefault('attempt_history', []).append(entry)
+    task['status'] = 'BLOCKED' if status == 'blocked' else 'IN_PROGRESS'
+
+
 def operate(args):
     # An explicitly empty adaptation is neither omitted nor an identifier: refused before the record is read.
     if getattr(args, 'adaptation', None) is not None and not args.adaptation.strip():
@@ -1633,10 +1655,9 @@ def operate(args):
             # The stage passed on this tree: a fresh completion at the cap is not a new review round either.
             raise ValueError(capped + '; the stage has already passed, so this completion records no new round')
         if capped:
+            # Refused before any attempt is spent: the record only says what blocks the stage.
             capped += '; resume only on the owner instruction, cited in stage-resume --reason'
-            stage.update(status='blocked', last_error=capped, blocked_by=REVIEW_ROUND_CAP)
-            stage.setdefault('attempt_history', []).append({'error': capped, 'at': time.time()})
-            task['status'] = 'BLOCKED'
+            register_failure(task, stage, capped, 'blocked', blocked_by=REVIEW_ROUND_CAP)
             save(path, task)
             raise ValueError(capped)
         cost = declared_cost(args.cost)
@@ -1713,11 +1734,10 @@ def operate(args):
                 report = getattr(exc, 'report', None) or {}
                 record_findings(task, stage, exc.findings, report, reviewer_key(report.get('reviewer_id', '')))
             stage['attempts'] += 1
-            stage.setdefault('attempt_history', []).append({'attempt': stage['attempts'], 'error': str(exc),
-                                                           'at': time.time()})
-            stage['status'] = 'blocked' if stage['attempts'] >= task['max_attempts'] else 'needs_verification'
-            stage['last_error'] = str(exc)
-            task['status'] = 'BLOCKED' if stage['status'] == 'blocked' else 'IN_PROGRESS'
+            # Saved after the round is settled below: a failed attempt and its round reach the record together.
+            register_failure(task, stage, str(exc),
+                             'blocked' if stage['attempts'] >= task['max_attempts'] else 'needs_verification',
+                             attempt=stage['attempts'])
             if isinstance(exc, ReviewRoundFailed):
                 # The report bound the current inputs and the reviewer matched; only the verdict failed.
                 settle_round(stage, 'failed', exc.counts)
