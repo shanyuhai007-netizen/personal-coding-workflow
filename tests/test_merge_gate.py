@@ -1729,5 +1729,69 @@ class MergeGateTests(unittest.TestCase):
         self.assertNotEqual(changed.returncode, 0)
         self.assertIn('trusted config binding differs', changed.stderr)
 
+    # pcfw #13 SPEC-1: finish binds the closure record to the committed trusted configuration. A
+    # configuration that is not the committed one, in the working file or in the index only, leaves
+    # the record open: no VERIFIED status and no closure record are persisted.
+    def test_finish_refuses_unreviewed_trusted_config_and_binds_the_committed_one(self):
+        name = 'trusted_executables.json'
+        config = self.repo / name
+        self.record = self.root / 'task-finish-config.json'
+        self.review_task()
+        self.pass_all_reviews()
+        committed_blob = self.git('rev-parse', 'HEAD:' + name)
+
+        def head_blob():
+            return subprocess.check_output(['git', '-C', str(self.repo), 'show', 'HEAD:' + name])
+
+        def restore():
+            self.git('reset', '-q', 'HEAD', '--', name)
+            config.write_bytes(head_blob())
+            self.assertEqual(self.git('status', '--porcelain'), '')
+
+        def refused(label, *terms):
+            result = self.finish_ok()
+            self.assertNotEqual(result.returncode, 0, label + ' :: ' + result.stdout)
+            for term in terms:
+                self.assertIn(term, result.stderr, label)
+            state = self.state()
+            self.assertNotEqual(state.get('status'), 'VERIFIED', label)
+            self.assertNotIn('closeout', state, label)
+
+        unreviewed = json.dumps({'trusted_executables': [sys.executable, '/bin/true']}).encode()
+
+        # An uncommitted modification of the working file is part of the code tree, so the delivered
+        # tree guard refuses it before the binding is computed; the record stays open either way.
+        config.write_bytes(unreviewed)
+        refused('modified')
+        restore()
+
+        # Staged-only modification: the index names an unreviewed executable, the working file is
+        # still the committed blob, so the delivered tree and git status of HEAD are unchanged.
+        config.write_bytes(unreviewed)
+        self.git('add', name)
+        config.write_bytes(head_blob())
+        self.assertEqual(self.git('diff', 'HEAD', '--', name), '')
+        refused('staged-only-modified', 'staged change')
+        restore()
+
+        # Staged-only deletion, a staged mode change and an unresolved conflict are index-only too.
+        self.git('rm', '-q', '--cached', name)
+        refused('staged-only-deleted', 'staged for deletion')
+        restore()
+        self.git('update-index', '--chmod=+x', name)
+        refused('staged-mode-change', 'staged change')
+        restore()
+
+        # The committed configuration is bound into the closure record from HEAD, and the record
+        # then passes merge-gate.
+        finished = self.finish_ok()
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        closeout = self.state()['closeout']
+        self.assertEqual(closeout['repo_root'], str(self.repo.resolve()))
+        self.assertEqual(closeout['trusted_config'],
+                         {'path': name, 'blob': committed_blob,
+                          'sha256': hashlib.sha256(head_blob()).hexdigest()})
+        self.assertEqual(self.cli('merge-gate', self.record).returncode, 0)
+
 if __name__ == '__main__':
     unittest.main()

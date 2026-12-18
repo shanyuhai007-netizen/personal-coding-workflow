@@ -149,7 +149,8 @@ def load_trusted_config(repo):
     """Load the checked repository root's committed trusted_executables.json fail-closed.
 
     Returns (trusted, templates, provenance). Provenance binds the canonical repository root
-    and the committed HEAD blob/content hashes of the configuration file.
+    and the committed HEAD blob/content hashes of the configuration file, which must be the
+    same entry in the index and byte-for-byte in the working tree.
     """
     root = _repo_root(repo)
     path = root / TRUSTED_CONFIG_NAME
@@ -221,6 +222,28 @@ def load_trusted_config(repo):
             '%s in the working tree differs from the committed HEAD blob (uncommitted or modified '
             'configuration rejected, fail-closed); commit the reviewed configuration change and re-run'
             % TRUSTED_CONFIG_NAME))
+    # The index is what the next commit would contain: a staged-only change, deletion or conflict of
+    # the committed configuration is unreviewed even while the working file still equals the HEAD blob.
+    try:
+        index_raw = subprocess.check_output(
+            ['git', '-C', str(root), 'ls-files', '-z', '--stage', '--', TRUSTED_CONFIG_NAME],
+            stderr=subprocess.PIPE)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(_trusted_message(
+            'cannot inspect the index for %s at %s (fail-closed): %s' % (TRUSTED_CONFIG_NAME, root, exc)))
+    staged = [meta.decode('utf-8', 'replace').split()
+              for meta, _, name in (record.partition(b'\t') for record in index_raw.split(b'\0') if record)
+              if name == TRUSTED_CONFIG_NAME.encode()]
+    if not staged:
+        raise ValueError(_trusted_message(
+            '%s is staged for deletion while still committed at HEAD (fail-closed); restore the index '
+            'entry with git restore --staged -- %s before running v2 checks'
+            % (TRUSTED_CONFIG_NAME, TRUSTED_CONFIG_NAME)))
+    if staged != [[mode, blob_sha, '0']]:
+        raise ValueError(_trusted_message(
+            '%s has a staged change that is not committed at HEAD (staged modification, mode change '
+            'or unresolved conflict; fail-closed); commit the reviewed configuration change and re-run, '
+            'or unstage it with git restore --staged -- %s' % (TRUSTED_CONFIG_NAME, TRUSTED_CONFIG_NAME)))
     try:
         text = blob_data.decode('utf-8')
     except UnicodeDecodeError as exc:
@@ -351,7 +374,10 @@ def load_steps_file(path, trusted):
 
 
 def verify_check(result_path, repo, tree, head_value=None, require_trusted=False):
-    """Verify a captured run result against the current tree and optional commit."""
+    """Verify a captured run result against the current tree and optional commit.
+
+    A trusted (v2) result without head_value is compared with the repository's current HEAD.
+    """
     result_path = Path(result_path)
     result = json.loads(result_path.read_text())
     if require_trusted:
@@ -449,6 +475,15 @@ def verify_check(result_path, repo, tree, head_value=None, require_trusted=False
             'trusted v2 path'))
     if result['exit_code'] != 0 or result['tree_before'] != tree or result['tree_after'] != tree:
         raise ValueError('Failed or stale verification check')
+    if head_value is None and require_trusted:
+        # A trusted result is bound to the checked repository's current commit: without an explicit
+        # expected commit, a result recorded before a later (even empty) commit is stale.
+        try:
+            head_value = head(provenance['repo_root'])
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ValueError(_trusted_message(
+                'cannot read the current HEAD of %s to bind the v2 check result (fail-closed): %s'
+                % (provenance['repo_root'], exc)))
     if head_value is not None and result.get('head') != head_value:
         raise ValueError('Stale verification check commit; re-run checks on the current HEAD')
     if not require_trusted and result['output_sha256'] != sha(result_path.parent / 'output.log'):

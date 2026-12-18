@@ -171,17 +171,21 @@ class TrustedExecStepsTests(unittest.TestCase):
         (folder / 'result.json').write_text(json.dumps(record))
         return folder
 
-    def verify(self, folder, repo=None):
+    def verify(self, folder, repo=None, head='current'):
+        """head='current' passes the current HEAD as head_value, None omits head_value, else the commit."""
         repo = Path(repo) if repo is not None else self.repo
         tree = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD^{tree}']).decode().strip()
-        head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD']).decode().strip()
-        return subprocess.run(
-            [sys.executable, '-c',
-             'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
-             'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], head_value=sys.argv[5], '
-             'require_trusted=True)',
-             str(SCRIPT.parent), str(folder / 'result.json'), str(repo), tree, head],
-            capture_output=True, text=True)
+        head = (subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD']).decode().strip()
+                if head == 'current' else head)
+        binding = 'head_value=sys.argv[5], ' if head is not None else ''
+        command = [sys.executable, '-c',
+                   'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
+                   'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], ' + binding +
+                   'require_trusted=True)',
+                   str(SCRIPT.parent), str(folder / 'result.json'), str(repo), tree]
+        if head is not None:
+            command.append(head)
+        return subprocess.run(command, capture_output=True, text=True)
 
     # Positive cases: trusted argv steps, multi-step lists, fixed templates.
     def test_trusted_argv_single_step_records_stdout_stderr_and_returncode(self):
@@ -932,6 +936,124 @@ class TrustedExecStepsTests(unittest.TestCase):
         self.assertNotEqual(checked.returncode, 0)
         self.assertIn('differs from the committed HEAD blob', checked.stderr)
 
+    # pcfw #13 SPEC-2: a trusted verification that names no expected commit is bound to the current
+    # HEAD, so a result recorded before a later empty commit (same tree) is stale, not accepted.
+    def test_verify_check_without_head_value_binds_trusted_result_to_current_head(self):
+        out, record = self.assert_allowed('head-binding', [sys.executable, '-c', 'print("ok")'])
+        recorded_head = self.git('rev-parse', 'HEAD')
+        self.assertEqual(record['head'], recorded_head)
+        # Omitted head_value is accepted while the result was recorded on the current HEAD.
+        self.assertEqual(self.verify(out, head=None).returncode, 0)
+        # An empty commit leaves the tree unchanged: only the commit binding can see the staleness.
+        self.git('commit', '-q', '--allow-empty', '-m', 'empty commit')
+        self.assertEqual(self.git('rev-parse', 'HEAD^{tree}'), self.git('rev-parse', recorded_head + '^{tree}'))
+        stale = self.verify(out, head=None)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn('Stale verification check commit', stale.stderr)
+        # Explicit head_value keeps its meaning: the recorded commit is accepted for a caller that
+        # names it, and any other expected commit is refused.
+        self.assertEqual(self.verify(out, head=recorded_head).returncode, 0)
+        mismatch = self.verify(out, head=self.git('rev-parse', 'HEAD'))
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn('Stale verification check commit', mismatch.stderr)
+        # A result re-run on the new HEAD is accepted, with and without an explicit head_value.
+        fresh, _ = self.assert_allowed('head-binding-fresh', [sys.executable, '-c', 'print("ok")'])
+        self.assertEqual(self.verify(fresh, head=None).returncode, 0)
+        self.assertEqual(self.verify(fresh).returncode, 0)
+
+    def test_v1_verification_without_head_value_stays_unchanged_across_later_commits(self):
+        out = self.next_out('v1-later-commit')
+        result = self.cli('run', '--out', out, '--', sys.executable, '-c', 'print("v1")')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        recorded_head = self.git('rev-parse', 'HEAD')
+
+        def verify_v1(head_value):
+            tree = self.git('rev-parse', 'HEAD^{tree}')
+            binding = 'head_value=%r, ' % head_value if head_value is not None else ''
+            return subprocess.run(
+                [sys.executable, '-c',
+                 'import sys; sys.path.insert(0, sys.argv[1]); import evidence; '
+                 'evidence.verify_check(sys.argv[2], sys.argv[3], sys.argv[4], ' + binding + ')',
+                 str(SCRIPT.parent), str(out / 'result.json'), str(self.repo), tree],
+                capture_output=True, text=True)
+
+        self.assertEqual(verify_v1(None).returncode, 0)
+        self.git('commit', '-q', '--allow-empty', '-m', 'empty commit')
+        # v1 never compares commits unless the caller names one; the current HEAD binding is v2 only.
+        self.assertEqual(verify_v1(None).returncode, 0)
+        self.assertEqual(verify_v1(recorded_head).returncode, 0)
+        refused = verify_v1(self.git('rev-parse', 'HEAD'))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('Stale verification check commit', refused.stderr)
+
+    # pcfw #13 SPEC-3: the index is what the next commit would contain, so a staged-only change to the
+    # committed config is rejected even though the working file still equals the HEAD blob.
+    def test_config_rejects_staged_only_modification_and_deletion_of_committed_config(self):
+        good = {'trusted_executables': [sys.executable]}
+        repo = self.new_repo('staged-only', config=good)
+
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(repo), *args]).decode().strip()
+
+        head_blob = git('rev-parse', 'HEAD:' + CONFIG)
+        clean = self.next_out('staged-only-clean')
+        result = self.cli('run', '--version', '2', '--repo', repo, '--out', clean, '--',
+                          sys.executable, '-c', 'print(1)')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.verify(clean, repo=repo).returncode, 0)
+
+        # Staged-only modification: new content in the index, the working file restored to the HEAD blob.
+        (repo / CONFIG).write_text(json.dumps({'trusted_executables': [sys.executable, '/bin/true']}))
+        git('add', CONFIG)
+        with (repo / CONFIG).open('wb') as working:
+            subprocess.check_call(['git', '-C', str(repo), 'show', 'HEAD:' + CONFIG], stdout=working)
+        self.assertEqual(git('status', '--porcelain'), 'MM ' + CONFIG)
+        self.assertNotEqual(git('rev-parse', ':' + CONFIG), head_blob)
+        self.assertEqual(git('diff', 'HEAD', '--', CONFIG), '')
+        self.assert_repo_refused('staged-only-modified', repo, expected='staged')
+        staged = self.verify(clean, repo=repo)
+        self.assertNotEqual(staged.returncode, 0)
+        self.assertIn('staged', staged.stderr)
+        self.assertIn('direct argv', staged.stderr)
+        # The same staged content as an ordinary staged+working modification keeps its own message.
+        with (repo / CONFIG).open('wb') as working:
+            subprocess.check_call(['git', '-C', str(repo), 'show', ':' + CONFIG], stdout=working)
+        self.assert_repo_refused('staged-and-modified', repo, expected='differs from the committed HEAD blob')
+        # Restoring the index entry to HEAD makes the committed config usable again.
+        git('reset', '-q', 'HEAD', '--', CONFIG)
+        with (repo / CONFIG).open('wb') as working:
+            subprocess.check_call(['git', '-C', str(repo), 'show', 'HEAD:' + CONFIG], stdout=working)
+        self.assertEqual(git('status', '--porcelain'), '')
+        self.assertEqual(self.verify(clean, repo=repo).returncode, 0)
+
+        # Staged-only deletion: removed from the index, the working file still equals the HEAD blob.
+        git('rm', '-q', '--cached', CONFIG)
+        self.assertEqual(git('status', '--porcelain'), 'D  ' + CONFIG + '\n?? ' + CONFIG)
+        self.assert_repo_refused('staged-only-deleted', repo, expected='staged')
+        deleted = self.verify(clean, repo=repo)
+        self.assertNotEqual(deleted.returncode, 0)
+        self.assertIn('staged', deleted.stderr)
+        git('reset', '-q', 'HEAD', '--', CONFIG)
+        self.assertEqual(git('status', '--porcelain'), '')
+
+        # A staged mode change of the committed config is a staged modification too.
+        git('update-index', '--chmod=+x', CONFIG)
+        self.assertEqual(git('ls-files', '--stage', '--', CONFIG).split()[0], '100755')
+        self.assert_repo_refused('staged-mode-change', repo, expected='staged')
+        git('reset', '-q', 'HEAD', '--', CONFIG)
+
+        # An unmerged config entry (conflict stages in the index) is not a committed clean binding.
+        # The leading zero-mode line drops the stage-0 entry first: an index holding stage 0 next to
+        # the conflict stages is not a conflict state git reset can restore from.
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--index-info'], check=True, text=True,
+                       input='0 %040d\t%s\n' % (0, CONFIG) +
+                             ''.join('100644 %s %d\t%s\n' % (head_blob, stage, CONFIG) for stage in (1, 2, 3)))
+        self.assertEqual(git('status', '--porcelain'), 'UU ' + CONFIG)
+        self.assert_repo_refused('unmerged-config', repo, expected='staged')
+        git('reset', '-q', 'HEAD', '--', CONFIG)
+        self.assertEqual(git('status', '--porcelain'), '')
+        self.assertEqual(self.verify(clean, repo=repo).returncode, 0)
+
     def test_invalid_encoding_nul_and_failure_cleanup_leave_no_partial_output(self):
         good = {'trusted_executables': [sys.executable]}
         repo = self.new_repo('nonutf8')
@@ -980,14 +1102,20 @@ class TrustedExecStepsTests(unittest.TestCase):
         self.assertIn('NUL', result.stderr)
         self.assertIn('direct argv', result.stderr)
         self.assertFalse(out.exists())
-        # A failure after the output directory is created cleans up the partial directory.
+        # A failure after the output directory is created cleans up the partial directory: the step
+        # itself corrupts the index, so the closing code-tree snapshot fails after the step ran
+        # (a corrupt index found before the run is rejected by the config provenance checks instead).
         repo = self.new_repo('cleanup-after-mkdir', config=good)
-        (repo / '.git' / 'index').write_bytes(b'corrupt-index-for-cleanup-test')
         out = self.next_out('cleanup-after-mkdir')
         result = self.cli('run', '--version', '2', '--repo', repo, '--out', out, '--',
-                          sys.executable, '-c', 'print(1)')
+                          sys.executable, '-c',
+                          'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"corrupt-index")',
+                          '.git/index')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(out.exists())
+        # An unreadable index is refused fail-closed before any output directory is created.
+        (repo / '.git' / 'index').write_bytes(b'corrupt-index-for-cleanup-test')
+        self.assert_repo_refused('corrupt-index', repo, expected='cannot inspect the index')
         self.write_config(self.trusted_config)
 
 
