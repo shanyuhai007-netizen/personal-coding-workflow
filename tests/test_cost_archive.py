@@ -182,7 +182,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual({taken['parent'] for taken in entries if taken['session'] != CHILD}, {None})
         manifest = self.manifest(batch)
         self.assertEqual((manifest['fields'], manifest['host'], manifest['entries_count'], manifest['schema']),
-                         ('personal-coding/cost-archive-fields/1', HOST, 6, 'personal-coding/cost-archive-manifest/1'))
+                         ('personal-coding/cost-archive-fields/1', HOST, 6, 'personal-coding/cost-archive-manifest/2'))
         self.assertEqual(manifest['entries_sha256'], hashlib.sha256((self.store / batch).read_bytes()).hexdigest())
         by_path = {source['path']: source for source in manifest['sources']}
         for path in paths:

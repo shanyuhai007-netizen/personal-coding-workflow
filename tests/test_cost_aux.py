@@ -1,0 +1,169 @@
+"""Auxiliary requests of the host's daily log in the cost rollup and in its archive, and the duplicate count of an
+archive over several batches, through the public CLI with synthetic host records under a temporary root."""
+import json
+import unittest
+
+try:
+    import tests.test_cost_archive as base
+except ImportError:  # unittest discover -s tests imports the modules by their bare names.
+    import test_cost_archive as base
+
+ARCHIVE, ROLLUP = base.ARCHIVE, base.ROLLUP
+AT, CHILD, HOST, MAIN, OTHER, SECRETS = base.AT, base.CHILD, base.HOST, base.MAIN, base.OTHER, base.SECRETS
+entry, record, usage = base.entry, base.record, base.usage
+
+EVENT = 'model.sdk.generate.completed'
+
+
+def completion(session, request, at, tokens, source='project_memory_extract', **context):
+    """One generateText completion of a daily log as the host writes it: the response body is the host's text."""
+    return {'timestamp': at, 'level': 'info', 'module': 'adapters.model', 'sessionId': session, 'event': EVENT,
+            'context': dict({'requestId': request, 'querySource': source, 'providerId': 'provider', 'modelId': 'model',
+                             'finishReason': 'stop', 'attempt': 1, 'responseBody': {'text': SECRETS[1]},
+                             'usage': usage(tokens)}, **context)}
+
+
+class AuxiliaryTests(unittest.TestCase):
+    # The helpers of the archive tests, bound to this class: the tests there are not run a second time here.
+    setUp = base.ArchiveTests.setUp
+    run_tool, call = base.ArchiveTests.run_tool, base.ArchiveTests.call
+    archive, rolled, verified, live = (base.ArchiveTests.archive, base.ArchiveTests.rolled,
+                                       base.ArchiveTests.verified, base.ArchiveTests.live)
+    totals, rollout, append, seed = (base.ArchiveTests.totals, base.ArchiveTests.rollout, base.ArchiveTests.append,
+                                     base.ArchiveTests.seed)
+    transcript, files, batches, entries, manifest = (base.ArchiveTests.transcript, base.ArchiveTests.files,
+                                                     base.ArchiveTests.batches, base.ArchiveTests.entries,
+                                                     base.ArchiveTests.manifest)
+
+    def daily(self, name, *records):
+        """One daily log of the host under the root."""
+        path = self.home / 'cli' / 'log' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps(item) + '\n' for item in records))
+        return path
+
+    def live_with(self, *args):
+        """cost_rollup.py over the live root with the selection of the caller."""
+        result = self.run_tool(ROLLUP, '--root', self.home, '--host', HOST, *args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_auxiliary_requests_are_rolled_up_once_and_outlive_the_log(self):
+        self.seed()
+        log = self.daily('zcode-2026-12-17.jsonl', {'event': 'tool.call.started', 'sessionId': MAIN},
+                         completion(MAIN, 'aux-1', AT[1], 700),
+                         completion(OTHER, 'req-other', AT[0], 400, source='session_title'))  # Its model-io file holds it too.
+        data = self.live()
+        self.assertEqual((data['requests_count'], data['input_tokens']), (7, 1810))
+        own = [item for item in data['by_query_source'] if item['scope'] == {'query_source': 'project_memory_extract'}]
+        self.assertEqual((own[0]['requests_count'], own[0]['input_tokens']), (1, 700))
+        self.assertFalse([item for item in data['by_query_source'] if item['scope'] == {'query_source': 'session_title'}])
+        self.assertEqual({name: value for name, value in data['observations']['auxiliary'].items() if name != 'basis'},
+                         {'requests_count': 1, 'by_source': {'project_memory_extract': 1}, 'usage_complete': 1,
+                          'usage_complete_ratio': 1.0, 'records_also_recorded': 1, 'unattributed_records': 0})
+        self.assertEqual((data['observations']['duplicate_records_dropped'], data['observations']['conflicting_duplicates']),
+                         (1, 0))
+        report = self.archive()
+        self.assertEqual((report['entries_added'], len(self.batches())), (7, 1))
+        logged = next(source for source in report['sources'] if source['path'] == str(log))
+        self.assertEqual((logged['entries_added'], logged['records']), (1, 2))
+        rolled = self.rolled('--all')
+        self.assertEqual(self.totals(rolled), self.totals(data))
+        seen = lambda report: {name: value for name, value in report['observations']['auxiliary'].items()
+                               if name not in ('basis', 'unattributed_records')}
+        self.assertEqual(seen(rolled), seen(data))
+        self.assertIsNone(rolled['observations']['auxiliary']['unattributed_records'])  # No batch keeps it: unknown.
+        self.assertEqual((rolled['observations']['duplicate_records_dropped'], rolled['archive']['entries']), (1, 7))
+        merged = self.rolled('--all', '--root', self.home, '--host', HOST)['observations']['auxiliary']
+        # The live log lines dropped for their own archived copies are not also recorded elsewhere.
+        self.assertEqual(tuple(merged[name] for name in ('requests_count', 'records_also_recorded', 'unattributed_records')),
+                         (1, 1, 0))
+        log.unlink()  # The host keeps its logs for days only.
+        after = self.rolled('--all')
+        self.assertEqual(self.totals(after), self.totals(data))
+        self.assertEqual(after['observations']['auxiliary']['requests_count'], 1)
+        for name in self.files():
+            self.assertFalse([secret for secret in SECRETS if secret in (self.store / name).read_text()], name)
+
+    def test_auxiliary_requests_without_usage_are_unknown_and_never_zero(self):
+        self.seed()
+        self.daily('zcode-2026-12-17.jsonl', completion(MAIN, 'aux-1', AT[1], 700, usage=None),
+                   completion(MAIN, 'aux-2', AT[2], 700, usage={'inputTokens': 300}),
+                   completion(None, 'aux-3', AT[3], 900))  # Names no session: it cannot be placed, only counted.
+        data = self.live()
+        self.assertEqual((data['requests_count'], data['input_tokens']), (8, 1410))  # 1110 and the 300 that is known.
+        self.assertEqual(data['unknown_fields'], sorted({'input_tokens', 'output_tokens', 'total_tokens', 'cache_read_tokens',
+                                                        'cache_write_tokens'}))
+        self.assertEqual((data['coverage']['usage_complete'], data['coverage']['usage_complete_ratio']), (6, 0.75))
+        self.assertEqual(data['observations']['requests_without_usage'], 1)
+        own = data['observations']['auxiliary']
+        self.assertEqual((own['requests_count'], own['usage_complete'], own['usage_complete_ratio'],
+                          own['unattributed_records']), (2, 0, 0.0, 1))
+        self.archive()
+        rolled = self.rolled('--all')
+        self.assertEqual((rolled['requests_count'], rolled['input_tokens'], rolled['unknown_fields']),
+                         (8, 1410, data['unknown_fields']))
+        self.assertEqual(rolled['observations']['auxiliary']['usage_complete_ratio'], 0.0)
+        self.assertIsNone(rolled['observations']['auxiliary']['unattributed_records'])  # No batch keeps it: unknown.
+        merged = self.rolled('--all', '--root', self.home, '--host', HOST)
+        self.assertEqual((merged['observations']['auxiliary']['unattributed_records'], merged['requests_count']), (1, 8))
+
+    def test_a_request_the_log_and_a_record_file_hold_with_other_usage_is_named_not_averaged(self):
+        self.seed()
+        log = self.daily('zcode-2026-12-17.jsonl', completion(MAIN, 'req-0', AT[0], 1000))  # The model-io file says 100.
+        data = self.live()
+        seen = data['observations']
+        self.assertEqual((seen['duplicate_records_dropped'], seen['conflicting_duplicates'], seen['conflicting_requests']),
+                         (1, 1, [[HOST, MAIN, 'req-0']]))
+        self.assertEqual(data['input_tokens'], 1110)  # The first complete record stands: neither 1000 nor a mean.
+        self.archive()
+        rolled = self.rolled('--all')
+        self.assertEqual((rolled['observations']['conflicting_duplicates'], rolled['observations']['conflicting_requests'],
+                          rolled['input_tokens']), (1, [[HOST, MAIN, 'req-0']], 1110))
+        self.assertEqual(self.manifest(self.batches()[0])['duplicates'], [[HOST, MAIN, 'req-0', [str(log), 0], True]])
+
+    def test_two_batches_that_saw_the_same_duplicate_count_it_once(self):
+        _, transcript, _ = self.seed()
+        self.append(transcript, dict(entry(MAIN, AT[0], 77), requestId='req-0'))  # The same request, other usage.
+        first = self.archive()
+        self.append(self.home / 'cli' / 'rollout' / ('model-io-' + MAIN + '.jsonl'), record(MAIN, 'req-3', AT[3], 500))
+        second = self.archive()
+        for report in (first, second):  # Each manifest keeps what its own run saw.
+            self.assertEqual((report['counts']['duplicate_records_dropped'], report['counts']['conflicting_duplicates']), (1, 1))
+        self.assertEqual(len(self.batches()), 2)
+        seen = self.rolled('--all')['observations']
+        self.assertEqual((seen['duplicate_records_dropped'], seen['conflicting_duplicates'], seen['conflicting_requests']),
+                         (1, 1, [[HOST, MAIN, 'req-0']]))
+        # Over the live root every live record whose request the archive holds is dropped as well, each once; the
+        # record two batches saw is still one of them. Adding the manifests up would say ten.
+        merged = self.rolled('--all', '--root', self.home, '--host', HOST)['observations']
+        self.assertEqual((merged['duplicate_records_dropped'], merged['conflicting_duplicates']), (8, 1))
+        self.assertEqual(self.live()['observations']['duplicate_records_dropped'], 1)
+
+    def test_only_the_named_sessions_bring_their_auxiliary_requests(self):
+        self.seed()
+        self.daily('zcode-2026-12-17.jsonl', completion(MAIN, 'aux-1', AT[1], 700), completion(OTHER, 'aux-2', AT[2], 800),
+                   completion(CHILD, 'aux-3', AT[3], 900))
+        data = self.live_with('--session', MAIN)  # A main session brings its child.
+        self.assertEqual((data['requests_count'], data['input_tokens']), (7, 2310))
+        self.assertEqual(data['observations']['auxiliary']['requests_count'], 2)
+        self.archive()
+        self.assertEqual(self.rolled('--session', MAIN)['observations']['auxiliary']['requests_count'], 2)
+        self.assertEqual(self.rolled('--session', OTHER)['input_tokens'], 1200)
+
+    def test_a_manifest_of_the_first_shape_is_refused(self):
+        self.seed()
+        self.archive()
+        path = self.store / self.batches()[0].replace('.entries.jsonl', '.manifest.json')
+        manifest = json.loads(path.read_text())
+        del manifest['duplicates']  # Written before the duplicates were kept: its duplicates cannot be told apart.
+        manifest['schema'] = 'personal-coding/cost-archive-manifest/1'
+        path.write_text(json.dumps(manifest))
+        self.assertFalse(self.verified(code=1)['ok'])
+        result = self.run_tool(ARCHIVE, 'rollup', '--archive', self.store, '--all')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('does not verify', json.loads(result.stdout)['reason'])
+
+
+if __name__ == '__main__':
+    unittest.main()

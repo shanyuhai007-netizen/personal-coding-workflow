@@ -29,7 +29,7 @@ import cost_rollup
 import zcode_reading as reading
 
 SCHEMA = 'personal-coding/cost-archive/1'
-MANIFEST = 'personal-coding/cost-archive-manifest/1'
+MANIFEST = 'personal-coding/cost-archive-manifest/2'
 VERIFY = 'personal-coding/cost-archive-verify/1'
 CLEANUP = 'personal-coding/cost-archive-cleanup/1'
 FIELDS = 'personal-coding/cost-archive-fields/1'
@@ -49,7 +49,7 @@ ENTRY_KEYS = frozenset(('host', 'parent', 'place', 'record_sha256', *TEXT, *FACT
 SOURCE_KEYS = frozenset(('path', 'size', 'sha256', 'modified_at', 'records', 'bad_lines', 'other_record_types',
                         'entries_added', 'entries_already_archived', 'records_not_taken'))
 MANIFEST_KEYS = frozenset(('schema', 'fields', 'batch', 'host', 'root', 'created_at', 'retention_days', 'entries_file',
-                          'entries_sha256', 'entries_count', 'sources', 'counts'))
+                          'entries_sha256', 'entries_count', 'sources', 'counts', 'duplicates'))
 COUNT_KEYS = frozenset(('records_without_request_id', 'duplicate_records_dropped', 'conflicting_duplicates', 'empty_files',
                        'children_without_records'))
 Problem = cost_rollup.Problem
@@ -75,7 +75,7 @@ def refused(action, problems):
 def blank_notes():
     """The counters cost_rollup.unique, observe and rollup read, as cost_rollup.collect starts them."""
     return {'records_without_request_id': 0, 'duplicate_records_dropped': 0, 'conflicting_duplicates': 0, 'bad_lines': 0,
-            'other': Counter(), 'empty': [], 'children_without_records': []}
+            'other': Counter(), 'empty': [], 'children_without_records': [], 'dropped': [], 'unattributed': 0}
 
 
 def counted(value):
@@ -115,13 +115,15 @@ def scan(path, take, session, host):
 
 
 def harvest(root, host, named, everything, links, notes):
-    """The requests under one root, taken as cost_rollup.collect takes them; what every source file was as read;
-    and which session is whose child. A named session that brought nothing is no error here: the archive may hold it."""
+    """The requests under one root, taken as cost_rollup.collect takes them: those of the record files and those
+    only the daily logs record; what every source file was as read; and which session is whose child. A named
+    session that brought nothing is no error here: the archive may hold it."""
     rollout = root / 'cli' / 'rollout'
     if everything and not rollout.is_dir():
         raise Problem('rollout directory not found: %s' % rollout, 1)
-    hits, sources, parents = [], [], {}
+    hits, sources, parents, selected = [], [], {}, set()
     for chosen in cost_rollup.sources(root, named, everything, links):
+        selected.add(chosen['session'])
         parents[(host, chosen['session'])] = chosen['parent']
         before = len(hits)
         for path, take, session in chosen['paths']:
@@ -135,6 +137,16 @@ def harvest(root, host, named, everything, links, notes):
             notes['other'].update(source['other_record_types'])
         if len(hits) == before and not chosen['named'] and chosen['parent']:
             notes['children_without_records'].append((host, chosen['session']))
+    # The other events of a log are not record types: only its lines that cannot be parsed are counted here.
+    for path in cost_rollup.logs(root):
+        found, source = scan(path, cost_rollup.log_request, None, host)
+        sources.append(source)
+        notes['bad_lines'] += source['bad_lines']
+        for hit in found:
+            if hit['session'] is None:
+                notes['unattributed'] = (notes['unattributed'] or 0) + 1
+            elif everything or hit['session'] in selected:
+                hits.append(hit)
     return hits, sources, parents
 
 
@@ -233,6 +245,14 @@ def manifest_problem(manifest, host, name):
         return where + ' has sources that are not objects with the source keys'
     if not isinstance(counts, dict) or set(counts) != COUNT_KEYS:
         return where + ' has no counts object with the count keys'
+    if not isinstance(manifest['duplicates'], list):
+        return where + ' has no list of the records its run dropped as duplicates'
+    for item in manifest['duplicates']:
+        if (not isinstance(item, list) or len(item) != 5 or item[0] != host or not isinstance(item[1], str)
+                or len(item[1]) > LIMIT or (item[2] is not None and (not isinstance(item[2], str) or len(item[2]) > LIMIT))
+                or not isinstance(item[3], list) or len(item[3]) != 2 or not isinstance(item[3][0], str)
+                or not counted(item[3][1]) or type(item[4]) is not bool):
+            return where + ' has a duplicate that is not a host, a session, a request, a place and a flag'
     return None
 
 
@@ -398,7 +418,14 @@ def counts_of(notes, parents):
                                                key=lambda item: (item[0], item[1]))}
 
 
-def write_batch(store, host, root, entries, sources, counts, retention):
+def duplicates_of(notes):
+    """What cost_rollup.unique dropped because another record holds the same request, each by the request it belongs
+    to and its own place in its file: what lets a rollup count a record that two batches both saw only once."""
+    return [[host, session, request if isinstance(request, str) else None, [place[0], place[1]], conflicting]
+            for (host, session, request), place, conflicting in notes['dropped']]
+
+
+def write_batch(store, host, root, entries, sources, counts, duplicates, retention):
     """One batch on disk, named by its moment and the digest of its entries: the entries first, the manifest that
     claims them last. A run that dies in between leaves an entries file no manifest claims, which verify reports,
     and never a manifest without its entries."""
@@ -410,7 +437,7 @@ def write_batch(store, host, root, entries, sources, counts, retention):
     os.replace(folder / ('.' + batch + '.tmp'), folder / (batch + ENTRIES))
     manifest = dict(schema=MANIFEST, fields=FIELDS, batch=batch, host=host, root=str(root), created_at=now(),
                     retention_days=retention, entries_file=batch + ENTRIES, entries_sha256=digest,
-                    entries_count=len(entries), sources=sources, counts=counts)
+                    entries_count=len(entries), sources=sources, counts=counts, duplicates=duplicates)
     write_new(folder / (batch + MANIFEST_SUFFIX),
               (json.dumps(manifest, sort_keys=True, ensure_ascii=False) + '\n').encode('utf-8'))
     sync(folder)
@@ -472,7 +499,8 @@ def take_requests(args):
                       entries_added=len(added), entries_already_archived=again, sources=sources,
                       counts=counts_of(notes, parents))
         if added:
-            report.update(write_batch(store, host, root, added, sources, counts_of(notes, parents), retention))
+            report.update(write_batch(store, host, root, added, sources, counts_of(notes, parents),
+                                      duplicates_of(notes), retention))
         print(json.dumps(report, sort_keys=True, ensure_ascii=False))
         return 0
     except Problem as exc:
@@ -570,11 +598,15 @@ def rolled(args):
         if everything:
             chosen.update(taken['session'] for _, entries in read for taken in entries)
         notes, hits, paths, parents = blank_notes(), [], [], {}
+        notes['unattributed'] = None  # No batch keeps it: unknown without a live root.
+        dropped = {}  # The place of a record dropped as a duplicate: its request, and whether the usages differ.
         for batch, entries in read:
             counts = batch['manifest']['counts']
-            # Settled when the batch was written; a duplicate that two batches both saw is counted by both.
-            notes['duplicate_records_dropped'] += counts['duplicate_records_dropped']
-            notes['conflicting_duplicates'] += counts['conflicting_duplicates']
+            # What each batch saw is in its manifest; here a record counts once over every batch that saw it.
+            for host, session, request, place, conflicting in batch['manifest']['duplicates']:
+                if everything or session in chosen:
+                    seen = (host, place[0], place[1])
+                    dropped[seen] = ((host, session, request), dropped.get(seen, (None, False))[1] or conflicting)
             if everything:
                 notes['empty'].extend(counts['empty_files'])
             notes['children_without_records'].extend(
@@ -594,11 +626,19 @@ def rolled(args):
             if parent is None and key[1] in links:
                 parents[key] = cost_rollup.mapped_parent(key[1], links)
         for root in roots:
+            notes['unattributed'] = 0  # What the live logs hold is known as they are read.
             found, sources, live = harvest(root, args.host, named, everything, links, notes)
             hits.extend(found)
             paths.extend(source['path'] for source in sources)
             parents.update({key: parent for key, parent in live.items() if parent})
         requests = cost_rollup.unique(hits, notes)
+        # The same over the live root: a record that a batch already dropped is not a new one.
+        for key, place, conflicting in notes['dropped']:
+            seen = (key[0], place[0], place[1])
+            dropped[seen] = (key, dropped.get(seen, (None, False))[1] or conflicting)
+        notes['dropped'] = [(key, (path, line), flag) for (_, path, line), (key, flag) in dropped.items()]
+        notes['duplicate_records_dropped'] = len(dropped)
+        notes['conflicting_duplicates'] = sum(flag for _, flag in dropped.values())
         found = {request['session'] for request in requests}
         missing = [session for session in named if session not in found]
         if missing:
@@ -621,10 +661,13 @@ def rolled(args):
                      '(host, session, request id), or by the place of the record where it carries no id; a request '
                      'in both is counted once. sources_still_live and sources_rotated compare the archived source '
                      'files with a live root and are null without one. duplicate_records_dropped and '
-                     'conflicting_duplicates are what the batches recorded when they were written, added up over the '
-                     'batches read: a duplicate that two batches both saw is counted twice. The bad lines and the '
-                     'other record types seen when archiving, and the records not taken for text over the limit, are '
-                     'in the manifests.',
+                     'conflicting_duplicates are taken over every batch read and the live root together: a record '
+                     'dropped because another record holds its request counts once, however many batches saw it; its '
+                     'place is in the duplicates of each manifest that saw it, and the counts of a manifest are what '
+                     'its own run saw. conflicting_requests names the requests whose records disagree on usage; the '
+                     'first complete record is the one summed and nothing is averaged. The bad lines and the other '
+                     'record types seen when archiving, and the records not taken for text over the limit, are in the '
+                     'manifests.',
             'root': str(store), 'hosts': sorted({batch['host'] for batch, _ in read}), 'batches': len(read),
             'entries': sum(len(entries) for _, entries in read), 'sources_archived': len(sources),
             'sources_still_live': live, 'sources_rotated': None if live is None else len(sources) - live,

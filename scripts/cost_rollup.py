@@ -25,12 +25,22 @@ FIELDS = (('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens'), ('
 # The session id shapes of zcode_reading.SESSION: sess_<uuid>, or sess_subagent_agent_<uuid> for a child.
 SESSION_ID = re.compile(r'sess(?:_subagent_agent)?_[0-9a-f-]{36}')
 ROLLOUT = 'model-io-'
+DAILY = re.compile(r'zcode-\d{4}-\d{2}-\d{2}\.jsonl$')  # One day of the host's log: cli/log/zcode-<date>.jsonl
+# The log event of a request that is not streamed into a model-io file (devbox, 2026-12-17: project_memory_extract
+# and session_title, each with sessionId, requestId and the five usage counts).
+GENERATED = 'model.sdk.generate.completed'
 ABORTED = ('abort', 'aborted', 'cancel', 'cancelled', 'canceled')
 BASIS = ('Sum of the recorded usage of every request under the selected roots, one request per (host, session, '
          'request id) and one per record that carries no request id, so a request recorded with an id in one file and '
          'without one in another is counted twice; a group lists in unknown_fields every field that at least one of its '
          'requests lacks, and each of its sums is then a known lower bound, never an estimate. Nothing is read from a '
          'context reading.')
+AUXILIARY_BASIS = ('The requests that only the daily logs under cli/log record, each read from its generateText '
+                   'completion and merged by request key: a request that a model-io file or a transcript also holds is '
+                   'a duplicate and is not counted here. They are in the totals. The logs are kept for days, not for '
+                   'the life of the host, so an older request of this kind is invisible, not zero. A completion that '
+                   'names no session is counted where it is read and never archived: unattributed_records is what the '
+                   'live logs hold, and null where no live root was read.')
 INPUT_BASIS = ('input_tokens is the host inputTokens, which already includes cached input: cache_read_tokens and '
                'cache_write_tokens are reported as parts of it and are never added to it. output_tokens is counted '
                'on its own. total_tokens is the host totalTokens as recorded, not recomputed.')
@@ -110,6 +120,47 @@ def transcript_request(record, session):
                       when=moment(record.get('timestamp')), model=model_name(payload.get('model') or record.get('model')),
                       query=SUBAGENT_QUERY, attempt=reading.nonnegative_int(payload.get('attempt')), finish=finish,
                       failed=failed_of(finish, record, payload), usage=usage_of(payload))
+
+
+def log_request(record, session):
+    """What one generateText completion of the daily log says about its request; None for any other log line. The
+    requests the host makes on its own account are recorded here and, as a rule, in no model-io file (devbox,
+    2026-12-17). A completion that names no session is returned with none, and is only counted. The response body
+    of the event is never read."""
+    if record.get('event') != GENERATED:
+        return None
+    context = record.get('context')
+    context = context if isinstance(context, dict) else {}
+    finish = reading.text(context.get('finishReason'))
+    return request_of(session=reading.text(record.get('sessionId')), request=reading.text(context.get('requestId')),
+                      when=moment(record.get('timestamp')),
+                      model=model_name({'providerId': context.get('providerId'), 'modelId': context.get('modelId')}),
+                      query=reading.text(context.get('querySource')) or UNKNOWN,
+                      attempt=reading.nonnegative_int(context.get('attempt')), finish=finish,
+                      failed=failed_of(finish, context, context), usage=usage_of(context))
+
+
+def logs(root):
+    """The daily logs under one root that hold anything, oldest first."""
+    folder = root / 'cli' / 'log'
+    return [path for path in sorted(folder.glob('zcode-*.jsonl')) if path.is_file() and path.stat().st_size] \
+        if folder.is_dir() else []
+
+
+def logs_of(root, host, selected, everything, notes):
+    """What the daily logs add for the selected sessions: the requests that no model-io file or transcript records.
+    The other events of a log are not record types and are not counted."""
+    found, paths = [], []
+    for path in logs(root):
+        hits, bad, _ = read(path, log_request, None, host)
+        notes['bad_lines'] += bad
+        paths.append(str(path))
+        for hit in hits:
+            if hit['session'] is None:
+                notes['unattributed'] += 1
+            elif everything or hit['session'] in selected:
+                found.append(hit)
+    return found, paths
 
 
 def read(path, take, session, host):
@@ -276,12 +327,37 @@ def unique(hits, notes):
             order.append(key)
             notes['records_without_request_id'] += hit['request'] is None
             continue
+        conflicting = hit['usage'] != kept[key]['usage']
         notes['duplicate_records_dropped'] += 1
-        if hit['usage'] != kept[key]['usage']:
-            notes['conflicting_duplicates'] += 1
+        notes['conflicting_duplicates'] += conflicting
+        # Which record was dropped, for a reader that counts a record two runs both saw only once.
+        notes.setdefault('dropped', []).append((key, hit['place'], conflicting))
         if None in kept[key]['usage'].values() and None not in hit['usage'].values():
             kept[key] = hit
     return [kept[key] for key in order]
+
+
+def from_log(request):
+    """Whether the record of a request was read from a daily log: an auxiliary request of the host's own."""
+    return bool(DAILY.search(str((request.get('place') or ('',))[0])))
+
+
+def auxiliary_of(requests, notes):
+    """What the daily logs added, so that their part of the totals can be told from the model-io part: never an
+    estimate, and a ratio of None where there is no request to take one over."""
+    dropped = notes.get('dropped', [])
+    # A logged completion is also recorded only where a record file holds its request: its own archived copy, which
+    # a rollup over the archive and the live root drops it for, is not another record.
+    filed = {(request['host'], request['session'], request['request']) for request in requests
+             if request['request'] and not from_log(request)}
+    filed.update(key for key, place, _ in dropped if isinstance(key[2], str) and not from_log({'place': place}))
+    own = [request for request in requests if from_log(request)]
+    complete = sum(all(value is not None for value in request['usage'].values()) for request in own)
+    return {'basis': AUXILIARY_BASIS, 'requests_count': len(own),
+            'by_source': dict(sorted(Counter(request['query'] for request in own).items())),
+            'usage_complete': complete, 'usage_complete_ratio': complete / len(own) if own else None,
+            'records_also_recorded': sum(from_log({'place': place}) and key in filed for key, place, _ in dropped),
+            'unattributed_records': notes.get('unattributed', 0)}
 
 
 def bucket(requests):
@@ -334,7 +410,11 @@ def observe(requests, notes):
                                         and request['usage']['total_tokens'] != request['usage']['input_tokens']
                                         + request['usage']['output_tokens'] for request in requests),
         'compactions': None,
-        'idle': None}
+        'idle': None,
+        'auxiliary': auxiliary_of(requests, notes),
+        # The requests whose records disagree on usage; the first complete record is the one summed.
+        'conflicting_requests': sorted({tuple(key) for key, _, conflicting in notes.get('dropped', []) if conflicting},
+                                       key=lambda key: (key[0], key[1], key[2] or ''))}
 
 
 def rollup(requests, parent_of, paths, notes):
@@ -372,18 +452,20 @@ def rollup(requests, parent_of, paths, notes):
 
 
 def collect(roots, hosts, named, everything, links):
-    """Requests under the roots, which session is whose child, the files read and what was left out."""
+    """Requests under the roots: those of the record files and those only the daily logs record, merged by request
+    key; which session is whose child, the files read and what was left out."""
     notes = {'records_without_request_id': 0, 'duplicate_records_dropped': 0, 'conflicting_duplicates': 0, 'bad_lines': 0,
-             'other': Counter(), 'empty': [], 'children_without_records': []}
+             'other': Counter(), 'empty': [], 'children_without_records': [], 'dropped': [], 'unattributed': 0}
     hits, paths, parent_of, missing = [], [], {}, []
     for root, host in zip(roots, hosts):
         rollout = root / 'cli' / 'rollout'
         if everything and not rollout.is_dir():
             raise Problem('rollout directory not found: ' + str(rollout), 1)
-        for chosen in sources(root, named, everything, links):
-            parent_of[(host, chosen['session'])] = chosen['parent']
+        chosen = sources(root, named, everything, links)
+        for item in chosen:
+            parent_of[(host, item['session'])] = item['parent']
             before = len(hits)
-            for path, take, session in chosen['paths']:
+            for path, take, session in item['paths']:
                 if not path.stat().st_size:
                     notes['empty'].append(str(path))
                     continue
@@ -392,11 +474,17 @@ def collect(roots, hosts, named, everything, links):
                 hits.extend(found)
                 notes['bad_lines'] += bad
                 notes['other'].update(others)
-            if len(hits) == before:
-                if chosen['named']:
-                    missing.append(missing_reason(root, chosen))
-                elif chosen['parent']:
-                    notes['children_without_records'].append((host, chosen['session']))
+            if len(hits) == before and item['parent'] and not item['named']:
+                notes['children_without_records'].append((host, item['session']))
+        found, logged = logs_of(root, host, {item['session'] for item in chosen}, everything, notes)
+        hits.extend(found)
+        paths.extend(logged)
+        # A session that only a log records has no directory to say whose child it is: the mapping may.
+        for key in {(hit['host'], hit['session']) for hit in found} - set(parent_of):
+            parent_of[key] = mapped_parent(key[1], links)
+        placed = {(hit['host'], hit['session']) for hit in hits}
+        missing.extend(missing_reason(root, item) for item in chosen
+                       if item['named'] and (host, item['session']) not in placed)
     if missing:
         raise Problem('; '.join(missing), 1)
     if not hits:
