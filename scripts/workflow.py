@@ -381,7 +381,10 @@ def released(task):
 
 
 def stage_by_id(task, name):
-    return next(s for s in task['stages'] if s['id'] == name)
+    stage = next((s for s in task['stages'] if s['id'] == name), None)
+    if stage is None:
+        raise ValueError('Unknown stage: ' + str(name))
+    return stage
 
 
 def declared_obligations(stage):
@@ -547,6 +550,11 @@ class BlockingFindingsError(ValueError):
 
 class DuplicateReviewRound(ValueError):
     """The same delivery tree and reviewer already consumed a review round."""
+
+
+class DeclarationMismatch(ValueError):
+    """A completion argument that contradicts what it is checked against; the call is refused and, like a
+    replayed round, consumes no attempt."""
 
 
 V2_SEVERITIES = {'P0', 'P1', 'P2', 'P3', 'blocking', 'suggestion'}
@@ -1425,6 +1433,10 @@ def closeout_record(task, args=None):
 
 
 def operate(args):
+    # An explicitly empty adaptation is neither omitted nor an identifier: refused before the record is read.
+    if getattr(args, 'adaptation', None) is not None and not args.adaptation.strip():
+        raise DeclarationMismatch('--adaptation was given as an empty value; omit it to leave the adaptation '
+                                  'undeclared, or pass the identifier every bound receipt carries')
     with locked(args.record) as path:
         task = load(path)
         refresh(task)
@@ -1511,9 +1523,10 @@ def operate(args):
             failures = obligation_failures(stage, receipts)
             if failures:
                 raise ValueError('Stage obligation set mismatch: ' + '; '.join(failures))
-            if getattr(args, 'adaptation', '') and {r['adaptation'] for r in receipts} != {args.adaptation}:
-                raise ValueError('Adaptation mismatch: completion declares ' + args.adaptation +
-                                 ' but receipts carry ' + ', '.join(sorted({r['adaptation'] for r in receipts})))
+            declared, carried = getattr(args, 'adaptation', None), sorted({r['adaptation'] for r in receipts})
+            if declared and carried != [declared]:
+                raise DeclarationMismatch('Adaptation mismatch: completion declares ' + declared +
+                                          ' but receipts carry ' + ', '.join(carried))
             if is_v2(task) and stage['id'] in REVIEW_AXES:
                 key = review_round_key(receipts[0])
                 if duplicate_review_round(stage, key):
@@ -1526,7 +1539,7 @@ def operate(args):
                 raise ValueError('; '.join(errors))
             stage.pop('recheck_required', None)
             completion = {'at': time.time()}
-            if getattr(args, 'adaptation', ''):
+            if getattr(args, 'adaptation', None):
                 completion['adaptation'] = args.adaptation
             if stage['id'] in REVIEW_AXES:
                 reviewed = receipts[0]
@@ -1550,7 +1563,8 @@ def operate(args):
                                                   **({'child_peak': peak} if peak is not None else {})})
             # One completion can recover dependencies; cascade revalidation immediately.
             refresh(task)
-        except DuplicateReviewRound:
+        except (DuplicateReviewRound, DeclarationMismatch):
+            # A refused call, not a failed attempt: the record is left as it was, budget included.
             stage['receipts'] = old_receipts
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -2641,9 +2655,9 @@ def add_parsers(sub):
                            help='Parent commit equal to current HEAD when ci_sha is a CI merge result commit')
         if name == 'stage-complete':
             p.add_argument('--stage', required=True, help='Id of the stage completing now')
-            p.add_argument('--adaptation', default='',
+            p.add_argument('--adaptation', default=None,
                            help='When given, every bound receipt must carry exactly this adaptation '
-                                'identifier; the completion then records it')
+                                'identifier and the completion records it; an empty value is refused')
             p.add_argument('--receipt', action='append', required=True,
                            help='Receipt file to bind; repeat once per obligation receipt of the stage')
             p.add_argument('--cost', help='Required cost JSON: {basis, last_request, main_total?, child_total?, tokens?, '
