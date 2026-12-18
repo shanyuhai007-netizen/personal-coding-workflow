@@ -842,11 +842,14 @@ def doctor(args):
         if found:
             info = found.stat()
             current.update(size=info.st_size, mtime_ns=info.st_mtime_ns)
-        if entry and all(entry.get(key) == value for key, value in current.items()):
-            digest = entry.get('sha256')
+        # The file is hashed on every read: a cached digest stands only for content that still hashes to
+        # it. A same-length rewrite that restored mtime, or an entry carrying another, degenerate or
+        # malformed digest, is a miss that reports what the file holds now and corrects the cache.
+        digest = sha(found) if found else None
+        if (entry and all(entry.get(key) == value for key, value in current.items())
+                and entry.get('sha256') == digest):
             hit += 1
         else:
-            digest = sha(found) if found else None
             cache['components'][name] = {**current, 'sha256': digest}
             miss += 1
         components[name] = {'required': required, 'status': status, 'path': str(found) if found else None,

@@ -181,6 +181,125 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertEqual(matched.returncode, 0, matched.stderr)
         self.assertEqual(self.stage('preflight')['completions'][-1]['adaptation'], 'pc-0.3')
 
+    def test_adaptation_mismatch_is_refused_without_an_attempt_or_a_state_change(self):
+        # A mistyped --adaptation is a refused call, not a failed attempt: three of them at a budget of
+        # three leave the record byte-identical, and the correct call then completes the stage.
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        raw = self.record.read_bytes()
+        for typo in ('pc-x', 'pc-0', 'pc-0.30'):
+            refused = self.complete('preflight', out, '--adaptation', typo)
+            self.assertEqual(refused.returncode, 2, typo)
+            self.assertIn('Adaptation mismatch: completion declares ' + typo, refused.stderr)
+            self.assertIn('receipts carry pc-0.3', refused.stderr)
+            self.assertEqual(self.record.read_bytes(), raw, typo)
+        pending = self.stage('preflight')
+        self.assertEqual((pending['status'], pending['attempts'], len(pending.get('completions', []))),
+                         ('pending', 0, 0))
+        done = self.complete('preflight', out, '--adaptation', 'pc-0.3')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        passed = self.stage('preflight')
+        self.assertEqual((passed['status'], passed['attempts']), ('passed', 0))
+        self.assertEqual(passed['completions'][-1]['adaptation'], 'pc-0.3')
+        # A receipt that fails verification is still a failed attempt: it consumes the budget.
+        stale = self.root / 'preflight-2.json'
+        self.record = self.root / 'task-2.json'
+        self.assertEqual(self.plan().returncode, 0)
+        (self.repo / 'app.txt').write_text('changed after the receipt\n')
+        self.assertEqual(self.cli('stage-receipt', self.record, '--stage', 'preflight', '--obligation', 'output',
+                                  '--mode', 'read', '--verification', 'pass', '--adaptation', 'pc-0.3',
+                                  '--artifact', self.proof, '--input', self.repo / 'app.txt', '--out', stale,
+                                  ).returncode, 0)
+        (self.repo / 'app.txt').write_text('changed again\n')
+        failed = self.complete('preflight', stale)
+        self.assertEqual(failed.returncode, 2, failed.stdout)
+        self.assertEqual(self.stage('preflight')['attempts'], 1)
+
+    def test_empty_adaptation_is_refused_and_an_omitted_one_stays_undeclared(self):
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        raw = self.record.read_bytes()
+        for empty in ('', '   '):
+            refused = self.complete('preflight', out, '--adaptation', empty)
+            self.assertEqual(refused.returncode, 2, repr(empty))
+            self.assertIn('ERROR: --adaptation was given as an empty value', refused.stderr)
+            self.assertEqual(self.record.read_bytes(), raw, repr(empty))
+        self.assertEqual(self.stage('preflight')['status'], 'pending')
+        # Omitted is the undeclared completion: no cross-check, and the completion records nothing.
+        done = self.complete('preflight', out)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.stage('preflight')['completions'][-1].keys(), {'at'})
+
+    def test_commands_naming_an_unplanned_stage_name_it(self):
+        self.assertEqual(self.plan().returncode, 0)
+        raw = self.record.read_bytes()
+        source = self.root / 'tdd.md'
+        source.write_text('Synthetic tdd source.\n')
+        event = self.cli('component-event', self.record, '--stage', 'implament', '--obligation', 'tdd',
+                         '--mode', 'read', '--source', source, '--proof', self.proof, '--status', 'success')
+        self.assertEqual(event.returncode, 2)
+        self.assertEqual(event.stderr.strip(), 'ERROR: Unknown stage: implament')
+        self.assertEqual(event.stdout, '')
+        receipt = self.cli('stage-receipt', self.record, '--stage', 'implament', '--obligation', 'output',
+                           '--mode', 'read', '--verification', 'pass', '--adaptation', 'pc-0.3',
+                           '--artifact', self.proof, '--out', self.root / 'receipt.json')
+        self.assertEqual(receipt.returncode, 2)
+        self.assertEqual(receipt.stderr.strip(), 'ERROR: Unknown stage: implament')
+        complete = self.complete('implament', self.root / 'receipt.json')
+        self.assertEqual(complete.returncode, 2)
+        self.assertEqual(complete.stderr.strip(), 'ERROR: Unknown stage: implament')
+        self.assertEqual(self.record.read_bytes(), raw)
+
+    def test_adaptation_mismatch_is_refused_before_unmet_dependencies_save_the_record(self):
+        # On a stage whose dependencies are unmet, a mistyped --adaptation is the refused call, not the
+        # dependency refusal: nothing is saved for it. The agreeing declaration is refused by the
+        # dependencies with their own wording, as before.
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'implement-1.json'
+        self.assertEqual(self.receipt('implement', out, '--input', self.repo / 'app.txt').returncode, 0)
+        raw = self.record.read_bytes()
+        refused = self.complete('implement', out, '--adaptation', 'pc-x')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('ERROR: Adaptation mismatch: completion declares pc-x but receipts carry pc-0.3',
+                      refused.stderr)
+        self.assertNotIn('Dependencies unmet', refused.stderr)
+        self.assertEqual(self.record.read_bytes(), raw)
+        stage = self.stage('implement')
+        self.assertEqual((stage['status'], stage['attempts'], stage['receipts']), ('pending', 0, []))
+        self.assertNotIn('last_error', stage)
+        unmet = self.complete('implement', out, '--adaptation', 'pc-0.3')
+        self.assertEqual(unmet.returncode, 2)
+        self.assertIn('ERROR: Dependencies unmet: preflight', unmet.stderr)
+        self.assertEqual(self.stage('implement')['status'], 'pending')
+
+    def test_every_stage_option_names_an_unplanned_stage_the_same_way(self):
+        # review-input no longer lets argparse name the stage, and receipt-refile looks the stage up
+        # before reading the receipt: both report the stage like the other --stage commands.
+        self.assertEqual(self.plan().returncode, 0)
+        out = self.root / 'preflight-1.json'
+        self.assertEqual(self.receipt('preflight', out, '--input', self.repo / 'app.txt').returncode, 0)
+        raw = self.record.read_bytes()
+        named = self.cli('review-input', self.record, '--stage', 'implament')
+        refiled = self.cli('receipt-refile', self.record, '--receipt', out, '--stage', 'implament',
+                           '--reason', 'comment only', '--out', self.root / 'refiled.json')
+        resumed = self.cli('stage-resume', self.record, '--stage', 'implament', '--reason', 'fixed',
+                           '--proof', self.proof)
+        operation = self.cli('operation', self.record, '--stage', 'implament', '--operation-id', 'op-1',
+                             '--result', 'begin')
+        for result in (named, refiled, resumed, operation):
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stderr.strip(), 'ERROR: Unknown stage: implament')
+            self.assertEqual(result.stdout, '')
+        self.assertEqual(self.record.read_bytes(), raw)
+        self.assertFalse((self.root / 'refiled.json').exists())
+        # A planned stage outside the review axes still cannot take a review dispatch.
+        axis = self.cli('review-input', self.record, '--stage', 'implement')
+        self.assertEqual(axis.returncode, 2)
+        self.assertIn('Select a Standards or Spec review stage', axis.stderr)
+        self.assertEqual(self.record.read_bytes(), raw)
+
     def test_documented_commands_and_options_exist_in_the_cli(self):
         sub = subparsers()
         commands = set(sub.choices)
@@ -281,6 +400,55 @@ class Pr1ToolTests(unittest.TestCase):
         self.assertEqual(self.record.read_bytes(), raw)
         self.assertEqual(json.loads(self.cli('doctor', '--record', self.record, '--skills-dir', skills,
                                              '--cache-dir', cache, '--json').stdout)['blocked'], ['tdd'])
+
+    def test_doctor_trusts_a_cached_digest_only_while_the_file_still_hashes_to_it(self):
+        skills = self.root / 'skills'
+        registered = {}
+        for name in ('tdd', 'interrogate'):
+            (skills / name).mkdir(parents=True)
+            (skills / name / 'SKILL.md').write_text('Synthetic ' + name + ' source.\n')
+            registered[name] = str(skills / name / 'SKILL.md')
+        facts = self.facts_path(sources=())
+        value = json.loads(facts.read_text())
+        value['component_sources'] = registered
+        facts.write_text(json.dumps(value))
+        cache = self.root / 'cache'
+        stored = cache / 'capabilities.json'
+
+        def doctor(*extra):
+            return self.cli('doctor', '--facts', facts, '--skills-dir', skills, '--cache-dir', cache, *extra)
+
+        def digests(result):
+            report = json.loads(result.stdout)
+            return (report['cache']['hit'], report['cache']['miss'],
+                    {name: item['sha256'] for name, item in report['components'].items()})
+
+        self.assertEqual(doctor().returncode, 0)
+        self.assertEqual(digests(doctor('--json'))[:2], (2, 0))
+        # A same-length rewrite that restores mtime keeps the size and mtime the cache stored; the
+        # digest reported is the one of the content present now, and the cache is corrected.
+        source = skills / 'tdd' / 'SKILL.md'
+        before = source.stat()
+        source.write_text('Synthetic Xdd source.\n')
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = source.stat()
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        rewritten = hashlib.sha256(source.read_bytes()).hexdigest()
+        self.assertEqual(digests(doctor('--json')), (1, 1, {
+            'interrogate': hashlib.sha256(b'Synthetic interrogate source.\n').hexdigest(), 'tdd': rewritten}))
+        self.assertEqual(json.loads(stored.read_text())['components']['tdd']['sha256'], rewritten)
+        # A cache edited to carry a degenerate, malformed or missing digest, or one that is not a
+        # string, is not reported as it stands: the lines show the digests of the files present.
+        interrogate = hashlib.sha256(b'Synthetic interrogate source.\n').hexdigest()
+        lines = ['interrogate optional available ' + registered['interrogate'] + ' sha256=' + interrogate,
+                 'tdd required available ' + str(source) + ' sha256=' + rewritten]
+        for bogus in ('0' * 64, 'f' * 64, 'not-a-digest', '', 0):
+            edited = json.loads(stored.read_text())
+            edited['components']['tdd']['sha256'] = bogus
+            stored.write_text(json.dumps(edited))
+            plain = doctor()
+            self.assertEqual((plain.returncode, plain.stdout.splitlines()[1:]), (0, lines), repr(bogus))
+            self.assertEqual(digests(doctor('--json'))[:2], (2, 0), repr(bogus))
 
     # ① dependency binding
     def test_preflight_binds_enumerated_dependencies_not_the_implementation_tree(self):
