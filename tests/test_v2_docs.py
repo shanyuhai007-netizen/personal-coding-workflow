@@ -142,7 +142,8 @@ class V2DocContractTests(unittest.TestCase):
         for term in ('0.7.2', '0.6.3', 'Plan A', 'trusted_executables.json', 'argv',
                      'committed regular file', '符号链接', '未跟踪', '忽略', 'HEAD blob',
                      'repo_root', 'trusted_config', 'sha256', '迁移', 'issue #12',
-                     'test_v2_trusted_steps.py', 'GitHub Actions', '8 项', '224 项', VERSION):
+                     'test_v2_trusted_steps.py', 'GitHub Actions', '8 项', '224 项', VERSION,
+                     '37 个受管文件', 'cost_rollup.py', 'cost_archive.py'):
             with self.subTest(readme=term):
                 self.assertIn(term, readme)
         changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')

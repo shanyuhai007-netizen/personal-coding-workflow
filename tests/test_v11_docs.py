@@ -142,9 +142,12 @@ class V11DocContractTests(unittest.TestCase):
             self.assertNotIn('到线在最近安全边界封存票', flat(GLOSSARY))
 
     def test_internal_links_and_referenced_scripts_resolve(self):
+        # README, TOOLS and COST joined with the 0.8.0 entry links to the cost tools; the scripts the
+        # documents name must exist, whichever document names them.
         documents = [path for path in (ROOT / 'WORKFLOW.md', ROOT / 'ADAPTERS.md', GLOSSARY_PATH,
                                        ROOT / 'docs/CONTEXT.md', ROOT / 'docs/EXECUTION.md',
-                                       ROOT / 'docs/ZCODE.md') if path.is_file()]
+                                       ROOT / 'docs/ZCODE.md', ROOT / 'README.md', ROOT / 'docs/TOOLS.md',
+                                       ROOT / 'docs/COST.md') if path.is_file()]
         link_pattern = re.compile(r'\[[^\]]+\]\(([^)]+)\)')
         command_pattern = re.compile(r'scripts/[A-Za-z0-9_./-]+\.(?:py|json)')
         for path in documents:

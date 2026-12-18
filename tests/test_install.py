@@ -267,13 +267,13 @@ class WorkflowInstallTests(unittest.TestCase):
 
     def test_install_ships_glossary_and_check_matches_marker(self):
         self.assertIn('GLOSSARY.md', installer.FILES)
-        self.assertEqual(len(installer.FILES), 35)
+        self.assertEqual(len(installer.FILES), 37)
         source = SCRIPT.parents[1]
         installer.install(source, self.dest)
         self.assertTrue((self.dest / 'GLOSSARY.md').is_file())
         marker = json.loads((self.dest / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 35)
+        self.assertEqual(len(marker['files']), 37)
         self.assertEqual(marker['files']['GLOSSARY.md'],
                          hashlib.sha256((source / 'GLOSSARY.md').read_bytes()).hexdigest())
         self.assertTrue(installer.install(source, self.dest, check=True).startswith('CURRENT'))
@@ -287,11 +287,11 @@ class WorkflowInstallTests(unittest.TestCase):
         install_result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode'],
                                         env=env, capture_output=True, text=True)
         self.assertEqual(install_result.returncode, 0, install_result.stderr)
-        self.assertIn('INSTALLED 0.7.2', install_result.stdout)
+        self.assertIn('INSTALLED 0.8.0', install_result.stdout)
         self.assertTrue((installed / 'GLOSSARY.md').is_file())
         marker = json.loads((installed / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 35)
+        self.assertEqual(len(marker['files']), 37)
         result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode', '--check'],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -313,6 +313,95 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertTrue(any(name.startswith('docs/agents/') for name in installer.FILES))
         installer.install(source, self.dest)
         self.assertEqual(document_hashes(self.dest / 'scripts'), document_hashes(source / 'scripts'))
+
+    # What an installed 0.7.2 copy holds: every managed file of 0.8.0 except the cost tools, which
+    # 0.8.0 is the first release to ship. An upgrade starts from exactly this layout and marker.
+    RELEASED_072_FILES = tuple(name for name in installer.FILES if not name.startswith('scripts/cost_'))
+
+    def install_released_072(self):
+        # Installed with the whitelist 0.7.2 shipped, i.e. without the two cost tools.
+        source = self.root / "released-0.7.2"
+        source.mkdir()
+        for name in self.RELEASED_072_FILES:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_text("0.7.2\n" if name == "VERSION" else "original\n")
+        with patch.object(installer, 'FILES', self.RELEASED_072_FILES):
+            installer.install(source, self.dest)
+        return json.loads((self.dest / installer.MARKER).read_text())
+
+    def listing(self, directory):
+        return sorted(str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file())
+
+    def strays(self):
+        return [p.name for p in self.dest.parent.iterdir() if p.name.startswith('.')]
+
+    def test_upgrade_from_072_adds_the_cost_tools_and_keeps_the_old_copy_as_backup(self):
+        self.assertEqual(len(self.RELEASED_072_FILES), 35)
+        old_marker = self.install_released_072()
+        self.assertEqual((old_marker['version'], len(old_marker['files'])), ('0.7.2', 35))
+        # A source that still says 0.7.2 but already ships the two tools is same-version drift, the
+        # trap this bump avoids.
+        (self.source / "VERSION").write_text("0.7.2\n")
+        with self.assertRaisesRegex(ValueError, "increment VERSION"):
+            installer.install(self.source, self.dest)
+        self.assertEqual(self.listing(self.dest), sorted([*self.RELEASED_072_FILES, installer.MARKER]))
+        self.assertFalse(installer.backups_root(self.dest).exists())
+        (self.source / "VERSION").write_text("0.8.0\n")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            installer.install(self.source, self.dest, check=True)
+        self.assertTrue(installer.install(self.source, self.dest).startswith("INSTALLED 0.8.0"))
+        marker = json.loads((self.dest / installer.MARKER).read_text())
+        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.0', 37))
+        self.assertEqual(sorted(marker['files']), sorted(installer.FILES))
+        self.assertEqual(self.listing(self.dest), sorted([*installer.FILES, installer.MARKER]))
+        self.assertTrue(installer.install(self.source, self.dest, check=True).startswith("CURRENT"))
+        for name, expected in marker['files'].items():
+            self.assertEqual(installer.digest((self.dest / name).read_bytes()), expected)
+        backup = installer.backups_root(self.dest) / '0.7.2'
+        self.assertEqual(json.loads((backup / installer.MARKER).read_text()), old_marker)
+        self.assertEqual(self.listing(backup), sorted([*self.RELEASED_072_FILES, installer.MARKER]))
+        for name, expected in old_marker['files'].items():
+            self.assertEqual(installer.digest((backup / name).read_bytes()), expected)
+        self.assertEqual([p.name for p in installer.backups_root(self.dest).iterdir()], ['0.7.2'])
+        self.assertEqual(self.strays(), [])
+
+    def test_installed_cost_tools_run_from_an_upgraded_copy(self):
+        self.install_released_072()
+        installer.install(SCRIPT.parents[1], self.dest)
+        self.assertTrue(installer.install(SCRIPT.parents[1], self.dest, check=True).startswith("CURRENT"))
+        for name in ('cost_rollup.py', 'cost_archive.py'):
+            result = subprocess.run([sys.executable, '-B', str(self.dest / 'scripts' / name), '--help'],
+                                    cwd=self.root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('usage: ' + name, result.stdout)
+        self.assertEqual(self.listing(self.dest), sorted([*installer.FILES, installer.MARKER]))
+
+    def test_072_copy_with_edits_unmanaged_or_foreign_files_is_refused_and_kept(self):
+        self.install_released_072()
+        (self.source / "VERSION").write_text("0.8.0\n")
+        (self.dest / "WORKFLOW.md").write_text("user edit\n")
+        with self.assertRaisesRegex(ValueError, "Local modification"):
+            installer.install(self.source, self.dest)
+        self.assertEqual((self.dest / "WORKFLOW.md").read_text(), "user edit\n")
+        (self.dest / "WORKFLOW.md").write_text("original\n")
+        # A cost tool copied in by hand under 0.7.2 is not in the old marker, so it is unmanaged.
+        (self.dest / "scripts" / "cost_rollup.py").write_text("hand copy\n")
+        with self.assertRaisesRegex(ValueError, "Unmanaged files"):
+            installer.install(self.source, self.dest)
+        self.assertEqual((self.dest / "scripts" / "cost_rollup.py").read_text(), "hand copy\n")
+        (self.dest / "scripts" / "cost_rollup.py").unlink()
+        old = json.loads((self.dest / installer.MARKER).read_text())
+        old['files']['scripts/retired.py'] = '0' * 64
+        (self.dest / installer.MARKER).write_text(json.dumps(old))
+        (self.dest / "scripts" / "retired.py").write_text("from another package\n")
+        with self.assertRaisesRegex(ValueError, "other files"):
+            installer.install(self.source, self.dest)
+        self.assertEqual((self.dest / "scripts" / "retired.py").read_text(), "from another package\n")
+        self.assertFalse((self.dest / "scripts" / "cost_rollup.py").exists())
+        self.assertFalse((self.dest / "scripts" / "cost_archive.py").exists())
+        self.assertEqual(json.loads((self.dest / installer.MARKER).read_text())['version'], '0.7.2')
+        self.assertFalse(installer.backups_root(self.dest).exists())
+        self.assertEqual(self.strays(), [])
 
     def test_installed_copy_refuses_published_documents_as_component_sources(self):
         # PR #15 M3-2: the refusal is by content of the documents next to the running tool, so it has
