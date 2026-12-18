@@ -8,8 +8,9 @@ The JSON printed is the cost contract of docs/COST.md.
 import argparse
 from collections import Counter
 import datetime
+import fnmatch
 import json
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import sys
 import time
@@ -28,8 +29,8 @@ FIELDS = (('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens'), ('
 SESSION_ID = re.compile(r'sess(?:_subagent_agent)?_[0-9a-f-]{36}')
 ROLLOUT = 'model-io-'
 # The name of the host's daily logs, cli/log/zcode-<date>.jsonl (ZCode 3.8.1, 2026-12-17): what is read and what is
-# counted as a log are the same files.
-LOG_NAME = re.compile(r'zcode-.*\.jsonl$')
+# counted as a log are the same files, and is_log is the one judgment of the name for both.
+LOG_NAME = 'zcode-*.jsonl'
 # The log event of a request that is not streamed into a model-io file (devbox, 2026-12-17: project_memory_extract
 # and session_title, each with sessionId, requestId and the five usage counts).
 GENERATED = 'model.sdk.generate.completed'
@@ -160,17 +161,23 @@ def log_request(record, session):
                       failed=failed_of(finish, context, context), usage=usage_of(context))
 
 
+def is_log(path):
+    """Whether a record file is one of the host's daily logs, by the name of the file alone: a directory on the way
+    to it that is named like a log, a root called zcode-something for one, does not make a record file a log."""
+    return fnmatch.fnmatchcase(PurePath(path).name, LOG_NAME)
+
+
 def logs(root):
     """The daily logs under one root that hold anything, oldest first."""
     folder = root / 'cli' / 'log'
-    return [path for path in sorted(folder.glob('zcode-*.jsonl')) if path.is_file() and path.stat().st_size] \
+    return [path for path in sorted(folder.iterdir()) if is_log(path) and path.is_file() and path.stat().st_size] \
         if folder.is_dir() else []
 
 
 def from_log(request):
     """Whether the record of a request was read from a daily log: an auxiliary request of the host's own, unless a
     record file holds the request too."""
-    return bool(LOG_NAME.search(str((request.get('place') or ('',))[0])))
+    return is_log((request.get('place') or ('',))[0])
 
 
 def logs_of(root, host, selected, everything, notes):
@@ -491,6 +498,16 @@ def stage_cost(requests, notes, session, stage, session_windows, explicit):
     return 0
 
 
+def conflict_order(key):
+    """The order of the conflicting requests: by host, by session, then by request id or by the place of the record
+    that carries none. An id is a string and a place a tuple, which Python does not compare, so each kind is ranked
+    in a group of its own: the records without an id, then the requests with one."""
+    host, session, third = key
+    if isinstance(third, str):
+        return host, session or '', 1, third
+    return host, session or '', 0, third or ('', 0)
+
+
 def observe(requests, notes):
     """What the records show of failures, retries, aborts and damaged input, and what they cannot show."""
 
@@ -526,9 +543,10 @@ def observe(requests, notes):
         'compactions': None,
         'idle': None,
         'auxiliary': auxiliary_of(requests, notes),
-        # The requests whose records disagree on usage; the first complete record is the one summed.
+        # The requests whose records disagree on usage; the first complete record is the one summed. Each is named
+        # by its key: host, session and request id, or host, session and the place of the record where it has none.
         'conflicting_requests': sorted({tuple(key) for key, _, conflicting in notes.get('dropped', []) if conflicting},
-                                       key=lambda key: (key[0], key[1], key[2] or ''))}
+                                       key=conflict_order)}
 
 
 def rollup(requests, parent_of, paths, notes):

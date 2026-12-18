@@ -694,17 +694,23 @@ def rolled(args):
         with contextlib.redirect_stdout(io.StringIO()) as printed:  # rollup prints the JSON of docs/COST.md itself
             cost_rollup.rollup(requests, parents, paths, notes)
         data = json.loads(printed.getvalue())
-        sources = sorted({source['path'] for batch, _ in read for source in batch['manifest']['sources']})
+        # The sources compared with the live root are those of its host: a path of another host is another machine's
+        # file, and the same path under it says nothing about what is still under --root. Every batch read is summed.
+        compared = [batch for batch, _ in read if args.host is None or batch['host'] == args.host]
+        sources = sorted({source['path'] for batch in compared for source in batch['manifest']['sources']})
         live = sum(Path(path).is_file() for path in sources) if roots else None
         data['archive'] = {
             'basis': 'Requests of every batch whose entries file verified, merged with the records under --root by '
                      '(host, session, request id), or by the place of the record where it carries no id; a request '
-                     'in both is counted once. sources_still_live and sources_rotated compare the archived source '
-                     'files with a live root and are null without one. duplicate_records_dropped and '
-                     'conflicting_duplicates are taken over every batch read and the live root together: a record '
-                     'dropped because another record holds its request counts once, however many batches saw it; its '
-                     'place is in the duplicates of each manifest that saw it, and the counts of a manifest are what '
-                     'its own run saw. conflicting_requests names the requests whose records disagree on usage; the '
+                     'in both is counted once. hosts, batches, entries and records_not_taken are over every batch '
+                     'read, whatever its host. sources_archived, sources_still_live and sources_rotated are over the '
+                     'batches of --host where it is given and over every batch read otherwise: sources_still_live and '
+                     'sources_rotated compare the archived source files with a live root and are null without one. '
+                     'duplicate_records_dropped and conflicting_duplicates are taken over every batch read and the '
+                     'live root together: a record dropped because another record holds its request counts once, '
+                     'however many batches saw it; its place is in the duplicates of each manifest that saw it, and '
+                     'the counts of a manifest are what its own run saw. conflicting_requests names the requests '
+                     'whose records disagree on usage; the '
                      'first complete record is the one summed and nothing is averaged. The bad lines and the other '
                      'record types seen when archiving, and the records not taken for text over the limit, are in the '
                      'manifests.',
@@ -746,7 +752,8 @@ def main():
                        help='Session id, sess_<uuid> or sess_subagent_agent_<uuid>; repeatable. A main session brings its children')
     total.add_argument('--all', action='store_true', help='Every session that the archive holds')
     total.add_argument('--root', help='One live directory holding cli/rollout and cli/agents, merged with the archive by request key')
-    total.add_argument('--host', help='The label the archive of --root was written under; required with --root')
+    total.add_argument('--host', help='The label the archive of --root was written under; required with --root. '
+                                      'The archived sources are counted for this host alone where it is given')
     total.add_argument('--map', action='append', help='JSON file that links sessions to stages (docs/COST.md); repeatable')
     args = parser.parse_args()
     return {'archive': take_requests, 'verify': check, 'cleanup': clean, 'rollup': rolled}[args.command](args)

@@ -436,6 +436,28 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual((merged['archive']['sources_still_live'], merged['archive']['sources_rotated']), (3, 0))
         self.assertEqual(len(merged['source_paths']), 4)
 
+    def test_the_sources_compared_with_the_live_root_are_those_of_its_own_host(self):
+        here = self.seed()
+        self.archive()
+        self.home = self.base / 'laptop'
+        there = self.seed()  # The same session ids under another root: a request is one per host.
+        self.call('archive', '--root', self.home, '--host', 'laptop')
+        root, host = self.base / 'zcode', HOST
+        merged = self.call('rollup', '--all', '--root', root, '--host', host)['archive']
+        self.assertEqual((merged['hosts'], merged['batches'], merged['entries']), (sorted([host, 'laptop']), 2, 12))
+        # Every host is summed: --host does not filter the archive. The sources are counted for its host alone, and
+        # the files of the other host, on this machine as they are, say nothing about what is still under --root.
+        self.assertEqual((merged['sources_archived'], merged['sources_still_live'], merged['sources_rotated']), (3, 3, 0))
+        for path in here:  # The host rotated its record files; the other host did not.
+            path.unlink()
+        rotated = self.call('rollup', '--all', '--root', root, '--host', host)['archive']
+        self.assertEqual((rotated['sources_archived'], rotated['sources_still_live'], rotated['sources_rotated']), (3, 0, 3))
+        self.assertEqual((rotated['hosts'], rotated['batches'], rotated['entries']), (sorted([host, 'laptop']), 2, 12))
+        # Without --root nothing is compared; the sources counted are the host's where it is named, else every batch's.
+        self.assertEqual((self.rolled('--all', '--host', host)['archive']['sources_archived'],
+                          self.rolled('--all')['archive']['sources_archived']), (3, 6))
+        self.assertEqual(self.rolled('--all')['archive']['sources_still_live'], None)
+
     def test_stage_windows_and_a_named_session_work_on_archived_requests(self):
         paths = self.seed()
         self.archive()

@@ -188,6 +188,53 @@ class AuxiliaryTests(unittest.TestCase):
         self.assertEqual(self.rolled('--session', MAIN)['observations']['auxiliary']['requests_count'], 2)
         self.assertEqual(self.rolled('--session', OTHER)['input_tokens'], 1200)
 
+    def rewrite(self, path, order, item):
+        """One line of a record file replaced by another record."""
+        lines = path.read_text().splitlines()
+        lines[order] = json.dumps(item)
+        path.write_text('\n'.join(lines) + '\n')
+
+    def test_conflicts_of_records_without_an_id_and_with_one_are_listed_together(self):
+        # The child has a model-io file of its own beside its transcript: a request is recorded with an id there and
+        # without one here. Over the archive and the live root a conflict is keyed by the request id, a string, or by
+        # the place of the record, a tuple; the two cannot be compared as they are.
+        _, transcript, _ = self.seed()
+        model_io = self.rollout(CHILD, [record(CHILD, 'req-child-a', AT[2], 80), record(CHILD, 'req-child-b', AT[3], 90)])
+        self.archive()
+        # The live records of the child now say other usage: both requests with an id, and the entry without one.
+        self.rewrite(model_io, 0, record(CHILD, 'req-child-a', AT[2], 800))
+        self.rewrite(model_io, 1, record(CHILD, 'req-child-b', AT[3], 900))
+        opening = json.loads(transcript.read_text().splitlines()[0])
+        self.rewrite(transcript, 0, dict(opening, payload=dict(opening['payload'], usage=usage(500))))
+        result = self.run_tool(ARCHIVE, 'rollup', '--archive', self.store, '--all', '--root', self.home, '--host', HOST)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('Traceback', result.stderr)  # The JSON is printed, not a traceback.
+        merged = json.loads(result.stdout)
+        seen = merged['observations']
+        self.assertEqual((seen['duplicate_records_dropped'], seen['conflicting_duplicates']), (8, 3))
+        # The archived records stand, and each conflicting request is named: the entry without an id by its place.
+        self.assertEqual(seen['conflicting_requests'],
+                         [[HOST, CHILD, [str(transcript), 0]], [HOST, CHILD, 'req-child-a'], [HOST, CHILD, 'req-child-b']])
+        self.assertEqual(merged['input_tokens'], 1280)
+
+    def test_a_root_in_a_directory_named_like_a_log_makes_no_record_file_a_log(self):
+        # Whether a record was read from a daily log is judged by the name of the file alone: this root is
+        # zcode-test, so every model-io file and transcript under it has a name like a log's on the way.
+        self.home = self.base / 'zcode-test'
+        self.seed()
+        self.daily('zcode-2026-12-17.jsonl', completion(MAIN, 'aux-1', AT[1], 700))
+        data = self.live()
+        self.assertEqual((data['requests_count'], data['input_tokens']), (7, 1810))
+        seen = data['observations']['auxiliary']
+        self.assertEqual((seen['requests_count'], seen['by_source'], seen['records_also_recorded']), (1, {'project_memory_extract': 1}, 0))
+        self.assertEqual([item['scope'] for item in data['by_query_source']],
+                         [{'query_source': 'main_turn'}, {'query_source': 'project_memory_extract'}, {'query_source': 'subagent'}])
+        self.archive()
+        for rolled in (self.rolled('--all'), self.rolled('--all', '--root', self.home, '--host', HOST)):
+            seen = rolled['observations']['auxiliary']
+            self.assertEqual((seen['requests_count'], seen['by_source']), (1, {'project_memory_extract': 1}))
+            self.assertEqual(rolled['input_tokens'], 1810)
+
     def test_a_manifest_of_the_first_shape_is_refused(self):
         self.seed()
         self.archive()
