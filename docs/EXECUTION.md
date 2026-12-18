@@ -72,7 +72,7 @@ verify receipt另外必须提供至少一个 `--check /evidence/check/result.jso
 
 reuse提供 `--reuse-check <当前适用性核验文件>`；所需组件仍须对应源。degraded、失败、unknown不能满足必需阶段。receipt输出路径不可重用，以便保留返工历史。
 
-阶段成本：全路径阶段每次 `stage-complete` 都带 `--cost <json文件>`，其中的 `last_request` 是上下文读数：最近一次请求的上下文大小。读数只有两种形状：`{"tokens": 非负整数, "basis": "来源、会话或回合范围、是否含缓存输入"}`，或读不到时写 `{"basis": "unavailable"}`，不估数；台账原样保存。缺 `--cost` 或缺 `last_request` 的完成被拒绝。其余字段 `basis` 必填（说明计量来源），`tokens`/`duration_ms` 可选、取非负数。成本存入阶段 `costs`，与完成时间戳一起保留历史；回执落成另记 `at` 时间戳，下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。
+阶段成本：全路径阶段每次 `stage-complete` 都带 `--cost <json文件>`，其中的 `last_request` 是上下文读数：最近一次请求的上下文大小。读数只有两种形状：`{"tokens": 非负整数, "basis": "来源、会话或回合范围、是否含缓存输入"}`，或读不到时写 `{"basis": "unavailable"}`，不估数；台账原样保存。缺 `--cost`，或既没有 `last_request` 也没有 `cumulative` 的完成被拒绝。其余字段 `basis` 必填（说明计量来源），`tokens`/`duration_ms` 可选、取非负数。成本存入阶段 `costs`，与完成时间戳一起保留历史；回执落成另记 `at` 时间戳，下轮可按阶段分解墙钟与 token。声明不是工具观测，口径以 basis 自述为准，评审可核对。
 
 成本文件是一个完整的对象：顶层 `basis` 都要有，`last_request` 与 `cumulative` 至少一个（`cumulative` 是到阶段边界的累计用量，由 `cost_rollup.py --stage-cost` 产生，形状与校验见 [COST.md](COST.md#阶段成本)；`last_request` 只是末次请求的快照，不求和）；上面两种读数形状只是 `last_request` 这一个字段的值，单独拿它当整个文件会被拒绝。两种情形各一例，数字为合成值。读到的：
 

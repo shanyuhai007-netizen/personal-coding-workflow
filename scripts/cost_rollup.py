@@ -27,7 +27,9 @@ FIELDS = (('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens'), ('
 # The session id shapes of zcode_reading.SESSION: sess_<uuid>, or sess_subagent_agent_<uuid> for a child.
 SESSION_ID = re.compile(r'sess(?:_subagent_agent)?_[0-9a-f-]{36}')
 ROLLOUT = 'model-io-'
-DAILY = re.compile(r'zcode-\d{4}-\d{2}-\d{2}\.jsonl$')  # One day of the host's log: cli/log/zcode-<date>.jsonl
+# The name of the host's daily logs, cli/log/zcode-<date>.jsonl (ZCode 3.8.1, 2026-12-17): what is read and what is
+# counted as a log are the same files.
+LOG_NAME = re.compile(r'zcode-.*\.jsonl$')
 # The log event of a request that is not streamed into a model-io file (devbox, 2026-12-17: project_memory_extract
 # and session_title, each with sessionId, requestId and the five usage counts).
 GENERATED = 'model.sdk.generate.completed'
@@ -42,7 +44,9 @@ AUXILIARY_BASIS = ('The requests that only the daily logs under cli/log record, 
                    'a duplicate and is not counted here. They are in the totals. The logs are kept for days, not for '
                    'the life of the host, so an older request of this kind is invisible, not zero. A completion that '
                    'names no session is counted where it is read and never archived: unattributed_records is what the '
-                   'live logs hold, and null where no live root was read.')
+                   'live logs hold, and null where no live root was read. A completion that names a session that is not '
+                   'shaped like a session id is counted the same way. A record file whose incomplete usage gave way to '
+                   'the complete record of a log does not make the request the log\'s alone.')
 INPUT_BASIS = ('input_tokens is the host inputTokens, which already includes cached input: cache_read_tokens and '
                'cache_write_tokens are reported as parts of it and are never added to it. output_tokens is counted '
                'on its own. total_tokens is the host totalTokens as recorded, not recomputed.')
@@ -93,6 +97,14 @@ def request_of(session, request, when, model, query, attempt, finish, failed, us
             'finish': finish, 'failed': failed, 'usage': usage}
 
 
+def session_of(record, session):
+    """The session a record belongs to: the sessionId it carries where that is a session id, else the session of the
+    file it was read from, which is None for a line of a daily log. A sessionId of any other shape is a damaged field:
+    it files the request under neither itself nor a name that is no session."""
+    own = reading.text(record.get('sessionId'))
+    return own if isinstance(own, str) and SESSION_ID.fullmatch(own) else session
+
+
 def failed_of(finish, record, box):
     """Whether a record says that its request failed: by a finish reason "error", or by an error that is not empty
     in the record or in the response or payload it carries. "error": null has not failed."""
@@ -106,7 +118,7 @@ def rollout_request(record, session):
     response = record.get('response')
     response = response if isinstance(response, dict) else {}
     finish = reading.text(response.get('finishReason'))
-    return request_of(session=reading.text(record.get('sessionId')) or session,
+    return request_of(session=session_of(record, session),
                       request=reading.text(record.get('requestId')), when=moment(record.get('completedAt')),
                       model=model_name(record.get('model')), query=reading.text(record.get('querySource')) or UNKNOWN,
                       attempt=reading.nonnegative_int(record.get('attempt')), finish=finish,
@@ -123,7 +135,7 @@ def transcript_request(record, session):
     payload = record.get('payload')
     payload = payload if isinstance(payload, dict) else {}
     finish = reading.text(payload.get('finishReason')) or reading.text(payload.get('stopReason'))
-    return request_of(session=reading.text(record.get('sessionId')) or session,
+    return request_of(session=session_of(record, session),
                       request=reading.text(record.get('requestId')) or reading.text(payload.get('requestId')),
                       when=moment(record.get('timestamp')), model=model_name(payload.get('model') or record.get('model')),
                       query=SUBAGENT_QUERY, attempt=reading.nonnegative_int(payload.get('attempt')), finish=finish,
@@ -133,14 +145,14 @@ def transcript_request(record, session):
 def log_request(record, session):
     """What one generateText completion of the daily log says about its request; None for any other log line. The
     requests the host makes on its own account are recorded here and, as a rule, in no model-io file (devbox,
-    2026-12-17). A completion that names no session is returned with none, and is only counted. The response body
-    of the event is never read."""
+    2026-12-17). A completion that names no session, or none shaped like a session id, is returned with none and is
+    only counted. The response body of the event is never read."""
     if record.get('event') != GENERATED:
         return None
     context = record.get('context')
     context = context if isinstance(context, dict) else {}
     finish = reading.text(context.get('finishReason'))
-    return request_of(session=reading.text(record.get('sessionId')), request=reading.text(context.get('requestId')),
+    return request_of(session=session_of(record, None), request=reading.text(context.get('requestId')),
                       when=moment(record.get('timestamp')),
                       model=model_name({'providerId': context.get('providerId'), 'modelId': context.get('modelId')}),
                       query=reading.text(context.get('querySource')) or UNKNOWN,
@@ -153,6 +165,12 @@ def logs(root):
     folder = root / 'cli' / 'log'
     return [path for path in sorted(folder.glob('zcode-*.jsonl')) if path.is_file() and path.stat().st_size] \
         if folder.is_dir() else []
+
+
+def from_log(request):
+    """Whether the record of a request was read from a daily log: an auxiliary request of the host's own, unless a
+    record file holds the request too."""
+    return bool(LOG_NAME.search(str((request.get('place') or ('',))[0])))
 
 
 def logs_of(root, host, selected, everything, notes):
@@ -272,9 +290,16 @@ def ledger_windows(ledger):
     completions = []
     for name, first in firsts:
         recorded = first.get('cumulative')
-        window = recorded.get('window') if isinstance(recorded, dict) else None
-        until = moment(window.get('until')) if isinstance(window, dict) else None
-        at = until if until is not None else first.get('at')
+        if recorded is None or recorded == {'basis': 'unavailable'}:
+            at = first.get('at')  # No stage cost was recorded, or none could be read: the completion time stands.
+        else:
+            window = recorded.get('window') if isinstance(recorded, dict) else None
+            at = moment(window.get('until')) if isinstance(window, dict) else None
+            if at is None:
+                # A stage cost that claims a boundary and has none that can be read is refused, not passed over: the
+                # completion time it would fall back to is late whenever stage-complete ran late.
+                raise Problem('stage %s of ledger %s records a stage cost without a readable window until: %r'
+                              % (name, ledger, window), 2)
         if type(at) not in (int, float):
             raise Problem('stage %s of ledger %s has no numeric completion time: %r' % (name, ledger, at), 2)
         completions.append((float(at), reading.text(name) or UNKNOWN))
@@ -346,7 +371,8 @@ def missing_reason(root, chosen):
 def unique(hits, notes):
     """One request per (host, session, request id); a hit without an id stands alone, is a request of its own and
     is counted in records_without_request_id. Where a request was recorded more than once the first complete record
-    is kept and every other one is counted."""
+    is kept and every other one is counted; the record named in dropped is the one whose usage was passed over, so a
+    record that gave way to a complete one read later is not lost to the reader."""
     kept, order = {}, []
     for hit in hits:
         key = (hit['host'], hit['session'], hit['request'] or hit['place'])
@@ -355,19 +381,16 @@ def unique(hits, notes):
             order.append(key)
             notes['records_without_request_id'] += hit['request'] is None
             continue
-        conflicting = hit['usage'] != kept[key]['usage']
+        previous = kept[key]
+        conflicting = hit['usage'] != previous['usage']
         notes['duplicate_records_dropped'] += 1
         notes['conflicting_duplicates'] += conflicting
+        if None in previous['usage'].values() and None not in hit['usage'].values():
+            kept[key] = hit
+            hit = previous
         # Which record was dropped, for a reader that counts a record two runs both saw only once.
         notes.setdefault('dropped', []).append((key, hit['place'], conflicting))
-        if None in kept[key]['usage'].values() and None not in hit['usage'].values():
-            kept[key] = hit
     return [kept[key] for key in order]
-
-
-def from_log(request):
-    """Whether the record of a request was read from a daily log: an auxiliary request of the host's own."""
-    return bool(DAILY.search(str((request.get('place') or ('',))[0])))
 
 
 def auxiliary_of(requests, notes):
@@ -375,16 +398,25 @@ def auxiliary_of(requests, notes):
     estimate, and a ratio of None where there is no request to take one over."""
     dropped = notes.get('dropped', [])
     # A logged completion is also recorded only where a record file holds its request: its own archived copy, which
-    # a rollup over the archive and the live root drops it for, is not another record.
+    # a rollup over the archive and the live root drops it for, is not another record. A record file whose usage gave
+    # way to the complete record of the log holds it as well: the request summed is then the log's record, and it is
+    # still not the log's alone.
     filed = {(request['host'], request['session'], request['request']) for request in requests
              if request['request'] and not from_log(request)}
     filed.update(key for key, place, _ in dropped if isinstance(key[2], str) and not from_log({'place': place}))
-    own = [request for request in requests if from_log(request)]
+
+    def key(request):
+        return request['host'], request['session'], request['request']
+
+    own = [request for request in requests if from_log(request) and key(request) not in filed]
     complete = sum(all(value is not None for value in request['usage'].values()) for request in own)
+    # The requests whose log completion a record file holds too: dropped for that record, or summed by it.
+    logged = {request_key for request_key, place, _ in dropped if from_log({'place': place})} \
+        | {key(request) for request in requests if from_log(request)}
     return {'basis': AUXILIARY_BASIS, 'requests_count': len(own),
             'by_source': dict(sorted(Counter(request['query'] for request in own).items())),
             'usage_complete': complete, 'usage_complete_ratio': complete / len(own) if own else None,
-            'records_also_recorded': sum(from_log({'place': place}) and key in filed for key, place, _ in dropped),
+            'records_also_recorded': len(logged & filed),
             'unattributed_records': notes.get('unattributed', 0)}
 
 

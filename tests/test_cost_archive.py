@@ -1,6 +1,8 @@
 """Usage archive of the cost rollup through the public CLI, with synthetic host records under a temporary root."""
 import calendar
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -65,8 +68,10 @@ class ArchiveTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        base = Path(self.temp.name)
-        self.home, self.store = base / 'zcode', base / 'archive'  # A source root and an archive of our own.
+        # Resolved: the tools resolve --root, and the temporary directory may be reached through a link, as it is
+        # on macOS (/var/folders to /private/var/folders).
+        self.base = Path(self.temp.name).resolve()
+        self.home, self.store = self.base / 'zcode', self.base / 'archive'  # A source root and an archive of our own.
 
     def run_tool(self, script, *args):
         return subprocess.run([sys.executable, str(script), *map(str, args)], cwd=self.temp.name,
@@ -414,7 +419,7 @@ class ArchiveTests(unittest.TestCase):
         self.archive()
         name = self.batches()[0]
         self.expire(name)
-        copy = Path(self.temp.name) / 'copy'
+        copy = self.base / 'copy'
         shutil.copytree(self.store, copy)
         self.cleaned()
         self.assertEqual(self.verified()['batches'][0]['state'], 'cleaned')
@@ -462,7 +467,7 @@ class ArchiveTests(unittest.TestCase):
     def test_nothing_to_read_is_unavailable_and_creates_nothing(self):
         self.seed()
         self.assert_unavailable(self.run_tool(ARCHIVE, 'archive', '--archive', self.store, '--root',
-                                              Path(self.temp.name) / 'elsewhere', '--host', HOST), 1,
+                                              self.base / 'elsewhere', '--host', HOST), 1,
                                 'rollout directory not found')
         report = self.verified(code=1)  # verify reports what it found, also when there is nothing to check.
         self.assertEqual((report['ok'], report['batches']), (False, []))
@@ -493,12 +498,12 @@ class ArchiveTests(unittest.TestCase):
     def test_without_options_the_archive_is_under_the_state_directory_of_the_home(self):
         """Run without --archive and --root under a home of our own: the default places are the documented
         ones, and the real home is never touched."""
-        self.home = Path(self.temp.name) / '.zcode'
+        self.home = self.base / '.zcode'
         self.seed()
-        result = subprocess.run([sys.executable, str(ARCHIVE), 'archive', '--host', HOST], cwd=self.temp.name,
-                                capture_output=True, text=True, env=dict(os.environ, HOME=self.temp.name))
+        result = subprocess.run([sys.executable, str(ARCHIVE), 'archive', '--host', HOST], cwd=self.base,
+                                capture_output=True, text=True, env=dict(os.environ, HOME=str(self.base)))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        store = Path(self.temp.name) / '.local' / 'state' / 'personal-coding' / 'cost-archive'
+        store = self.base / '.local' / 'state' / 'personal-coding' / 'cost-archive'
         self.assertEqual(json.loads(result.stdout)['archive'], str(store))
         self.assertEqual([path.relative_to(store).parts[0] for path in store.rglob('*.entries.jsonl')], [HOST])
         for folder in (store, store / HOST, store / HOST / 'batches'):
@@ -515,6 +520,118 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(any('less than 30 days' in problem for problem in report['problems']), report['problems'])
         self.assert_unavailable(self.run_tool(ARCHIVE, 'cleanup', '--archive', self.store), 1, 'does not verify')
         self.assertTrue((self.store / name).is_file())
+    def rewrite(self, name, change):
+        """The manifest of one batch as change leaves it, written back where it was."""
+        path = self.store / name.replace('.entries.jsonl', '.manifest.json')
+        manifest = json.loads(path.read_text())
+        change(manifest)
+        path.write_text(json.dumps(manifest))
+
+    def test_a_log_completion_that_names_no_session_id_is_counted_where_it_is_read_and_never_archived(self):
+        self.seed()
+        log = self.home / 'cli' / 'log' / 'zcode-2026-12-17.jsonl'
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({'timestamp': AT[1], 'sessionId': 'main', 'event': 'model.sdk.generate.completed',
+                                   'context': {'requestId': 'aux-1', 'querySource': 'session_title', 'finishReason': 'stop',
+                                               'usage': usage(700)}}) + '\n')
+        data = self.live()
+        self.assertEqual((data['requests_count'], data['observations']['auxiliary']['requests_count'],
+                          data['observations']['auxiliary']['unattributed_records']), (6, 0, 1))
+        self.assertEqual(self.archive()['entries_added'], 6)
+        self.assertEqual(self.verified()['ok'], True)  # A session that is no session id is never an entry.
+        self.assertEqual({taken['session'] for taken in self.entries(self.batches()[0])}, {MAIN, CHILD, OTHER})
+        self.assertEqual(self.totals(self.rolled('--all')), self.totals(data))
+        self.assertEqual(self.archive()['entries_already_archived'], 6)  # The next run is not refused either.
+
+    def test_a_record_whose_session_id_is_damaged_is_filed_under_the_session_of_its_file(self):
+        path, transcript, _ = self.seed()
+        self.append(path, dict(record(MAIN, 'req-9', AT[3], 500), sessionId='not-a-session'))
+        self.append(transcript, dict(entry(CHILD, AT[3], 70), sessionId='not-a-session'))
+        data = self.live()
+        self.assertEqual((data['requests_count'], data['input_tokens'], data['scope']['sessions']),
+                         (8, 1680, sorted([MAIN, CHILD, OTHER])))
+        self.archive()
+        self.assertEqual(self.verified()['ok'], True)
+        entries = self.entries(self.batches()[0])
+        self.assertEqual(next(taken['session'] for taken in entries if taken['request'] == 'req-9'), MAIN)
+        late = next(taken for taken in entries if taken['place'] == [str(transcript), 2])
+        self.assertEqual((late['session'], late['parent']), (CHILD, MAIN))
+        self.assertEqual(self.totals(self.rolled('--all')), self.totals(data))
+
+    def test_nothing_reaches_a_batch_that_verify_would_refuse(self):
+        """The whitelist check before a batch is written. No reader of cost_rollup hands over such a hit, so one is
+        planted where the readers hand theirs over."""
+        self.seed()
+        sys.path.insert(0, str(SCRIPTS))
+        self.addCleanup(sys.path.remove, str(SCRIPTS))
+        import cost_archive
+        harvest = cost_archive.harvest
+
+        def with_a_parent_that_is_no_session(root, host, named, everything, links, notes):
+            hits, sources, parents = harvest(root, host, named, everything, links, notes)
+            parents[(host, MAIN)] = 'not-a-session'
+            return hits, sources, parents
+
+        argv = ['cost_archive.py', 'archive', '--archive', str(self.store), '--root', str(self.home), '--host', HOST]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(cost_archive, 'harvest', with_a_parent_that_is_no_session), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cost_archive.main()
+        self.assertEqual(code, 1, out.getvalue() + err.getvalue())
+        self.assertIn('not whitelisted requests, nothing is added', json.loads(out.getvalue())['reason'])
+        self.assertIn('parent is neither a session id nor null', json.loads(out.getvalue())['reason'])
+        self.assertEqual(self.files(), [])
+
+    def test_verify_fails_closed_on_manifest_values_the_writer_never_records(self):
+        self.seed()
+        self.archive()
+        name = self.batches()[0]
+        path = self.store / name.replace('.entries.jsonl', '.manifest.json')
+        written = path.read_text()
+        batch = name.rsplit('/', 1)[1][:-len('.entries.jsonl')]  # What a problem names the batch by.
+
+        def source(manifest, key, value):
+            manifest['sources'][0][key] = value
+
+        def count(manifest, key, value):
+            manifest['counts'][key] = value
+
+        for label, change in (('root', lambda manifest: manifest.update(root=5)),
+                              ('size', lambda manifest: source(manifest, 'size', -1)),
+                              ('sha256', lambda manifest: source(manifest, 'sha256', 'abc')),
+                              ('modified_at', lambda manifest: source(manifest, 'modified_at', 'today')),
+                              ('records', lambda manifest: source(manifest, 'records', 0)),  # Fewer than it gave.
+                              ('other_record_types', lambda manifest: source(manifest, 'other_record_types', {'x': 'many'})),
+                              ('empty_files', lambda manifest: count(manifest, 'empty_files', 'none')),
+                              ('children_without_records', lambda manifest: count(manifest, 'children_without_records', None)),
+                              ('a child without its parent', lambda manifest: count(manifest, 'children_without_records', [[HOST, CHILD]])),
+                              ('a child of another host', lambda manifest: count(manifest, 'children_without_records', [['elsewhere', CHILD, None]])),
+                              ('records_without_request_id', lambda manifest: count(manifest, 'records_without_request_id', 'two')),
+                              ('conflicting_duplicates', lambda manifest: count(manifest, 'conflicting_duplicates', 5))):
+            with self.subTest(label):
+                path.write_text(written)
+                self.rewrite(name, change)
+                report = self.verified(code=1)
+                self.assertTrue(any('manifest of batch ' + batch + ' of host ' + HOST in problem
+                                    for problem in report['problems']), report['problems'])
+                for args in (('archive', '--root', self.home, '--host', HOST), ('rollup', '--all'), ('cleanup',)):
+                    result = self.run_tool(ARCHIVE, *args, '--archive', self.store)
+                    self.assert_unavailable(result, 1, 'does not verify')
+                    self.assertNotIn('Traceback', result.stderr)
+                self.assertEqual(self.batches(), [name])
+
+    def test_verify_reports_a_manifest_that_is_open_to_group_or_others(self):
+        self.seed()
+        self.archive()
+        path = self.store / self.batches()[0].replace('.entries.jsonl', '.manifest.json')
+        path.chmod(0o644)
+        report = self.verified(code=1)
+        self.assertTrue(any('group or others' in problem and path.name in problem for problem in report['problems']),
+                        report['problems'])
+        self.assert_unavailable(self.run_tool(ARCHIVE, 'rollup', '--archive', self.store, '--all'), 1, 'does not verify')
+        path.chmod(0o600)
+        self.assertEqual(self.verified()['ok'], True)
+
 
 if __name__ == '__main__':
     unittest.main()

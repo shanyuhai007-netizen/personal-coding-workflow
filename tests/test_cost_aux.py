@@ -122,6 +122,43 @@ class AuxiliaryTests(unittest.TestCase):
                           rolled['input_tokens']), (1, [[HOST, MAIN, 'req-0']], 1110))
         self.assertEqual(self.manifest(self.batches()[0])['duplicates'], [[HOST, MAIN, 'req-0', [str(log), 0], True]])
 
+    def test_a_request_a_record_file_lacks_the_usage_of_is_not_left_to_the_log_alone(self):
+        path = self.seed()[0]
+        lines = path.read_text().splitlines()
+        first = json.loads(lines[0])
+        del first['response']['usage']
+        path.write_text('\n'.join([json.dumps(first), *lines[1:]]) + '\n')
+        # The same request as the file holds it, with the usage the file lacks.
+        self.daily('zcode-2026-12-17.jsonl', completion(MAIN, 'req-0', AT[0], 1000, source='main_turn'))
+        data = self.live()
+        self.assertEqual(data['input_tokens'], 2010)  # The complete record, the log's, stands for the request.
+        self.assertEqual([item['scope'] for item in data['by_query_source']],
+                         [{'query_source': 'main_turn'}, {'query_source': 'subagent'}])  # The child's transcript.
+        seen = data['observations']
+        self.assertEqual({name: value for name, value in seen['auxiliary'].items() if name != 'basis'},
+                         {'requests_count': 0, 'by_source': {}, 'usage_complete': 0, 'usage_complete_ratio': None,
+                          'records_also_recorded': 1, 'unattributed_records': 0})
+        self.assertEqual((seen['duplicate_records_dropped'], seen['conflicting_duplicates'], seen['conflicting_requests']),
+                         (1, 1, [[HOST, MAIN, 'req-0']]))
+        self.assertFalse([item for item in data['by_query_source'] if item['scope'] == {'query_source': 'project_memory_extract'}])
+        self.archive()
+        # The record passed over is the file's, the one whose usage was not summed.
+        self.assertEqual(self.manifest(self.batches()[0])['duplicates'], [[HOST, MAIN, 'req-0', [str(path), 0], True]])
+        seen = lambda report: {name: value for name, value in report['observations']['auxiliary'].items()
+                               if name not in ('basis', 'unattributed_records')}
+        for rolled in (self.rolled('--all'), self.rolled('--all', '--root', self.home, '--host', HOST)):
+            self.assertEqual((seen(rolled), rolled['input_tokens'], rolled['observations']['conflicting_requests']),
+                             (seen(data), 2010, [[HOST, MAIN, 'req-0']]))
+
+    def test_a_log_named_without_a_date_counts_as_a_log(self):
+        # Every file read under cli/log is a daily log, whatever its name: what is read and what is counted agree.
+        self.seed()
+        self.daily('zcode-main.jsonl', completion(MAIN, 'aux-1', AT[1], 700))
+        data = self.live()
+        self.assertEqual((data['requests_count'], data['observations']['auxiliary']['requests_count']), (7, 1))
+        self.archive()
+        self.assertEqual(self.rolled('--all')['observations']['auxiliary']['requests_count'], 1)
+
     def test_two_batches_that_saw_the_same_duplicate_count_it_once(self):
         _, transcript, _ = self.seed()
         self.append(transcript, dict(entry(MAIN, AT[0], 77), requestId='req-0'))  # The same request, other usage.

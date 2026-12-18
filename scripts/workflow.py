@@ -1134,6 +1134,18 @@ def whole(value):
     return type(value) is int and value >= 0
 
 
+def cost_moment(value):
+    """POSIX time of an ISO-8601 moment, taken as UTC where it has no zone, read as cost_rollup.moment reads it;
+    None for anything else."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
 def verify_stage_cost(cost):
     """The usage of the requests up to one stage boundary as docs/COST.md defines it, or exactly unavailable.
     A missing or unknown number is never filled in with 0: an unreadable part is unavailable, a lower bound says so."""
@@ -1142,14 +1154,16 @@ def verify_stage_cost(cost):
     where = 'Cost cumulative'
     if not isinstance(cost, dict) or cost.get('schema') != STAGE_COST_SCHEMA:
         raise ValueError(where + ' needs schema ' + STAGE_COST_SCHEMA)
-    if any(not isinstance(cost.get(key), str) or not cost[key].strip() for key in ('basis', 'stage')):
-        raise ValueError(where + ' needs a non-empty basis and the stage it was read for')
+    if any(not isinstance(cost.get(key), str) or not cost[key].strip() for key in ('basis', 'stage', 'session')):
+        raise ValueError(where + ' needs a non-empty basis, the stage it was read for and the session it was read of')
     window = cost.get('window')
+    start, until = (cost_moment(window.get(key)) if isinstance(window, dict) else None for key in ('from', 'until'))
     if (not isinstance(window, dict) or window.get('basis') not in ('explicit', 'ledger')
-            or any(window.get(key) is not None and (not isinstance(window[key], str) or not window[key].strip())
-                   for key in ('from', 'until')) or window.get('until') is None):
+            or (window.get('from') is not None and start is None) or until is None):
         raise ValueError(where + ' window needs basis "explicit" or "ledger", until as an ISO-8601 moment and from as '
                                    'one or null for the beginning of time')
+    if start is not None and start > until:
+        raise ValueError(where + ' window opens after it closes: from is later than until')
 
     def part(key):
         box = cost.get(key)

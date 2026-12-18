@@ -1,4 +1,5 @@
 """Contract tests through the installed public CLI, with synthetic repositories."""
+import datetime
 import hashlib
 import json
 import os
@@ -7,9 +8,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/evidence.py'
+ROLLUP = SCRIPT.parent / 'cost_rollup.py'
+COST_SESSION = 'sess_11111111-1111-4111-8111-000000000001'  # A main session id in the host's format.
 # Cost files are read-only and not hash-bound, so every completion can share one reading.
 COST = {'basis': 'synthetic fixture measurement',
         'last_request': {'tokens': 200, 'basis': 'synthetic last request'}}
@@ -985,6 +989,67 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('last_request', result.stderr)
         self.assertIn('"basis": "unavailable"', result.stderr)
+        self.assertEqual(self.state(), before)
+
+    def cost_records(self, *tokens):
+        """Main-session model-io records, completed as they are written, under a host root of their own."""
+        root = self.root / 'host'
+        path = root / 'cli' / 'rollout' / ('model-io-' + COST_SESSION + '.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+        order = len(path.read_text().splitlines()) if path.is_file() else 0
+        with open(path, 'a', encoding='utf-8') as out:
+            for offset, count in enumerate(tokens):
+                out.write(json.dumps({
+                    'attempt': 1, 'completedAt': stamp, 'model': {'modelId': 'big', 'providerId': 'plan'},
+                    'querySource': 'main_turn', 'requestId': 'req-%d' % (order + offset), 'sessionId': COST_SESSION,
+                    'response': {'finishReason': 'stop', 'usage': {'inputTokens': count, 'outputTokens': 0, 'totalTokens': count,
+                                                                   'cacheReadTokens': 0, 'cacheWriteTokens': 0}},
+                    'type': 'model_io'}) + '\n')
+        return root
+
+    def cost_rollup(self, root, *args):
+        """What cost_rollup.py prints with this task record as the ledger of the one main session."""
+        mapping = self.root / 'cost-map.json'
+        mapping.write_text(json.dumps({'sessions': {COST_SESSION: {'ledger': str(self.record)}}}))
+        result = subprocess.run([sys.executable, str(ROLLUP), '--root', str(root), '--session', COST_SESSION,
+                                 '--map', str(mapping), *args], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_stage_complete_cost_records_the_boundary_the_rollup_then_reads(self):
+        # cost_rollup.py --stage-cost reads the requests up to now and stage-complete keeps that reading: the next
+        # rollup opens the stage window on the reading's boundary, whatever the time the completion was recorded at.
+        self.assertEqual(self.plan().returncode, 0)
+        root = self.cost_records(1000, 2000)
+        cost = self.root / 'stage-cost.json'
+        cost.write_text(json.dumps(self.cost_rollup(root, '--stage-cost', 'preflight')))
+        receipt = self.make_receipt('preflight')
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt, '--cost', cost)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [entry] = self.state()['stages'][0]['costs']
+        boundary = entry['cumulative']['window']['until']
+        # The completion goes on the ledger an hour late: work done in that hour is after the boundary all the same.
+        task = self.state()
+        task['stages'][0]['costs'][0]['at'] = time.time() + 3600
+        self.record.write_text(json.dumps(task))
+        root = self.cost_records(3000)
+        whole = self.cost_rollup(root)
+        self.assertEqual({item['scope']['stage']: item['requests_count'] for item in whole['by_stage']},
+                         {'preflight': 2, 'unknown': 1})
+        following = self.cost_rollup(root, '--stage-cost', 'implement')
+        self.assertEqual(following['cumulative']['window']['from'], boundary)
+        self.assertEqual(following['cumulative']['total']['requests_count'], 1)
+
+    def test_stage_complete_cost_rejects_a_cumulative_read_for_another_stage(self):
+        self.assertEqual(self.plan().returncode, 0)
+        cost = self.root / 'stage-cost.json'
+        cost.write_text(json.dumps(self.cost_rollup(self.cost_records(1000), '--stage-cost', 'implement')))
+        receipt = self.make_receipt('preflight')
+        before = self.state()
+        result = self.cli('stage-complete', self.record, '--stage', 'preflight', '--receipt', receipt, '--cost', cost)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cost cumulative was read for stage implement; this completion is preflight', result.stderr)
         self.assertEqual(self.state(), before)
 
     def test_stage_complete_cost_without_last_request_is_rejected(self):

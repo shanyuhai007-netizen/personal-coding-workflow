@@ -151,11 +151,15 @@ def harvest(root, host, named, everything, links, notes):
 
 
 def entry_of(hit, parent):
-    """The archived form of one hit: the whitelist and nothing else. None for a hit whose text is too long to be a
-    name or a reason (LIMIT characters): that is content, and the archive counts it and leaves it where it is."""
+    """The archived form of one hit: the whitelist and nothing else. None for a hit that cannot be an entry: one
+    whose text is too long to be a name or a reason (LIMIT characters), which is content, or one whose session is not
+    a session id; the archive counts it and leaves it where it is."""
     if any(isinstance(hit[name], str) and len(hit[name]) > LIMIT for name in TEXT):
         return None
-    return dict({name: hit[name] for name in ENTRY_KEYS - {'parent'}}, parent=parent)
+    if not isinstance(hit['session'], str) or not cost_rollup.SESSION_ID.fullmatch(hit['session']):
+        return None
+    # place as a list, the form the file holds: a hit carries a tuple.
+    return dict({name: hit[name] for name in ENTRY_KEYS - {'parent', 'place'}}, place=list(hit['place']), parent=parent)
 
 
 def key_of(entry):
@@ -181,7 +185,7 @@ def shape_problem(entry, host):
             return '%s is missing' % name
     if not cost_rollup.SESSION_ID.fullmatch(entry['session']):
         return 'session is not a session id'
-    if entry['parent'] is not None and not isinstance(entry['parent'], str):
+    if entry['parent'] is not None and (not isinstance(entry['parent'], str) or not cost_rollup.SESSION_ID.fullmatch(entry['parent'])):
         return 'parent is neither a session id nor null'
     if entry['when'] is not None and type(entry['when']) not in (int, float):
         return 'when is not a moment'
@@ -247,12 +251,37 @@ def manifest_problem(manifest, host, name):
         return where + ' has no counts object with the count keys'
     if not isinstance(manifest['duplicates'], list):
         return where + ' has no list of the records its run dropped as duplicates'
+    if not isinstance(manifest['root'], str) or not manifest['root']:
+        return where + ' has no root its records were read from'
     for item in manifest['duplicates']:
         if (not isinstance(item, list) or len(item) != 5 or item[0] != host or not isinstance(item[1], str)
                 or len(item[1]) > LIMIT or (item[2] is not None and (not isinstance(item[2], str) or len(item[2]) > LIMIT))
                 or not isinstance(item[3], list) or len(item[3]) != 2 or not isinstance(item[3][0], str)
                 or not counted(item[3][1]) or type(item[4]) is not bool):
             return where + ' has a duplicate that is not a host, a session, a request, a place and a flag'
+    for source in sources:
+        # What scan returns of one file; a request it holds is either taken, archived already, passed over or dropped
+        # as a duplicate, so the three account for at most the records.
+        if (not isinstance(source['path'], str) or not source['path']
+                or any(not counted(source[name]) for name in ('size', 'records', 'bad_lines', 'entries_added',
+                                                                'entries_already_archived', 'records_not_taken'))
+                or source['records'] < source['entries_added'] + source['entries_already_archived'] + source['records_not_taken']
+                or not isinstance(source['sha256'], str) or not HEX.fullmatch(source['sha256'])
+                or cost_rollup.moment(source['modified_at']) is None
+                or not isinstance(source['other_record_types'], dict)
+                or any(not isinstance(kind, str) or not counted(number) for kind, number in source['other_record_types'].items())):
+            return where + ' has a source that is not a path, a size, a sha256, a moment, the counts of its records and named counts'
+    if (any(not counted(counts[name]) for name in ('records_without_request_id', 'duplicate_records_dropped', 'conflicting_duplicates'))
+            or counts['conflicting_duplicates'] > counts['duplicate_records_dropped']
+            or not isinstance(counts['empty_files'], list)
+            or any(not isinstance(path, str) or not path for path in counts['empty_files'])
+            or not isinstance(counts['children_without_records'], list)
+            or any(not (isinstance(item, list) and len(item) == 3 and item[0] == host
+                        and cost_rollup.SESSION_ID.fullmatch(item[1])
+                        and (item[2] is None or cost_rollup.SESSION_ID.fullmatch(item[2])))
+                   for item in counts['children_without_records'])):
+        return where + (' has counts that are not numbers from 0 up, a list of empty files and a list of the host, '
+                        'a child session and its parent')
     return None
 
 
@@ -303,6 +332,9 @@ def inspect_host(folder, records, problems):
             problems.append('unexpected file in %s: %s' % (batches, path.name))
     found = []
     for name, path in manifests.items():
+        wrong = mode_problem(path)  # The manifest names the files and the digest: as private as the entries.
+        if wrong:
+            problems.append(wrong)
         try:
             manifest = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, ValueError) as exc:
@@ -473,13 +505,18 @@ def take_requests(args):
         if not requests:
             raise Problem('no request records under %s' % root, 1)
         added, again, conflicts = [], 0, []
-        added_by, again_by, untaken = Counter(), Counter(), Counter()
+        added_by, again_by, untaken, unusable = Counter(), Counter(), Counter(), []
         for hit in requests:
             entry = entry_of(hit, parents.get((host, hit['session'])))
             where = hit['place'][0]
             if entry is None:
                 untaken[where] += 1
-            elif key_of(entry) not in existing:
+                continue
+            wrong = shape_problem(entry, host)
+            if wrong:  # Not reachable through a hit of cost_rollup: kept so that no batch can fail verify by design.
+                unusable.append('%s/%s/%s %s' % (entry['host'], entry['session'], entry['request'] or 'line %d' % entry['place'][1], wrong))
+                continue
+            if key_of(entry) not in existing:
                 added.append(entry)
                 added_by[where] += 1
             elif all(existing[key_of(entry)][name] == entry[name] for name in FACTS):
@@ -492,6 +529,9 @@ def take_requests(args):
                               for item in conflicts[:5])
             raise Problem('%d request(s) are archived already with other values, nothing is added: %s'
                           % (len(conflicts), named), 3)
+        if unusable:
+            raise Problem('%d request(s) are not whitelisted requests, nothing is added: %s'
+                          % (len(unusable), '; '.join(unusable[:5])), 1)
         for source in sources:
             source.update(entries_added=added_by[source['path']], entries_already_archived=again_by[source['path']],
                           records_not_taken=untaken[source['path']])

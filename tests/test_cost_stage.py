@@ -52,7 +52,7 @@ class StageCostTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()  # Reached through a link on macOS: the tools resolve --root.
         self.task = self.root / 'task.json'
         self.task.write_text(json.dumps({'stages': []}))
         self.records = []
@@ -250,9 +250,22 @@ class StageCostTests(unittest.TestCase):
             cost['coverage'].update(requests_total=0, usage_complete=0, stage_mapped=0, stage_unmapped=0,
                                     usage_complete_ratio=0, stage_coverage_ratio=0)
 
+        def no_moment(cost):
+            cost['window']['until'] = 'yesterday'
+
+        def closed_before_it_opens(cost):
+            cost['window'].update(**{'from': '2027-01-01T00:00:00Z'})
+
         for refused, change in (('total must count', counted_twice), ('lower_bound must be true', child_left_out),
                                 ('never 0', zeros_for_unknown),
-                                ('needs schema', lambda cost: cost.update(schema='personal-coding/cost-stage/2'))):
+                                ('needs schema', lambda cost: cost.update(schema='personal-coding/cost-stage/2')),
+                                ('window needs', no_moment),
+                                ('window needs', lambda cost: cost['window'].pop('until')),
+                                ('window needs', lambda cost: cost['window'].update(**{'from': 5})),
+                                ('window needs', lambda cost: cost.pop('window')),
+                                ('opens after it closes', closed_before_it_opens),
+                                ('and the session it was read of', lambda cost: cost.pop('session')),
+                                ('and the session it was read of', lambda cost: cost.update(session=' '))):
             with self.subTest(refused):
                 cost = json.loads(json.dumps(reading))
                 change(cost['cumulative'])
@@ -261,6 +274,33 @@ class StageCostTests(unittest.TestCase):
                     workflow.declared_cost(path)
         path.write_text(json.dumps(reading))
         self.assertEqual(workflow.declared_cost(path), reading)
+
+    def test_a_ledger_stage_cost_without_a_readable_window_is_refused_not_passed_over(self):
+        self.add(record('r-1', None, usage(1000, 40)), record('r-2', None, usage(1000, 40)))
+        first = self.selected('--stage-cost', 'preflight')
+        self.add(record('r-3', None, usage(2000, 60)))
+        for broken in (lambda cost: cost['cumulative']['window'].update(until='yesterday'),
+                       lambda cost: cost['cumulative'].pop('window'),
+                       lambda cost: cost.update(cumulative={'basis': 'fixture', 'window': {'until': None}}),
+                       lambda cost: cost.update(cumulative=['read'])):
+            with self.subTest(cumulative=broken):
+                self.task.write_text(json.dumps({'stages': []}))
+                cost = json.loads(json.dumps(first))
+                broken(cost)
+                self.complete('preflight', cost, at=time.time() + 3600)
+                result = self.tool('--root', self.root, '--session', MAIN, '--map', self.map_path)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                # Passed over, the completion an hour late would put all three requests in the stage.
+                self.assertIn('without a readable window until', json.loads(result.stdout)['reason'])
+                self.assertIn('preflight of ledger ' + str(self.task), json.loads(result.stdout)['reason'])
+
+    def test_a_completion_whose_stage_cost_could_not_be_read_ends_its_stage_at_the_completion_time(self):
+        self.add(record('r-1', None, usage(1000, 40)), record('r-2', None, usage(1000, 40)))
+        self.add(record('r-3', None, usage(2000, 60)))
+        # Nothing was read: no boundary is claimed, so the time of the completion is the only one there is.
+        self.complete('preflight', {'basis': 'fixture', 'cumulative': {'basis': 'unavailable'}}, at=time.time() + 3600)
+        self.assertEqual(self.stages_of(self.selected()), {'preflight': 3})
 
 
 if __name__ == '__main__':
