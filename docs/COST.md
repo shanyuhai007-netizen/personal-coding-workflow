@@ -44,6 +44,36 @@ python3 scripts/cost_rollup.py --root ~/.zcode --session sess_<uuid> --map /evid
 
 合计键指 `requests_count`、五个用量字段、`unknown_fields`、`unmapped_requests`。JSON 不含生成时间，同一输入重复运行的输出逐字节相同。
 
+## 用量留存归档
+
+[归档命令](#归档命令)把上面口径的逐请求读数留在自己的目录里，宿主删除记录文件之后仍能按同一口径复算。它只读 `--root` 下的宿主记录，只写字段白名单里的内容；这是应用层的另行留存，不改宿主配置，也不改宿主删除记录的行为。
+
+- **目录与权限**：归档在 `~/.local/state/personal-coding/cost-archive/<宿主标签>/batches/`（`--archive` 可改），目录 0700、文件 0600。已经存在而权限偏宽的目录在下一次 `archive` 时收回 0700；`verify` 对仍偏宽的目录或文件报问题。
+- **字段白名单**（`personal-coding/cost-archive-fields/1`）：每条归档项只有 `host`、`session`、`parent`、`request`、`when`、`model`、`query`、`attempt`、`finish`、`failed`、`usage`（五个用量字段）、`place`（记录文件的路径和行号）和 `record_sha256`（该记录行的 sha256）。提示词、响应、工具调用、错误文本和请求头一律不写。五个文本字段（`session`、`request`、`model`、`query`、`finish`）里有一个超过 200 字符的记录当作内容处理，不归档，只计入 manifest 的 `records_not_taken`。
+- **manifest**：每个批次两个文件，`<批次>.entries.jsonl` 是条目，`<批次>.manifest.json` 认领它们；批次名是写入时刻加条目文件 sha256 的前 12 位。manifest 记 `entries_sha256`、`entries_count`、`created_at`、`retention_days`、`host`、`root`，每个来源文件的路径、大小、sha256、修改时刻和取到的记录数（`sources`），以及当次看到的坏行、其他记录类型、无请求标识、重复与冲突的计数（`counts`）。条目先落盘，manifest 最后写：中途崩溃只会留下没有 manifest 认领的条目文件，`verify` 会报出来。
+- **保留期**：每批至少 30 天，默认 30；`--retention-days` 低于 30 退出 2，manifest 里的保留期低于 30 按坏档处理。
+- **幂等与冲突**：请求键同上。再次 `archive` 只追加归档里没有的请求，已有的计入 `entries_already_archived`，没有新请求就不写批次。同一请求键在归档里已有、而 `when`、`model`、`query`、`attempt`、`finish`、`failed`、`usage` 里任何一项不同时，整次运行退出 3，不写任何批次，先归档的值保留。
+- **坏档**：`verify` 逐批核对 manifest 的形状、条目文件的 sha256 和条数、每条的字段白名单、文件权限、缺件（有条目没有 manifest，或有 manifest 没有条目也没有清理记录）、多余文件和清理日志，任何一项不符即退出 1。`archive`、`cleanup`、`rollup` 在归档不通过 `verify` 时拒绝执行，不会跳过坏的批次继续算。
+- **清理**：`cleanup` 只删超过保留期的批次的条目文件，manifest 和 `cleanup.jsonl` 保留。每删一批先向 `cleanup.jsonl` 追加一条记录（宿主、批次、条目 sha256、条数、批次创建时刻、保留期），删了条目的批次在 `verify` 里是 `cleaned`，复算时不再计入。
+- **回滚**：清理之前留一份归档目录的副本。把副本里的 `<批次>.entries.jsonl` 放回原位，`verify` 见 sha256 与 manifest 一致就重新认作 `present`，`rollup` 随即把它算回来，清理日志不用改。要撤销一次归档，把该批次的条目文件和 manifest 一起移走（只移条目会报缺件），来源文件还在时之后的 `archive` 会把这些请求重新归档。
+
+### 归档命令
+
+```sh
+python3 scripts/cost_archive.py archive --host devbox
+python3 scripts/cost_archive.py archive --root ~/.zcode --host devbox --retention-days 60
+python3 scripts/cost_archive.py verify
+python3 scripts/cost_archive.py cleanup --dry-run
+python3 scripts/cost_archive.py cleanup --host devbox
+python3 scripts/cost_archive.py rollup --all
+python3 scripts/cost_archive.py rollup --all --root ~/.zcode --host devbox
+python3 scripts/cost_archive.py rollup --session sess_<uuid> --map /evidence/stages.json
+```
+
+`archive` 读 `--root`（默认 `~/.zcode`），`--host` 是必填的宿主标签（字母、数字、点、下划线、连字符），它的批次放在这个标签之下，标签也是请求键的一部分。`cleanup --dry-run` 只列出会删的批次，`cleanup --host` 只处理一个宿主。`rollup` 的 `--session`（可重复）与 `--all` 必须且只能给一个，含义同聚合命令；带 `--root` 时只能给一个根，并且必须用 `--host` 说明它的归档写在哪个标签下，归档与活记录按请求键合并，两处都有的请求只计一次。
+
+每次运行在 stdout 打印一个 JSON 对象：成功退出 0，选择有误退出 2，冲突退出 3，读不到、没有记录或归档不通过 `verify` 退出 1。读不到时打印 `{"basis": "unavailable", "reason": …}` 并把原因写到 stderr；`verify` 例外，它总是打印自己的报告（`ok`、`problems`、每个批次的 `state`），结果由退出码表示。`rollup` 打印[JSON](#json)一节的全部键，另加一节 `archive`：`root`、`hosts`、`batches`、`entries`、`sources_archived`、`sources_still_live`、`sources_rotated`、`records_not_taken`，其中关于来源文件的两个键在没有 `--root` 时为 `null`。归档里的 `duplicate_records_dropped` 和 `conflicting_duplicates` 是各批 manifest 所记之和，两个批次都见过的重复会计两次；坏行数和其他记录类型不进 `observations`，在 manifest 的 `counts` 里。归档脚本与聚合命令一样不在 `scripts/install.py` 的分发白名单里，只在源仓库可用。
+
 ## 限制
 
 - 记录布局未经 ZCode 公开文档确认，按 3.8.1 实测；宿主改字段名时表现为 `unknown_fields` 变多或 `other_record_types` 出现新类型，而不是报错。
