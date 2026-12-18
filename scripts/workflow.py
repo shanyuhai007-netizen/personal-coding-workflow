@@ -1119,15 +1119,132 @@ def verify_reading(metric, key):
                          'or exactly {"basis": "unavailable"}')
 
 
+STAGE_COST_SCHEMA = 'personal-coding/cost-stage/1'
+UNAVAILABLE = {'basis': 'unavailable'}
+USAGE_FIELDS = ('input_tokens', 'output_tokens', 'total_tokens', 'cache_read_tokens', 'cache_write_tokens')
+# Counts of one part of a stage cost: the requests counted up to the stage boundary, their tokens, and what their
+# records show of failure, abort, retry and missing usage. Units and keys are those of the cost rollup (docs/COST.md).
+STAGE_COUNTS = ('requests_count', *USAGE_FIELDS, 'failed_requests', 'aborted_requests', 'retried_requests',
+                'requests_without_usage')
+STAGE_COVERAGE_COUNTS = ('requests_total', 'usage_complete', 'stage_mapped', 'stage_unmapped')
+
+
+def whole(value):
+    """A count: an integer that is not negative; True and 1.0 are not counts."""
+    return type(value) is int and value >= 0
+
+
+def cost_moment(value):
+    """POSIX time of an ISO-8601 moment, taken as UTC where it has no zone, read as cost_rollup.moment reads it;
+    None for anything else."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def verify_stage_cost(cost):
+    """The usage of the requests up to one stage boundary as docs/COST.md defines it, or exactly unavailable.
+    A missing or unknown number is never filled in with 0: an unreadable part is unavailable, a lower bound says so."""
+    if cost == UNAVAILABLE:
+        return
+    where = 'Cost cumulative'
+    if not isinstance(cost, dict) or cost.get('schema') != STAGE_COST_SCHEMA:
+        raise ValueError(where + ' needs schema ' + STAGE_COST_SCHEMA)
+    if any(not isinstance(cost.get(key), str) or not cost[key].strip() for key in ('basis', 'stage', 'session')):
+        raise ValueError(where + ' needs a non-empty basis, the stage it was read for and the session it was read of')
+    window = cost.get('window')
+    start, until = (cost_moment(window.get(key)) if isinstance(window, dict) else None for key in ('from', 'until'))
+    if (not isinstance(window, dict) or window.get('basis') not in ('explicit', 'ledger')
+            or (window.get('from') is not None and start is None) or until is None):
+        raise ValueError(where + ' window needs basis "explicit" or "ledger", until as an ISO-8601 moment and from as '
+                                   'one or null for the beginning of time')
+    if start is not None and start > until:
+        raise ValueError(where + ' window opens after it closes: from is later than until')
+
+    def part(key):
+        box = cost.get(key)
+        if box == UNAVAILABLE:
+            return None
+        if not isinstance(box, dict) or any(not whole(box.get(name)) for name in STAGE_COUNTS):
+            raise ValueError(where + ' ' + key + ' needs the request and token counts of docs/COST.md as '
+                                       'non-negative integers, or exactly {"basis": "unavailable"}')
+        fields = box.get('unknown_fields')
+        if (not isinstance(fields, list) or any(field not in USAGE_FIELDS for field in fields)
+                or fields != sorted(set(fields))):
+            raise ValueError(where + ' ' + key + ' unknown_fields must list distinct usage fields in sorted order')
+        if (box['requests_without_usage'] > box['requests_count']
+                or (box['requests_without_usage'] and len(fields) != len(USAGE_FIELDS))):
+            raise ValueError(where + ' ' + key + ' counts a request without usage among more requests than it has, '
+                                       'or without listing every usage field as unknown')
+        return box
+
+    main, child, total = (part(key) for key in ('main_total', 'child_total', 'total'))
+    if (main is None or child is None) != (total is None):
+        raise ValueError(where + ' total is unavailable exactly when main_total or child_total is')
+    if total is not None:
+        # The parent's total counts each request of the main session and of its children once, never twice.
+        counted = {name: main[name] + child[name] for name in STAGE_COUNTS}
+        counted['unknown_fields'] = sorted(set(main['unknown_fields']) | set(child['unknown_fields']))
+        if any(total.get(name) != value for name, value in counted.items()):
+            raise ValueError(where + ' total must count each request of main_total and child_total exactly once')
+    coverage = cost.get('coverage')
+    coverage = coverage if isinstance(coverage, dict) else {}
+    children = coverage.get('children_without_records')
+    if (not isinstance(children, list) or any(not isinstance(item, str) or not item.strip() for item in children)
+            or children != sorted(set(children))):
+        raise ValueError(where + ' coverage.children_without_records must list distinct session ids in sorted order')
+    counts = [coverage.get(name) for name in STAGE_COVERAGE_COUNTS]
+    ratios = [coverage.get(name) for name in ('usage_complete_ratio', 'stage_coverage_ratio')]
+    if total is None:
+        if any(value is not None for value in counts + ratios):
+            raise ValueError(where + ' coverage counts and ratios are null while total is unavailable, never 0')
+        unmapped = False
+    else:
+        if any(not whole(value) for value in counts):
+            raise ValueError(where + ' coverage counts must be non-negative integers')
+        requests, complete, mapped, missed = counts
+        # A request of another stage is neither mapped here nor unmapped, so the two counts need not add up to the
+        # whole; they never exceed it.
+        if (mapped != total['requests_count'] or mapped + missed > requests or complete > requests
+                or (total['unknown_fields'] or total['requests_without_usage']) and complete == requests
+                or complete > requests - total['requests_without_usage']):
+            raise ValueError(where + ' coverage must count the requests of total, with those in no window unmapped '
+                                       'and those lacking a field not usage-complete')
+        if ratios != [complete / requests if requests else None, mapped / requests if requests else None]:
+            raise ValueError(where + ' coverage ratios must be their counts over requests_total, null when it is 0')
+        unmapped = bool(missed)
+    unknown, compactions, lower = cost.get('unknown'), cost.get('compactions'), cost.get('lower_bound')
+    if (not isinstance(unknown, list) or unknown != sorted(set(unknown))
+            or any(not isinstance(item, str) or not item.strip() for item in unknown)):
+        raise ValueError(where + ' unknown must list what is unknown as distinct strings in sorted order')
+    if compactions is not None and not whole(compactions):
+        raise ValueError(where + ' compactions must be a count of compactions or null when unknown, never 0 by default')
+    if ('compactions' in unknown) != (compactions is None):
+        raise ValueError(where + ' names compactions in unknown exactly while compactions is null')
+    if total is not None and counts[3] and 'unmapped_requests' not in unknown:
+        raise ValueError(where + ' names unmapped requests in unknown while coverage counts them')
+    if type(lower) is not bool or lower != (total is None or child is None or unmapped or bool(children)
+                                            or (total is not None and bool(total['unknown_fields']))):
+        raise ValueError(where + ' lower_bound must be true exactly while a part is unavailable, a usage field is '
+                                   'unknown, a request is unmapped or a child left no records')
+
+
 def declared_cost(path):
-    unread = ('Stage completion needs --cost carrying last_request, the context size of the latest request; '
+    unread = ('Stage completion needs --cost carrying cumulative, the usage of the requests up to the stage boundary, '
+              'or last_request, the context size of the latest request; '
               'pass {"basis": "unavailable"} when it cannot be read')
     if not path:
         raise ValueError(unread)
     cost = read(path)
     if not isinstance(cost, dict) or not str(cost.get('basis', '')).strip():
         raise ValueError('Cost declaration needs a non-empty basis describing its measurement source')
-    if 'last_request' not in cost:
+    if 'cumulative' in cost:
+        verify_stage_cost(cost['cumulative'])
+    if 'last_request' not in cost and 'cumulative' not in cost:
         raise ValueError(unread)
     for key in ('tokens', 'duration_ms'):
         if key in cost and (type(cost[key]) not in (int, float) or cost[key] < 0):
@@ -1135,14 +1252,15 @@ def declared_cost(path):
     for key in ('last_request', 'main_total', 'child_total'):
         if key in cost:
             verify_reading(cost[key], key)
-    keys = ('tokens', 'duration_ms', 'basis', 'note', 'last_request', 'main_total', 'child_total')
+    keys = ('tokens', 'duration_ms', 'basis', 'note', 'last_request', 'main_total', 'child_total', 'cumulative')
     return {key: cost[key] for key in keys if key in cost}
 
 
 def child_peak_cost(paths):
-    """Highest last_request reading across child-context cost files, shaped like one reading."""
-    readings = [declared_cost(path)['last_request'] for path in paths]
-    readable = [r for r in readings if 'tokens' in r]
+    """Highest last_request reading across child-context cost files, shaped like one reading; a file of the
+    stage-cost shape without a last_request contributes no reading."""
+    readings = [declared_cost(path).get('last_request') for path in paths]
+    readable = [r for r in readings if r and 'tokens' in r]
     if not readable:
         return {'basis': 'unavailable'}
     peak = max(readable, key=lambda reading: reading['tokens'])
@@ -1488,6 +1606,10 @@ def operate(args):
             save(path, task)
             raise ValueError(capped)
         cost = declared_cost(args.cost)
+        declared = cost.get('cumulative')
+        if declared not in (None, UNAVAILABLE) and declared['stage'] != stage['id']:
+            raise ValueError('Cost cumulative was read for stage ' + declared['stage'] + '; this completion is '
+                             + stage['id'])
         peak = child_peak_cost(args.child_cost) if args.child_cost else None
         deps = [s for s in task['stages'] if s['id'] in stage['depends_on']]
         if any(s['status'] != 'passed' for s in deps):
@@ -2646,9 +2768,11 @@ def add_parsers(sub):
                                 'identifier; the completion then records it')
             p.add_argument('--receipt', action='append', required=True,
                            help='Receipt file to bind; repeat once per obligation receipt of the stage')
-            p.add_argument('--cost', help='Required cost JSON: {basis, last_request, main_total?, child_total?, tokens?, '
-                                          'duration_ms?}; a reading is {"tokens": n, "basis": "..."} '
-                                          'or {"basis": "unavailable"}')
+            p.add_argument('--cost', help='Required cost JSON: {basis, cumulative?, last_request?, main_total?, '
+                                          'child_total?, tokens?, duration_ms?}; cumulative is the usage of the requests '
+                                          'up to the stage boundary (docs/COST.md) or {"basis": "unavailable"}; '
+                                          'last_request is a context snapshot, {"tokens": n, "basis": "..."} or '
+                                          '{"basis": "unavailable"}; at least one of the two')
             p.add_argument('--child-cost', action='append',
                            help='Repeatable cost JSON, one file per child context; the ledger records '
                                 'the highest last_request reading as child_peak, unavailable when none read')
