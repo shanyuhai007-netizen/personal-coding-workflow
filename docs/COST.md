@@ -1,6 +1,6 @@
 # 成本聚合口径
 
-[成本聚合命令](#命令)把 ZCode 逐请求记录汇总成一份稳定 JSON，本文件是这份 JSON 的唯一契约。它回答的是「这张票实际用了多少 token」；[上下文读数](ZCODE.md#上下文读数)的 `last_request` 只是最近一次请求的上下文快照，不求和、不跨阶段累加，不能当账单。工具只读，不写宿主记录，不改 `scripts/evidence.py`、`scripts/workflow.py`；`stage-complete --cost` 接入本 JSON 由后续变更完成。
+[成本聚合命令](#命令)把 ZCode 逐请求记录汇总成一份稳定 JSON，本文件是这份 JSON 的唯一契约。它回答的是「这张票实际用了多少 token」；[上下文读数](ZCODE.md#上下文读数)的 `last_request` 只是最近一次请求的上下文快照，不求和、不跨阶段累加，不能当账单。工具只读，不写宿主记录，不改 `scripts/evidence.py`、`scripts/workflow.py`；`stage-complete --cost` 通过 [`--stage-cost` 的累计读数](#阶段成本)接入本 JSON。
 
 ## 口径
 
@@ -10,7 +10,7 @@
 - **缺数据不填零**：请求缺少某个用量字段时，该字段仍给出已知请求之和，并在该分组的 `unknown_fields` 列出，此时这个和是已知下界。`coverage.usage_complete_ratio` 是五个字段齐全的请求占比。没有任何记录的子会话列入 `coverage.children_without_records`，不显示成 0：`--all` 和选中父会话时都会把 `cli/agents/*/agent_*/` 下没有请求记录的子会话列进来；这个列表按会话 id 跨宿主合并，同名子会话在多个宿主上只列一次。
 - **辅助请求**：宿主以自己名义发的请求（2026-12-17 在 devbox 见到 `project_memory_extract`、`session_title`）只记在每日日志 `cli/log/zcode-<日期>.jsonl` 的 `model.sdk.generate.completed` 事件里，一般不进 model-io 文件。两种选择都读根下的每日日志，事件按同一请求键并入去重：`--all` 取全部，`--session` 只取所选会话及其子会话的；记录文件里也有的请求只计一次，这些日志记录计入 `observations.auxiliary.records_also_recorded`。`observations.auxiliary` 给出这部分请求的数量、按 `querySource` 的分布和用量齐全占比，缺用量的请求照上条处理；事件里的响应正文不读。事件不带 `sessionId` 时无法归属，只在读到时计入 `auxiliary.unattributed_records`，不进合计也不归档；不带 `--root` 的归档 `rollup` 里它是 `null`，表示未知。
 - **父子不重加**：主会话条目的 `with_children` 是父自身加全部子请求，每个请求只出现一次；子会话在 `children` 中单列，`requests_count` 等于父自身。子会话的父取自 `cli/agents/<父会话>/agent_<id>/` 目录，目录给不出时取映射文件的 `parent`；映射的 `parent` 只对子会话（`sess_subagent_agent_<uuid>`）生效，直接用 `--session` 选中子会话或用 `--all` 时同样生效。
-- **阶段归属**：请求落在哪个窗口就归哪个阶段；不在任何窗口的请求标 `unknown`，计入 `unmapped_requests`，`coverage.stage_coverage_ratio` 是已归属占比。窗口取自映射文件：显式 `stages` 优先，其后是台账每个阶段第一次完成时刻（`stages[].costs[0].at`），窗口左闭右开。台账不记会话标识，会话与台账的对应只能由映射文件给出，且默认两者同主机时钟。台账窗口的第一个从负无穷开始：最早那次阶段完成之前的全部请求（包括这张票开始之前的）都归到它；两个阶段完成时刻相同则按台账里的先后排列，后一个窗口为空、分不到请求；显式窗口彼此重叠时归先列出的那个。窗口只作用于映射里给出它的那个会话，不继承给它的子会话，子会话的请求要归属阶段须在映射里单独给出。按完成时刻开的窗只在 `stage-complete` 紧跟实际工作时才可信：完成时刻是事后补记时窗口会短到几秒甚至为空，请求被归到别的阶段（实测出现过 0.4 秒的 implement 窗口）；拿得到真实起止时刻时优先用显式 `stages`。
+- **阶段归属**：请求落在哪个窗口就归哪个阶段；不在任何窗口的请求标 `unknown`，计入 `unmapped_requests`，`coverage.stage_coverage_ratio` 是已归属占比。窗口取自映射文件：显式 `stages` 优先，其后是台账每个阶段第一次完成的时刻（`stages[].costs[0].cumulative.window.until`，没有累计读数时是 `costs[0].at`），窗口左闭右开。台账不记会话标识，会话与台账的对应只能由映射文件给出，且默认两者同主机时钟。台账窗口的第一个从负无穷开始：最早那次阶段完成之前的全部请求（包括这张票开始之前的）都归到它；两个阶段完成时刻相同则按台账里的先后排列，后一个窗口为空、分不到请求；显式窗口彼此重叠时归先列出的那个。窗口只作用于映射里给出它的那个会话，不继承给它的子会话，子会话的请求要归属阶段须在映射里单独给出。按完成时刻开的窗只在 `stage-complete` 紧跟实际工作时才可信：完成时刻是事后补记时窗口会短到几秒甚至为空，请求被归到别的阶段（实测出现过 0.4 秒的 implement 窗口）；拿得到真实起止时刻时优先用显式 `stages`；拿不到时用[阶段成本](#阶段成本)读数，它的 `window.until` 是阶段工作结束、读数取出的时刻，`stage-complete` 事后补记也不移动它。
 - **可观察才计数**：失败（`finishReason` 为 `error`，或记录、响应、transcript 负载里带非空的 `error`；`error` 为 `null` 或空不算）、中止（`finishReason` 为 abort/cancel 类）、重试（`attempt` 大于 1）按记录计数；没有留下记录的尝试不可见。transcript 条目的结束原因取 `payload.stopReason`；它不记 `attempt` 和模型，所以其中的重试不可见，这些请求在 `by_model` 里是 `unknown`。压缩与空转在 model-io 记录里没有标记，`observations.compactions`、`observations.idle` 为 `null`，表示未知而非 0。
 
 ## 命令
@@ -24,6 +24,28 @@ python3 scripts/cost_rollup.py --root ~/.zcode --session sess_<uuid> --map /evid
 `--root` 可重复，每个根是一个宿主，默认 `~/.zcode`；`--host` 给单个根指定宿主标签，不能为空，默认用根路径。被 `--session` 点名的会话必须在每个根下都有记录，任何一个根缺失即退出 1，原因里带该根的路径。同一路径给出两次时，带 `requestId` 的记录和没有标识的记录都按重复去重，合计不变；同一目录以两种写法给出则算两个宿主，全部请求各计一次。`--session` 可重复，主会话会带上它的子会话；`--all` 取根下所有有记录的会话和所有子会话目录，二者必须且只能给一个。两种选择都读根下的每日日志，其中的辅助请求按[口径](#口径)并入。每次运行在 stdout 打印一个 JSON 对象：成功退出 0；读不到时打印 `{"basis": "unavailable", "reason": …}` 并把原因写到 stderr，选择或映射有误退出 2，记录缺失、为空或不可读退出 1。
 
 映射文件是 `{"sessions": {<会话>: {"ledger": "<task.json 路径>", "parent": "<父会话>", "stages": [{"stage": …, "from": …, "until": …}]}}}`，三个键都可省略，也可为 `null`；`from`、`until` 为 ISO-8601 时刻。整个文件在读入时检查形状：条目必须是对象，`parent`、`ledger` 必须是字符串，`stages` 必须是对象数组。任何一条不符即退出 2，原因里带会话、文件和出错的部分，没被选中的会话和没有记录的会话也算在内。同一会话出现在多个映射文件里时以后一个为准。
+
+### 阶段成本
+
+```sh
+python3 scripts/cost_rollup.py --root ~/.zcode --session sess_<uuid> --map /evidence/stages.json --stage-cost implement
+```
+
+`--stage-cost <阶段>` 代替聚合，打印 `stage-complete --cost` 所需的文件 `{"basis": …, "cumulative": …}`：按上面的阶段归属把请求归到该阶段后求和，一个请求只计一次。必须且只能用一个 `--session` 点名一个主会话，子会话或 `--all` 退出 2。台账里还没有任何阶段完成时，这个阶段从负无穷开到读数时刻；显式 `stages` 里有它时窗口照映射；映射到同一台账文件的会话共用这个窗口，其余子会话的请求不归属。会话没有该阶段的窗口时退出 2、打印 `{"basis": "unavailable", "reason": …}`，不打印 0。
+
+`cumulative`（`personal-coding/cost-stage/1`）：
+
+| 键 | 含义 |
+|---|---|
+| `schema`、`basis`、`stage`、`session` | 读数为哪个阶段、哪个主会话而取 |
+| `window` | `from`（负无穷时 `null`）、`until`（ISO-8601）、`basis`（`explicit` 或 `ledger`）；台账以后以它划定该阶段的边界 |
+| `main_total`、`child_total`、`total` | 主会话自己的请求、子会话的请求、两者之和；各带合计键（`unmapped_requests` 除外）和 `failed_requests`、`aborted_requests`、`retried_requests`、`requests_without_usage` |
+| `coverage` | 所选全部请求的 `requests_total`、`usage_complete`、`usage_complete_ratio`；归到该阶段的 `stage_mapped`、不在任何窗口的 `stage_unmapped`、`stage_coverage_ratio`；`children_without_records`。别的阶段的请求既不算已归属也不算未归属 |
+| `unknown`、`lower_bound`、`compactions` | 未知项、读数是否只是下界、压缩次数（记录里没有标记，恒为 `null`） |
+
+`lower_bound` 为真恰好是：有请求缺用量字段（`unknown` 含 `usage`）、有请求不在任何窗口（`unmapped_requests`）、或有子会话没有留下记录（`children_without_records`）；`compactions` 恒在 `unknown` 里。没有任何读数被填成 0。台账只接收 `schema` 为 `personal-coding/cost-stage/1` 且自洽的读数（`total` 等于 `main_total` 加 `child_total`、覆盖率与计数一致、`lower_bound` 与未知项一致，读不到的部分写 `{"basis": "unavailable"}` 且不配计数），或整个 `cumulative` 为 `{"basis": "unavailable"}`；`stage-complete` 另要求 `cumulative.stage` 等于正在完成的阶段，不符即拒绝这次完成。
+
+`--cost` 文件是 `{basis, cumulative?, last_request?, main_total?, child_total?, tokens?, duration_ms?}`，`cumulative` 与 `last_request` 至少给一个。`last_request` 是[上下文读数](ZCODE.md#上下文读数)的快照，只说明最近一次请求的上下文大小，不与累计读数相加，也不从中扣除；只带它的旧文件照旧接收，`child_peak` 仍取各子上下文 `last_request` 的最高值。
 
 ## JSON
 

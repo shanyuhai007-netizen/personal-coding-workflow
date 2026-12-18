@@ -12,11 +12,13 @@ import json
 from pathlib import Path
 import re
 import sys
+import time
 
 sys.dont_write_bytecode = True  # Before the import: the cache file would be written while importing.
 import zcode_reading as reading
 
 SCHEMA = 'personal-coding/cost-rollup/1'
+STAGE_SCHEMA = 'personal-coding/cost-stage/1'
 UNKNOWN = 'unknown'
 SUBAGENT_QUERY = 'subagent'
 # Field of the rollup: field of the host's usage object.
@@ -44,6 +46,12 @@ AUXILIARY_BASIS = ('The requests that only the daily logs under cli/log record, 
 INPUT_BASIS = ('input_tokens is the host inputTokens, which already includes cached input: cache_read_tokens and '
                'cache_write_tokens are reported as parts of it and are never added to it. output_tokens is counted '
                'on its own. total_tokens is the host totalTokens as recorded, not recomputed.')
+STAGE_BASIS = ('Sum of the recorded usage of every request whose completion falls in the stage window of the session '
+               'it belongs to, one request per (host, session, request id): main_total is the named session\'s own '
+               'requests, child_total those of its children in a window of their own, and total counts each of them '
+               'once. A request outside every window is unmapped, counted in coverage.stage_unmapped and named in '
+               'unknown; nothing is estimated or filled with 0. last_request, when the file carries it, is a context '
+               'snapshot and is neither added to nor taken from these sums.')
 
 
 class Problem(Exception):
@@ -224,33 +232,53 @@ def mapped_parent(session, links):
     return (entry['parent'] or None) if entry and session.startswith(reading.SUBAGENT) else None
 
 
-def windows(entry, session):
+def windows(entry, session, allow_empty=False):
     """Stage windows of one session's mapping entry as (from, until, stage), start included and end excluded;
-    the explicit windows come first, then one window per stage completion of the ledger. The first ledger window
-    opens at the beginning of time and stages that completed at one moment keep the order of the ledger."""
+    the explicit windows come first, then one window per stage completion of the ledger. A completed stage ends
+    where its first stage cost recorded its window, which is when that stage's work ended; without one it ends at
+    its completion time, which is late whenever stage-complete ran late. The first ledger window opens at the
+    beginning of time and stages that completed at one moment keep the order of the ledger. A ledger without any
+    completion is refused unless allow_empty, the reading of a first stage."""
     found = []
     for stage in entry['stages']:
         start, end = moment(stage.get('from')), moment(stage.get('until'))
         if start is None or end is None or start > end or not reading.text(stage.get('stage')):
             raise Problem('stage window of session %s needs from, until and stage' % session, 2)
         found.append((start, end, stage['stage']))
-    ledger = entry.get('ledger')
-    if not ledger:
-        return found
+    if entry.get('ledger'):
+        completed = ledger_windows(entry['ledger'])
+        if not completed and not allow_empty:
+            raise Problem('ledger %s has no stage completion' % entry['ledger'], 2)
+        found.extend(completed)
+    return found
+
+
+def with_pending(found, pending, until):
+    """found with the stage being completed as one more window, from its latest boundary to the moment its reading
+    is taken, unless one of them already carries its name."""
+    if pending is not None and all(name != pending for _, _, name in found):
+        found = found + [(max((end for _, end, _ in found), default=float('-inf')), until, pending)]
+    return found
+
+
+def ledger_windows(ledger):
+    """One window per stage completion of a task record, earliest completion first."""
     try:
         task = json.loads(Path(ledger).read_text(encoding='utf-8'))
-        firsts = [(stage.get('id'), stage['costs'][0].get('at')) for stage in task['stages']
+        firsts = [(stage.get('id'), stage['costs'][0]) for stage in task['stages']
                   if isinstance(stage, dict) and stage.get('costs') and isinstance(stage['costs'][0], dict)]
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         raise Problem('stage completions of ledger %s cannot be read: %s' % (ledger, exc), 2) from exc
     completions = []
-    for name, at in firsts:
+    for name, first in firsts:
+        recorded = first.get('cumulative')
+        window = recorded.get('window') if isinstance(recorded, dict) else None
+        until = moment(window.get('until')) if isinstance(window, dict) else None
+        at = until if until is not None else first.get('at')
         if type(at) not in (int, float):
             raise Problem('stage %s of ledger %s has no numeric completion time: %r' % (name, ledger, at), 2)
         completions.append((float(at), reading.text(name) or UNKNOWN))
-    if not completions:
-        raise Problem('ledger %s has no stage completion' % ledger, 2)
-    start = float('-inf')
+    found, start = [], float('-inf')
     for end, name in sorted(completions, key=lambda completion: completion[0]):
         found.append((start, end, name))
         start = end
@@ -375,6 +403,60 @@ def groups(requests, field, key):
     for request in requests:
         found.setdefault(request[field], []).append(request)
     return [dict(bucket(own), scope={key: value}) for value, own in sorted(found.items())]
+
+
+def stage_bucket(requests):
+    """Counts of the requests attributed to a stage: the rollup's sums over them and what their records show of
+    failure, abort, retry and missing usage."""
+    return {**{name: value for name, value in bucket(requests).items() if name != 'unmapped_requests'},
+            'failed_requests': sum(request['failed'] for request in requests),
+            'aborted_requests': sum(request['finish'] in ABORTED for request in requests),
+            'retried_requests': sum(request['attempt'] is not None and request['attempt'] > 1 for request in requests),
+            'requests_without_usage': sum(all(value is None for value in request['usage'].values()) for request in requests)}
+
+
+def stamp(when):
+    return datetime.datetime.fromtimestamp(when, datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def stage_cost(requests, notes, session, stage, session_windows, explicit):
+    """The --cost file of stage-complete for one stage, or None where the session has no window for it. The stage
+    being completed ends when this reading is taken; that moment is its boundary in the ledger, so a completion
+    recorded later does not move it. The window of the named session is not inherited by its children: a child's
+    requests are attributed only through a window of its own in the mapping."""
+    window = next(((start, end) for start, end, name in session_windows if name == stage), None)
+    if window is None:
+        return None
+    start, end = window
+    own = [request for request in requests if request['stage'] == stage]
+    total, total_requests = stage_bucket(own), len(requests)
+    complete = sum(all(value is not None for value in request['usage'].values()) for request in requests)
+    children = sorted({child for _, child in notes['children_without_records']})
+    # A request of another stage is neither mapped here nor unmapped: the rollup's unmapped count is what makes
+    # the stage a lower bound.
+    unmapped = sum(request['stage'] == UNKNOWN for request in requests)
+    unknown = ['compactions'] + ['usage'] * bool(total['unknown_fields']) + ['unmapped_requests'] * bool(unmapped) \
+        + ['children_without_records'] * bool(children)
+    cumulative = {
+        'schema': STAGE_SCHEMA, 'basis': STAGE_BASIS, 'stage': stage, 'session': session,
+        'window': {'from': None if start == float('-inf') else stamp(start), 'until': stamp(end),
+                   'basis': 'explicit' if explicit else 'ledger'},
+        'main_total': stage_bucket([request for request in own if not request['session'].startswith(reading.SUBAGENT)]),
+        'child_total': stage_bucket([request for request in own if request['session'].startswith(reading.SUBAGENT)]),
+        'total': total,
+        'coverage': {'requests_total': total_requests, 'usage_complete': complete,
+                     'usage_complete_ratio': complete / total_requests if total_requests else None,
+                     'stage_mapped': len(own), 'stage_unmapped': unmapped,
+                     'stage_coverage_ratio': len(own) / total_requests if total_requests else None,
+                     'children_without_records': children},
+        'lower_bound': bool(total['unknown_fields']) or bool(unmapped) or bool(children),
+        'unknown': sorted(unknown),
+        'compactions': None,
+    }
+    print(json.dumps({'basis': 'scripts/cost_rollup.py --stage-cost over the host records of session ' + session
+                      + '; cumulative is the stage cost of docs/COST.md', 'cumulative': cumulative},
+                     sort_keys=True, ensure_ascii=False))
+    return 0
 
 
 def observe(requests, notes):
@@ -510,6 +592,10 @@ def main():
     parser.add_argument('--host',
                         help='Host label of the single --root in the request key and the scope (default: the root path)')
     parser.add_argument('--map', action='append', help='JSON file that links sessions to stages (docs/COST.md); repeatable')
+    parser.add_argument('--stage-cost', metavar='STAGE',
+                        help='Print, instead of the rollup, the --cost file of stage-complete for stage STAGE: the '
+                             'cumulative usage of the requests up to the stage boundary (docs/COST.md). Name exactly '
+                             'one main session with --session')
     args = parser.parse_args()
     roots = [Path(value).expanduser() for value in (args.root or [str(Path.home() / '.zcode')])]
     named, everything = args.session or [], args.all
@@ -520,21 +606,40 @@ def main():
         return unavailable('Not a session id with --session: %s (pass sess_<uuid> or sess_subagent_agent_<uuid>)'
                            % ', '.join(odd), 2)
     if args.host is not None and not args.host.strip():
-        return unavailable('--host labels the root in the request key and must not be empty', 2)
+        return unavailable('--host labels the root in the request key and the scope and must not be empty', 2)
     if args.host and len(roots) != 1:
         return unavailable('--host labels exactly one --root; %d given' % len(roots), 2)
+    main = None
+    if args.stage_cost and (everything or len(named) != 1 or named[0].startswith(reading.SUBAGENT)):
+        return unavailable('--stage-cost reads one main session: name it alone with --session', 2)
+    elif args.stage_cost:
+        main = named[0]
     try:
         links = links_of(args.map or [])
         hits, parent_of, paths, notes = collect(roots, [args.host or str(root) for root in roots], named, everything, links)
         requests = unique(hits, notes)
         linked = {request['session'] for request in requests} & set(links)
-        stage_windows = {session: windows(links[session], session) for session in sorted(linked)}
+        stage_windows = {session: windows(links[session], session, main is not None) for session in sorted(linked)}
+        if main is not None and not any(name == args.stage_cost for _, _, name in stage_windows.get(main, [])):
+            # The stage being completed opens at the latest boundary of the main session and of a session mapped to
+            # its ledger, and closes now: the boundary recorded is the moment the requests were read at.
+            ledger, until = links.get(main, {}).get('ledger'), time.time()
+            for session in sorted(linked):
+                if session == main or ledger and links[session].get('ledger') == ledger:
+                    stage_windows[session] = with_pending(stage_windows[session], args.stage_cost, until)
     except Problem as exc:
         return unavailable(str(exc), exc.code)
     except OSError as exc:
         return unavailable('cannot read %s: %s' % (exc.filename, exc.strerror), 1)
     for request in requests:
         request['stage'] = stage_of(request['when'], stage_windows.get(request['session'], []))
+    if args.stage_cost:
+        explicit = any(stage.get('stage') == args.stage_cost for stage in links.get(main, {}).get('stages', []))
+        found = stage_cost(requests, notes, main, args.stage_cost, stage_windows.get(main, []), explicit)
+        if found is None:
+            return unavailable('session %s has no window for stage %s: map its stages or complete it after an earlier '
+                               'stage' % (main, args.stage_cost), 2)
+        return found
     return rollup(requests, parent_of, paths, notes)
 
 
