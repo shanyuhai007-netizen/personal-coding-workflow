@@ -318,16 +318,29 @@ class WorkflowInstallTests(unittest.TestCase):
     # 0.8.0 is the first release to ship. An upgrade starts from exactly this layout and marker.
     RELEASED_072_FILES = tuple(name for name in installer.FILES if not name.startswith('scripts/cost_'))
 
-    def install_released_072(self):
-        # Installed with the whitelist 0.7.2 shipped, i.e. without the two cost tools.
+    # 0.7.2 shipped two layouts. Its first one, of 26 files, predates AGENTS.md and the documents
+    # PR #15 added under docs/ (26 -> 35 managed files); installs of that release still hold it.
+    RELEASED_072_FIRST_FILES = (
+        'VERSION', 'SKILL.md', 'WORKFLOW.md', 'GLOSSARY.md', 'ADAPTERS.md', 'README.md',
+        'PROJECT.template.md', 'TASK.template.md', 'RELEASE.template.md', 'ROUTING.md',
+        'scripts/evidence.py', 'scripts/workflow.py', 'scripts/acceptance.py', 'scripts/workflow_rules.json',
+        'scripts/zcode_hook.py', 'scripts/zcode_reading.py', 'docs/EXECUTION.md', 'docs/ZCODE.md',
+        'docs/TOOLS.md', 'docs/COMPONENTS.md', 'docs/BENCHMARK.md', 'docs/COMPATIBILITY.md',
+        'docs/VISUAL.md', 'docs/CONTEXT.md', 'LICENSE', 'CHANGELOG.md',
+    )
+
+    def install_released_072(self, files=None, destination=None):
+        # Installed with a whitelist 0.7.2 shipped, at `destination`: the 35-file one unless given.
+        files = self.RELEASED_072_FILES if files is None else files
+        destination = self.dest if destination is None else destination
         source = self.root / "released-0.7.2"
         source.mkdir()
-        for name in self.RELEASED_072_FILES:
+        for name in files:
             (source / name).parent.mkdir(parents=True, exist_ok=True)
             (source / name).write_text("0.7.2\n" if name == "VERSION" else "original\n")
-        with patch.object(installer, 'FILES', self.RELEASED_072_FILES):
-            installer.install(source, self.dest)
-        return json.loads((self.dest / installer.MARKER).read_text())
+        with patch.object(installer, 'FILES', files):
+            installer.install(source, destination)
+        return json.loads((destination / installer.MARKER).read_text())
 
     def listing(self, directory):
         return sorted(str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file())
@@ -364,6 +377,39 @@ class WorkflowInstallTests(unittest.TestCase):
             self.assertEqual(installer.digest((backup / name).read_bytes()), expected)
         self.assertEqual([p.name for p in installer.backups_root(self.dest).iterdir()], ['0.7.2'])
         self.assertEqual(self.strays(), [])
+
+    def test_upgrade_from_072_26_file_layout_keeps_the_old_copy_as_backup(self):
+        # The install command run from the 0.8.0 checkout against the HOME holding the first 0.7.2
+        # layout: its marker lists 26 files the 0.8.0 list still carries, so the copy upgrades.
+        added = sorted(set(self.RELEASED_072_FILES) - set(self.RELEASED_072_FIRST_FILES))
+        self.assertEqual((len(self.RELEASED_072_FIRST_FILES), len(added)), (26, 9))
+        home = self.root / 'home'
+        installed = home / '.zcode/skills/personal-coding'
+        old_marker = self.install_released_072(self.RELEASED_072_FIRST_FILES, installed)
+        self.assertEqual((old_marker['version'], len(old_marker['files'])), ('0.7.2', 26))
+        self.assertEqual(self.listing(installed), sorted([*self.RELEASED_072_FIRST_FILES, installer.MARKER]))
+        env = dict(os.environ, HOME=str(home))
+        result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode'],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('INSTALLED 0.8.0', result.stdout)
+        marker = json.loads((installed / installer.MARKER).read_text())
+        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.0', 37))
+        self.assertEqual(sorted(marker['files']), sorted(installer.FILES))
+        self.assertEqual(sorted(set(marker['files']) - set(old_marker['files'])),
+                         sorted([*added, 'scripts/cost_rollup.py', 'scripts/cost_archive.py']))
+        self.assertEqual(self.listing(installed), sorted([*installer.FILES, installer.MARKER]))
+        result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode', '--check'],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('CURRENT', result.stdout)
+        backup = installer.backups_root(installed) / '0.7.2'
+        self.assertEqual(json.loads((backup / installer.MARKER).read_text()), old_marker)
+        self.assertEqual(self.listing(backup), sorted([*self.RELEASED_072_FIRST_FILES, installer.MARKER]))
+        for name, expected in old_marker['files'].items():
+            self.assertEqual(installer.digest((backup / name).read_bytes()), expected)
+        self.assertEqual([p.name for p in installer.backups_root(installed).iterdir()], ['0.7.2'])
+        self.assertEqual([p.name for p in installed.parent.iterdir()], ['personal-coding'])
 
     def test_installed_cost_tools_run_from_an_upgraded_copy(self):
         self.install_released_072()
