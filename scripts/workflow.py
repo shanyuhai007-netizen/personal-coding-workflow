@@ -381,7 +381,10 @@ def released(task):
 
 
 def stage_by_id(task, name):
-    return next(s for s in task['stages'] if s['id'] == name)
+    stage = next((s for s in task['stages'] if s['id'] == name), None)
+    if stage is None:
+        raise ValueError('Unknown stage: ' + str(name))
+    return stage
 
 
 def declared_obligations(stage):
@@ -547,6 +550,11 @@ class BlockingFindingsError(ValueError):
 
 class DuplicateReviewRound(ValueError):
     """The same delivery tree and reviewer already consumed a review round."""
+
+
+class DeclarationMismatch(ValueError):
+    """A completion argument that contradicts what it is checked against; the call is refused and, like a
+    replayed round, consumes no attempt."""
 
 
 V2_SEVERITIES = {'P0', 'P1', 'P2', 'P3', 'blocking', 'suggestion'}
@@ -1542,7 +1550,28 @@ def closeout_record(task, args=None):
     return record
 
 
+def adaptation_mismatch(task, stage, receipt_paths, declared):
+    """The refusal for a declared adaptation the bound receipts contradict, read from the receipts alone;
+    None when nothing is declared, the receipts agree, or one fails verification, which the completion
+    then reports in its own order."""
+    if not declared:
+        return None
+    try:
+        receipts = [verify_receipt(task, stage, p) for p in receipt_paths]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    carried = sorted({r['adaptation'] for r in receipts})
+    if carried == [declared]:
+        return None
+    return DeclarationMismatch('Adaptation mismatch: completion declares ' + declared +
+                               ' but receipts carry ' + ', '.join(carried))
+
+
 def operate(args):
+    # An explicitly empty adaptation is neither omitted nor an identifier: refused before the record is read.
+    if getattr(args, 'adaptation', None) is not None and not args.adaptation.strip():
+        raise DeclarationMismatch('--adaptation was given as an empty value; omit it to leave the adaptation '
+                                  'undeclared, or pass the identifier every bound receipt carries')
     with locked(args.record) as path:
         task = load(path)
         refresh(task)
@@ -1586,6 +1615,11 @@ def operate(args):
         stage = stage_by_id(task, args.stage)
         if any(v['stage_id'] == stage['id'] and v['status'] == 'unknown' for v in task.get('operations', {}).values()):
             raise ValueError('Operation outcome unknown; reconcile before retry or completion')
+        # The cross-check reads the receipts only, so it comes before every budget, cap and dependency
+        # decision: none of them may record a state for an argument the receipts already contradict.
+        mismatch = adaptation_mismatch(task, stage, args.receipt, getattr(args, 'adaptation', None))
+        if mismatch is not None:
+            raise mismatch
         if stage['attempts'] >= task['max_attempts']:
             raise ValueError('Stage budget exhausted; preserve evidence and resolve blocker')
         capped = review_cap_reason(stage, review_round_limit())
@@ -1633,9 +1667,6 @@ def operate(args):
             failures = obligation_failures(stage, receipts)
             if failures:
                 raise ValueError('Stage obligation set mismatch: ' + '; '.join(failures))
-            if getattr(args, 'adaptation', '') and {r['adaptation'] for r in receipts} != {args.adaptation}:
-                raise ValueError('Adaptation mismatch: completion declares ' + args.adaptation +
-                                 ' but receipts carry ' + ', '.join(sorted({r['adaptation'] for r in receipts})))
             if is_v2(task) and stage['id'] in REVIEW_AXES:
                 key = review_round_key(receipts[0])
                 if duplicate_review_round(stage, key):
@@ -1648,7 +1679,7 @@ def operate(args):
                 raise ValueError('; '.join(errors))
             stage.pop('recheck_required', None)
             completion = {'at': time.time()}
-            if getattr(args, 'adaptation', ''):
+            if getattr(args, 'adaptation', None):
                 completion['adaptation'] = args.adaptation
             if stage['id'] in REVIEW_AXES:
                 reviewed = receipts[0]
@@ -1673,6 +1704,7 @@ def operate(args):
             # One completion can recover dependencies; cascade revalidation immediately.
             refresh(task)
         except DuplicateReviewRound:
+            # A refused call, not a failed attempt: the record is left as it was, budget included.
             stage['receipts'] = old_receipts
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1839,13 +1871,14 @@ def current_check(task, ref, tree):
 def refile(args):
     """Rebind a file-bound receipt to current hashes after a semantics-neutral change."""
     task = load(args.record)
+    # The stage is named before the receipt is read: an unplanned name is reported like every other command.
+    stage = stage_by_id(task, args.stage)
     source_path = Path(args.receipt).resolve()
     source = read(source_path)
     if (source.get('task_id'), source.get('stage_id')) != (task['task_id'], args.stage):
         raise ValueError('Receipt task/stage identity mismatch')
     if not args.reason.strip():
         raise ValueError('Refile needs an explicit reason for why semantics are unchanged')
-    stage = stage_by_id(task, args.stage)
     if source.get('obligation_id') not in declared_obligations(stage) + ['output']:
         raise ValueError('Unexpected obligation')
     previous = source.get('input_identity')
@@ -2687,7 +2720,9 @@ def add_parsers(sub):
     p.add_argument('--late', action='store_true', help='Backfill an observed applied operation without a begin record')
     p = sub.add_parser('review-input', help='Print the current tree and acceptance identity for an independent reviewer')
     p.add_argument('record', help='Path to the task.json ledger to dispatch from')
-    p.add_argument('--stage', required=True, choices=REVIEW_AXES,
+    # No argparse choices: an unplanned name is reported as Unknown stage by the stage lookup, like
+    # every other --stage command; a planned stage outside the axes is refused by review_input.
+    p.add_argument('--stage', required=True,
                    help='Review axis to dispatch: standards or spec-review')
     p.add_argument('--void-reason',
                    help='Void the dispatched round still awaiting its result, recording this reason, '
@@ -2763,9 +2798,9 @@ def add_parsers(sub):
                            help='Parent commit equal to current HEAD when ci_sha is a CI merge result commit')
         if name == 'stage-complete':
             p.add_argument('--stage', required=True, help='Id of the stage completing now')
-            p.add_argument('--adaptation', default='',
+            p.add_argument('--adaptation', default=None,
                            help='When given, every bound receipt must carry exactly this adaptation '
-                                'identifier; the completion then records it')
+                                'identifier and the completion records it; an empty value is refused')
             p.add_argument('--receipt', action='append', required=True,
                            help='Receipt file to bind; repeat once per obligation receipt of the stage')
             p.add_argument('--cost', help='Required cost JSON: {basis, cumulative?, last_request?, main_total?, '
