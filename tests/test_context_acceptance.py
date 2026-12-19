@@ -134,7 +134,7 @@ class CompactionExecutorDocTests(unittest.TestCase):
         self.assertNotIn('压后仍超线', work)
         context = flat('docs/CONTEXT.md')
         for phrase in ('压缩是兜底手段，只用在思考阶段兜底', '压后仍达线即换新', '无压缩能力时到线后保存再换新（换新等效恢复）',
-                       '既无压缩能力又换新不了', '不把压缩扩到第二用途', '| 压缩回执（仅压缩） |',
+                       '既无压缩能力又换新不了', '不把压缩扩到第二用途（第二用途已由事项 242 裁定废止）', '| 压缩回执（仅压缩） |',
                        '| 压缩后读数（仅压缩） |', '| 约束复核（压缩或换新等效恢复） |', '| 停步（停步核对时） |'):
             with self.subTest(context=phrase):
                 self.assertIn(phrase, context)
@@ -142,22 +142,27 @@ class CompactionExecutorDocTests(unittest.TestCase):
             with self.subTest(context_removed=phrase):
                 self.assertNotIn(phrase, context)
         glossary = flat('GLOSSARY.md')
-        for phrase in ('只在思考阶段兜底', '实测主读数已到线，接近不算', '按票换新时指子上下文', '不是台账回执'):
+        for phrase in ('只在思考阶段兜底', '实测主读数已到线，接近不算', '按票换新时指子上下文', '不是台账回执', '没有第二用途（事项 242 裁定）'):
             with self.subTest(glossary=phrase):
                 self.assertIn(phrase, glossary)
         self.assertNotIn('由新的子上下文接续', glossary)
         adr = flat(ADR)
         for phrase in ('上下文与资源预算一段为唯一权威', '本文只记录决定与理由', '以下是决定的摘要，执行细则以上述唯一权威为准',
-                       '由本文收窄', '以主人事项 242 的最终裁定为准', 'issue #8 的第一项选择', 'issue #8 的第二项选择',
+                       '由本文废止（事项 242 裁定）', '评论 e4004/e4006', 'issue #8 的第一项选择', 'issue #8 的第二项选择',
                        '既无压缩能力又换新不了', '与台账里的「回执」'):
             with self.subTest(adr=phrase):
                 self.assertIn(phrase, adr)
         adr1 = flat(ADR1)
-        for phrase in ('- 压缩只在思考阶段、没有新 agent 可用时兜底。', '后半句由 ADR-0004 收窄',
+        for phrase in ('- 压缩只在思考阶段、没有新 agent 可用时兜底。', '后半句由 ADR-0004 废止（事项 242 裁定，2026-12-19）',
                        '执行细则的唯一权威由 [ADR-0004](0004-main-session-owns-compaction-rotate-as-recovery.md)'
-                       '（2026-12-19）对齐', '本文的决定本身不变', '以主人事项 242 的最终裁定为准'):
+                       '（2026-12-19）对齐', '本文的决定本身不变', '事项 242 裁定'):
             with self.subTest(adr1=phrase):
                 self.assertIn(phrase, adr1)
+        # The ruling is final: no provisional wording is left in either ADR or the acceptance.
+        for phrase in ('最终裁定为准', '若裁定为另一口径', '暂按'):
+            with self.subTest(provisional=phrase):
+                self.assertNotIn(phrase, adr + adr1)
+        self.assertIn('③另记偏离，不把压缩扩到第二用途（事项 242 裁定废止）。', flat('docs/ACCEPTANCE.md'))
         # ADR-0004 names one authority; no other document puts a second one next to it.
         for relative in ('GLOSSARY.md', 'docs/CONTEXT.md', 'docs/EXECUTION.md', 'docs/ZCODE.md', ADR):
             with self.subTest(path=relative):

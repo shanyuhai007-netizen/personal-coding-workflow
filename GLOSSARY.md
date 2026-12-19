@@ -52,7 +52,7 @@ _Avoid_: 撞线
 _Avoid_: 自报成本、估算
 
 **压缩**:
-由宿主执行、把会话上下文换成有损摘要的动作；主会话里的 Agent 发起并复核，只在思考阶段兜底。记为恢复要同时有宿主完成回执、同会话新鲜读数下降且低于线、约束复核齐全；输入下降本身不算。决定见 [ADR-0004](docs/adr/0004-main-session-owns-compaction-rotate-as-recovery.md)。
+由宿主执行、把会话上下文换成有损摘要的动作；主会话里的 Agent 发起并复核，只在思考阶段兜底，没有第二用途（事项 242 裁定）。记为恢复要同时有宿主完成回执、同会话新鲜读数下降且低于线、约束复核齐全；输入下降本身不算。决定见 [ADR-0004](docs/adr/0004-main-session-owns-compaction-rotate-as-recovery.md)。
 _Avoid_: 自摘要、续用
 
 **换新等效恢复**:
