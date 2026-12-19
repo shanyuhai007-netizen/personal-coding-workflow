@@ -6,11 +6,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -47,7 +49,7 @@ def is_ancestor(repo, ancestor, descendant='HEAD'):
 
 TRUSTED_CONFIG_NAME = 'trusted_executables.json'
 # Fields only a v2 run result carries; the v1 reading of a result never looks at them.
-V2_RESULT_FIELDS = ('version', 'steps', 'repo_root', 'trusted_config')
+V2_RESULT_FIELDS = ('version', 'steps', 'repo_root', 'trusted_config', 'stages', 'plan')
 TRUSTED_STEP_GUIDANCE = (
     "rewrite each check step as a direct argv list whose argv[0] is an exact absolute path "
     "listed in trusted_executables.json (no command strings, shell interpretation, pipes, "
@@ -354,26 +356,363 @@ def validate_steps(steps, trusted, label='steps'):
     return validated
 
 
-def load_steps_file(path, trusted):
+def _load_argv_file(path, trusted, key, validate):
     path = Path(path)
-    text = _read_json_text(path, 'steps file')
+    text = _read_json_text(path, '%s file' % key)
     try:
         data = _json_loads_strict(text)
     except (ValueError, TypeError) as exc:
-        raise ValueError(_trusted_message('invalid steps file JSON %s (fail-closed): %s' % (path, exc)))
+        raise ValueError(_trusted_message(
+            'invalid %s file JSON %s (fail-closed): %s' % (key, path, exc)))
     if not isinstance(data, dict):
         raise ValueError(_trusted_message(
-            'steps file %s must be a JSON object with a steps list (fail-closed)' % path))
-    unknown = sorted(set(data) - {'steps'})
+            '%s file %s must be a JSON object with a %s list (fail-closed)' % (key, path, key)))
+    unknown = sorted(set(data) - {key})
     if unknown:
         raise ValueError(_trusted_message(
-            'steps file %s has unknown keys %s (fail-closed)' % (path, ', '.join(unknown))))
-    if 'steps' not in data:
-        raise ValueError(_trusted_message('steps file %s must contain a steps list (fail-closed)' % path))
-    return validate_steps(data['steps'], trusted)
+            '%s file %s has unknown keys %s (fail-closed)' % (key, path, ', '.join(unknown))))
+    if key not in data:
+        raise ValueError(_trusted_message(
+            '%s file %s must contain a %s list (fail-closed)' % (key, path, key)))
+    return validate(data[key], trusted)
 
 
-def verify_check(result_path, repo, tree, head_value=None, require_trusted=False):
+def load_steps_file(path, trusted):
+    return _load_argv_file(path, trusted, 'steps', validate_steps)
+
+
+# Restricted stage plans (issue #12 phase 1). A stage is a direct argv list or one single-level
+# pipeline of argv lists; the runner joins neighbouring segments itself. Shell text, a shell, a
+# launcher or an interpreter option would bring interpretation back and hide segments from the
+# per-segment record, and a whitelisted path does not bypass these rules.
+RESTRICTED_SHELLS = frozenset((
+    'sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'mksh', 'lksh', 'pdksh', 'ksh93', 'yash', 'rbash',
+    'bsh', 'csh', 'tcsh', 'fish', 'elvish', 'xonsh', 'rc'))
+RESTRICTED_LAUNCHERS = frozenset((
+    'env', 'xargs', 'find', 'nice', 'nohup', 'timeout', 'setsid', 'script', 'strace', 'ltrace',
+    'sudo', 'doas', 'su', 'busybox', 'watch', 'parallel', 'time', 'stdbuf', 'flock', 'arch',
+    'setpriv', 'runuser', 'pkexec', 'unshare', 'nsenter', 'make', 'gmake', 'cmake', 'ninja',
+    'npm', 'npx', 'cargo', 'pip', 'pip3'))
+INLINE_PROGRAM_TOOLS = frozenset(('awk', 'gawk', 'mawk', 'nawk', 'sed', 'gsed', 'ex', 'vim', 'nvim'))
+RESTRICTED_INTERPRETERS = ('python', 'perl', 'ruby', 'node', 'php', 'lua', 'tclsh', 'wish', 'expect',
+                           'rscript')
+FD_SCRIPT_PATHS = ('/dev/stdin', '/dev/fd', '/proc/self/fd')
+FD_SCRIPT_PREFIXES = ('/dev/fd/', '/proc/self/fd/')
+DEFAULT_RETAIN_BYTES = 65536
+TERMINATE_GRACE = 2.0
+STAGE_GUIDANCE = (
+    "declare each command as its own direct argv stage, or one single-level pipeline as "
+    "{\"pipe\": [[\"/abs/exe\", \"arg\"], [\"/abs/exe2\"]]} (run --version 2 --stages file); the "
+    "runner joins neighbouring segments itself and never interprets shell text"
+)
+STREAM_SUFFIXES = ('', '_sha256', '_bytes', '_retained_bytes', '_truncated', '_raw_sha256')
+SEGMENT_FIELDS = {'index', 'argv', 'returncode', 'signal', 'pid', 'started_at', 'duration_seconds'} | {
+    stream + suffix for stream in ('stdout', 'stderr') for suffix in STREAM_SUFFIXES}
+SEGMENT_REQUIRED = SEGMENT_FIELDS - {'started_at', 'duration_seconds'}
+PLAN_FIELDS = {'sha256', 'stage_count', 'status', 'failed_stages', 'exit_code'}
+STAGE_FIELDS = {'index', 'status', 'exit_code', 'segments'}
+
+
+def _stage_reject(code, detail):
+    return ValueError(_trusted_message(
+        'stage plan rejected [%s]: %s; rewrite: %s' % (code, detail, STAGE_GUIDANCE)))
+
+
+def _interpreter_names(argv0):
+    """Names of argv[0] itself and of its link target."""
+    names = {os.path.basename(argv0)}
+    try:
+        names.add(os.path.basename(os.path.realpath(argv0)))
+    except (OSError, ValueError):
+        pass
+    return names
+
+
+def _shebang_words(argv0):
+    """Words of the #! line of argv[0], or None for a binary."""
+    try:
+        with open(os.path.realpath(argv0), 'rb') as handle:
+            line = handle.read(1024)
+    except (OSError, ValueError):
+        return None
+    if not line.startswith(b'#!'):
+        return None
+    return line[2:].splitlines()[0].decode('utf-8', 'replace').split()
+
+
+def _validate_segment(argv, trusted, label):
+    """One stage segment: a whitelisted program that neither interprets shell text nor hides segments."""
+    _validate_argv(argv, trusted, label)
+    names = _interpreter_names(argv[0])
+    detail = '%s argv[0] %r' % (label, argv[0])
+    if names & RESTRICTED_SHELLS:
+        raise _stage_reject('stage-shell-interpreter', detail + (
+            ' is a shell interpreter; nested shells, eval/source/exec, heredocs, command/process '
+            'substitution, functions and pipefail resets are outside phase 1'))
+    if names & RESTRICTED_LAUNCHERS:
+        raise _stage_reject('stage-launcher', detail + (
+            ' starts other programs or runs build recipes (env, xargs, find, timeout, make, ...)'))
+    if names & INLINE_PROGRAM_TOOLS:
+        raise _stage_reject('stage-inline-program', detail + (
+            ' takes its program text from an argument (awk, sed, vim, ...)'))
+    shebang = _shebang_words(argv[0])
+    if shebang:
+        head = os.path.basename(shebang[0])
+        if head in RESTRICTED_SHELLS:
+            raise _stage_reject('stage-shell-interpreter', detail + (
+                ' is a script whose #! line starts %s' % shebang[0]))
+        if head in RESTRICTED_LAUNCHERS or head in INLINE_PROGRAM_TOOLS:
+            raise _stage_reject('stage-launcher-shebang', detail + (
+                ' is a script whose #! line starts %s' % shebang[0]))
+        if len(shebang) > 1:
+            raise _stage_reject('stage-shebang-option', detail + (
+                ' is a script whose #! line passes options (%s)' % ' '.join(shebang[1:])))
+    if any(name.startswith(RESTRICTED_INTERPRETERS) for name in names):
+        # Options are refused outright (clusters such as -Ic can carry -c), and so is a script
+        # read from stdin: in a pipeline that would run the upstream output as the script.
+        if len(argv) < 2 or argv[1].startswith('-'):
+            raise _stage_reject('stage-interpreter-option', detail + (
+                ' is an interpreter that takes no options here: write "interpreter /abs/script.py '
+                '[args]"; -c, -m, -e, --eval and every other interpreter option are rejected'))
+        if argv[1] in FD_SCRIPT_PATHS or argv[1].startswith(FD_SCRIPT_PREFIXES):
+            raise _stage_reject('stage-stdin-script', detail + (
+                ' reads its script from stdin or a file descriptor %r' % (argv[1],)))
+    return list(argv)
+
+
+def validate_stages(stages, trusted, label='stages'):
+    """Return the normalized plan: [{'argv': [...]}, {'pipe': [[...], [...]]}, ...]."""
+    if not isinstance(stages, list) or not stages:
+        raise ValueError(_trusted_message(
+            '%s must be a non-empty list of stages (fail-closed)' % label))
+    validated = []
+    for index, stage in enumerate(stages, 1):
+        name = '%s stage %d' % (label, index)
+        if isinstance(stage, str):
+            raise _stage_reject('stage-command-string', (
+                '%s is a command string; shell text with pipes, heredocs, $(...) or `...` '
+                'substitution, function definitions, eval/source/exec and pipefail resets is not '
+                'interpreted' % name))
+        if isinstance(stage, list):
+            validated.append({'argv': _validate_segment(stage, trusted, name)})
+            continue
+        if not isinstance(stage, dict) or set(stage) != {'pipe'}:
+            raise ValueError(_trusted_message(
+                '%s must be an argv list of strings or exactly {"pipe": [argv, ...]}, not %s'
+                % (name, type(stage).__name__)))
+        pipe = stage['pipe']
+        if not isinstance(pipe, list) or len(pipe) < 2:
+            raise ValueError(_trusted_message(
+                '%s pipe must list at least 2 argv segments; one command is a direct argv stage' % name))
+        segments = []
+        for position, segment in enumerate(pipe, 1):
+            if isinstance(segment, str):
+                raise _stage_reject('stage-command-string', (
+                    '%s pipe segment %d is a command string; shell text is not interpreted'
+                    % (name, position)))
+            segments.append(_validate_segment(segment, trusted, '%s pipe segment %d' % (name, position)))
+        validated.append({'pipe': segments})
+    return validated
+
+
+def load_stages_file(path, trusted):
+    return _load_argv_file(path, trusted, 'stages', validate_stages)
+
+
+def plan_digest(plan):
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def stage_exit_code(returncodes):
+    """(exit code, failed segment indexes) of one stage from its statuses in declaration order.
+
+    Every non-zero status fails the stage. The code is the first non-zero status in declaration
+    order, which differs from Bash under pipefail (the rightmost non-zero status): the earliest
+    failing segment names the cause before a downstream segment reacts to the lost input.
+    """
+    failed = [index for index, code in enumerate(returncodes, 1) if code != 0]
+    if not failed:
+        return 0, failed
+    status = returncodes[failed[0] - 1]
+    return (status if status > 0 else 128 - status), failed
+
+
+def _verify_run_item(item, position, trusted, result_path, label, noun, allowed, required,
+                     validate, has_stdout, allow_nonzero=False):
+    """Check one recorded step or segment against the committed trusted config and its log hashes."""
+    prefix = '%s %d' % (label, position)
+    if isinstance(item, str):
+        raise ValueError(_trusted_message(
+            '%s is a command string; command strings are not accepted' % prefix))
+    if not isinstance(item, dict):
+        raise ValueError(_trusted_message('%s must be an object with an argv list' % prefix))
+    if 'command' in item:
+        raise ValueError(_trusted_message(
+            '%s uses a command string; command strings are not accepted' % prefix))
+    unknown = sorted(set(item) - allowed)
+    if unknown:
+        raise ValueError(_trusted_message(
+            '%s has unsupported fields: %s' % (prefix, ', '.join(unknown))))
+    missing = sorted(required - set(item))
+    if missing:
+        raise ValueError(_trusted_message('%s missing fields: %s' % (prefix, ', '.join(missing))))
+    if 'index' in item and (type(item['index']) is not int or item['index'] != position):
+        raise ValueError(_trusted_message('%s index must equal its sequence position' % prefix))
+    argv = item.get('argv')
+    if not isinstance(argv, list) or not argv or any(not isinstance(part, str) for part in argv):
+        raise ValueError(_trusted_message('%s argv must be a non-empty list of strings' % prefix))
+    validate(argv, trusted, prefix)
+    returncode = item.get('returncode')
+    if type(returncode) is not int:
+        raise ValueError(_trusted_message('%s returncode must be an integer' % prefix))
+    if returncode != 0 and not allow_nonzero:
+        raise ValueError('Failed verification %s %d (returncode %d)' % (noun, position, returncode))
+    for stream in ('stdout', 'stderr'):
+        name = item.get(stream)
+        digest = item.get(stream + '_sha256')
+        if stream == 'stdout' and not has_stdout:
+            if name is not None or digest is not None:
+                raise ValueError(_trusted_message(
+                    '%s must not record a stdout file; only the final segment of a stage writes '
+                    'stdout (fail-closed)' % prefix))
+            continue
+        if not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..'):
+            raise ValueError('Result %s file name is invalid for %s %d' % (stream, noun, position))
+        log_path = result_path.parent / name
+        if not log_path.is_file() or not isinstance(digest, str) or sha(log_path) != digest:
+            raise ValueError('Check %s changed for %s %d' % (stream, noun, position))
+    if 'template' in item and (not isinstance(item['template'], str) or not item['template']):
+        raise ValueError(_trusted_message('%s template must be a non-empty string' % prefix))
+
+
+def _verify_stream(item, prefix, stream, result_path):
+    """A recorded stream is complete only when its counts and raw digest match the kept log."""
+    log_path = result_path.parent / item[stream]
+    size, kept, truncated, raw = (
+        item[stream + suffix] for suffix in ('_bytes', '_retained_bytes', '_truncated', '_raw_sha256'))
+    if type(size) is not int or size < 0 or type(kept) is not int \
+            or not isinstance(truncated, bool) or not isinstance(raw, str):
+        raise ValueError(_trusted_message(
+            '%s %s byte counts, truncation flag or raw digest are malformed (fail-closed)'
+            % (prefix, stream)))
+    if truncated:
+        raise ValueError(_trusted_message(
+            '%s %s is truncated (%d of %d raw bytes kept): the complete output cannot be verified, '
+            'so the check does not pass (fail-closed)' % (prefix, stream, kept, size)))
+    if kept != size or size != log_path.stat().st_size or raw != item[stream + '_sha256']:
+        raise ValueError(_trusted_message(
+            '%s %s byte counts or raw digest do not match its complete log (fail-closed)'
+            % (prefix, stream)))
+
+
+def _verify_segment(item, position, argv, trusted, result_path, final, prefix):
+    _verify_run_item(item, position, trusted, result_path, prefix + ' segment', 'segment',
+                     SEGMENT_FIELDS, SEGMENT_REQUIRED, _validate_segment, final, allow_nonzero=True)
+    if item['argv'] != argv:
+        raise ValueError(_trusted_message(
+            '%s segment %d argv differs from its declared stage (edited or reordered segment, '
+            'fail-closed)' % (prefix, position)))
+    if item['signal'] != (-item['returncode'] if item['returncode'] < 0 else None):
+        raise ValueError(_trusted_message(
+            '%s segment %d signal %r does not match its returncode (fail-closed)'
+            % (prefix, position, item['signal'])))
+    if type(item['pid']) is not int or item['pid'] <= 0:
+        raise ValueError(_trusted_message(
+            '%s segment %d pid must be a positive integer' % (prefix, position)))
+    for stream in ('stderr',) + (('stdout',) if final else ()):
+        _verify_stream(item, '%s segment %d' % (prefix, position), stream, result_path)
+
+
+def _verify_stage_result(result, trusted, result_path, stages=None):
+    """Recompute the whole plan from the recorded stages; a stages file, when given, is compared too."""
+    recorded = result.get('stages')
+    if not isinstance(recorded, list) or not recorded:
+        raise ValueError(_trusted_message('v2 stage check result must record a non-empty stages list'))
+    if result.get('steps') != []:
+        raise ValueError(_trusted_message(
+            'v2 stage check result must record an empty steps list; steps and stages cannot be '
+            'mixed (fail-closed)'))
+    if 'abort' in result:
+        raise ValueError(_trusted_message(
+            'v2 stage check result records an aborted run (%r), not a finished one (fail-closed)'
+            % (result['abort'],)))
+    retain = result.get('retain_bytes')
+    if type(retain) is not int or retain <= 0:
+        raise ValueError(_trusted_message(
+            'v2 stage check result retain_bytes must be a positive integer'))
+    plan = []
+    failed_stages = []
+    for position, stage in enumerate(recorded, 1):
+        prefix = 'result stage %d' % position
+        if not isinstance(stage, dict) or not STAGE_FIELDS <= set(stage) \
+                or set(stage) - STAGE_FIELDS - {'argv', 'pipe'} \
+                or ('argv' in stage) == ('pipe' in stage):
+            raise ValueError(_trusted_message(
+                '%s must record exactly index, argv or pipe, status, exit_code and segments' % prefix))
+        if type(stage['index']) is not int or stage['index'] != position:
+            raise ValueError(_trusted_message(
+                '%s index must equal its sequence position (reordered or deleted stage, fail-closed)'
+                % prefix))
+        shape = 'argv' if 'argv' in stage else 'pipe'
+        argvs = [stage[shape]] if shape == 'argv' else stage[shape]
+        if not isinstance(argvs, list) or len(argvs) < 1 or (shape == 'pipe' and len(argvs) < 2):
+            raise ValueError(_trusted_message(
+                '%s pipe must record at least 2 segments (fail-closed)' % prefix))
+        try:
+            argvs = [_validate_segment(argv, trusted, '%s segment %d' % (prefix, index))
+                     for index, argv in enumerate(argvs, 1)]
+        except TypeError as exc:
+            raise ValueError(_trusted_message('%s holds a malformed segment: %s' % (prefix, exc)))
+        plan.append({shape: argvs[0] if shape == 'argv' else argvs})
+        status = stage['status']
+        if failed_stages:
+            # A dependent stage never starts after a failure: it must be recorded as skipped.
+            if status != 'skipped' or stage['exit_code'] is not None or stage['segments'] != []:
+                raise ValueError(_trusted_message(
+                    '%s ran after the failed stage %d or lacks the skipped status (fail-closed)'
+                    % (prefix, failed_stages[0])))
+            continue
+        if status not in ('completed', 'failed'):
+            raise ValueError(_trusted_message(
+                '%s status %r is not a finished stage (missing, aborted or forged status, fail-closed)'
+                % (prefix, status)))
+        segments = stage['segments']
+        if not isinstance(segments, list) or len(segments) != len(argvs):
+            raise ValueError(_trusted_message(
+                '%s must record exactly one segment per declared argv' % prefix))
+        for index, (segment, argv) in enumerate(zip(segments, argvs), 1):
+            _verify_segment(segment, index, argv, trusted, result_path, index == len(argvs), prefix)
+        code, _failed = stage_exit_code([segment['returncode'] for segment in segments])
+        if stage['exit_code'] != code or status != ('completed' if code == 0 else 'failed'):
+            raise ValueError(_trusted_message(
+                '%s status %r / exit_code %r do not match its segment statuses (forged success or '
+                'changed code, fail-closed)' % (prefix, status, stage['exit_code'])))
+        if code:
+            failed_stages.append(position)
+    exit_code = recorded[failed_stages[0] - 1]['exit_code'] if failed_stages else 0
+    recorded_plan = result.get('plan')
+    expected = {'sha256': plan_digest(plan), 'stage_count': len(plan),
+                'status': 'failed' if failed_stages else 'completed',
+                'failed_stages': failed_stages, 'exit_code': exit_code}
+    if not isinstance(recorded_plan, dict) or set(recorded_plan) != PLAN_FIELDS:
+        raise ValueError(_trusted_message(
+            'v2 stage check result must record exactly sha256, stage_count, status, failed_stages '
+            'and exit_code (fail-closed)'))
+    if recorded_plan != expected or result.get('exit_code') != exit_code:
+        raise ValueError(_trusted_message(
+            'v2 stage check result plan %r does not match the recorded stages %r (deleted, '
+            'reordered, forged or partial result, fail-closed)' % (recorded_plan, expected)))
+    if stages is not None and plan != stages:
+        raise ValueError(_trusted_message(
+            'v2 stage check result differs from the given stages file (deleted, reordered or edited '
+            'stage or segment, fail-closed)'))
+    if exit_code:
+        raise ValueError('Failed stage check: stage %d failed with exit code %d'
+                         % (failed_stages[0], exit_code))
+
+
+def verify_check(result_path, repo, tree, head_value=None, require_trusted=False,
+                 stages_file=None):
     """Verify a captured run result against the current tree and optional commit.
 
     A trusted (v2) result without head_value is compared with the repository's current HEAD.
@@ -385,7 +724,8 @@ def verify_check(result_path, repo, tree, head_value=None, require_trusted=False
         if not isinstance(result, dict):
             raise ValueError(_trusted_message('v2 check result must be a JSON object'))
         allowed = {'version', 'cwd', 'head', 'tree_before', 'tree_after', 'exit_code',
-                   'started_at', 'duration_seconds', 'steps', 'repo_root', 'trusted_config'}
+                   'started_at', 'duration_seconds', 'steps', 'stages', 'plan', 'abort',
+                   'retain_bytes', 'repo_root', 'trusted_config'}
         if 'command' in result:
             raise ValueError(_trusted_message(
                 'v2 check result uses a command string; command strings are not accepted'))
@@ -418,55 +758,21 @@ def verify_check(result_path, repo, tree, head_value=None, require_trusted=False
         if type(result.get('exit_code')) is not int:
             raise ValueError(_trusted_message('v2 check result exit_code must be an integer'))
         steps = result.get('steps')
-        if not isinstance(steps, list) or not steps:
-            raise ValueError(_trusted_message(
-                'v2 check result steps must be a non-empty list of argv steps'))
-        allowed_step = {'index', 'argv', 'returncode', 'stdout', 'stderr', 'stdout_sha256',
-                        'stderr_sha256', 'started_at', 'duration_seconds', 'template'}
-        required_step = {'argv', 'returncode', 'stdout', 'stderr', 'stdout_sha256', 'stderr_sha256'}
-        for position, step in enumerate(steps, 1):
-            if isinstance(step, str):
+        if 'stages' in result or 'plan' in result:
+            # The same loader validates a supplied plan file and the run that produced the result.
+            stages = None if stages_file is None else load_stages_file(stages_file, trusted)
+            _verify_stage_result(result, trusted, result_path, stages)
+        else:
+            if not isinstance(steps, list) or not steps:
                 raise ValueError(_trusted_message(
-                    'result step %d is a command string; command strings are not accepted' % position))
-            if not isinstance(step, dict):
-                raise ValueError(_trusted_message(
-                    'result step %d must be an object with an argv list' % position))
-            if 'command' in step:
-                raise ValueError(_trusted_message(
-                    'result step %d uses a command string; command strings are not accepted' % position))
-            unknown_step = sorted(set(step) - allowed_step)
-            if unknown_step:
-                raise ValueError(_trusted_message(
-                    'result step %d has unsupported fields: %s' % (position, ', '.join(unknown_step))))
-            missing_step = sorted(required_step - set(step))
-            if missing_step:
-                raise ValueError(_trusted_message(
-                    'result step %d missing fields: %s' % (position, ', '.join(missing_step))))
-            if 'index' in step and (type(step['index']) is not int or step['index'] != position):
-                raise ValueError(_trusted_message(
-                    'result step %d index must equal its sequence position' % position))
-            argv = step.get('argv')
-            if not isinstance(argv, list) or not argv or any(not isinstance(item, str) for item in argv):
-                raise ValueError(_trusted_message(
-                    'result step %d argv must be a non-empty list of strings' % position))
-            _validate_argv(argv, trusted, 'result step %d' % position)
-            returncode = step.get('returncode')
-            if type(returncode) is not int:
-                raise ValueError(_trusted_message(
-                    'result step %d returncode must be an integer' % position))
-            if returncode != 0:
-                raise ValueError('Failed verification step %d (returncode %d)' % (position, returncode))
-            for stream in ('stdout', 'stderr'):
-                name = step.get(stream)
-                digest = step.get(stream + '_sha256')
-                if not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..'):
-                    raise ValueError('Result %s file name is invalid for step %d' % (stream, position))
-                log_path = result_path.parent / name
-                if not log_path.is_file() or not isinstance(digest, str) or sha(log_path) != digest:
-                    raise ValueError('Check %s changed for step %d' % (stream, position))
-            if 'template' in step and (not isinstance(step['template'], str) or not step['template']):
-                raise ValueError(_trusted_message(
-                    'result step %d template must be a non-empty string' % position))
+                    'v2 check result steps must be a non-empty list of argv steps'))
+            allowed_step = {'index', 'argv', 'returncode', 'stdout', 'stderr', 'stdout_sha256',
+                            'stderr_sha256', 'started_at', 'duration_seconds', 'template'}
+            required_step = {'argv', 'returncode', 'stdout', 'stderr', 'stdout_sha256',
+                             'stderr_sha256'}
+            for position, step in enumerate(steps, 1):
+                _verify_run_item(step, position, trusted, result_path, 'result step', 'step',
+                                 allowed_step, required_step, _validate_argv, True)
     elif isinstance(result, dict) and set(result) & set(V2_RESULT_FIELDS):
         # The v1 reading takes extra fields as an ordinary command record and never looks at the
         # steps, so a result shaped as v2 is verified only through the trusted schema above.
@@ -540,43 +846,315 @@ def snapshot(repo, base, out):
     return 0
 
 
-def _run_trusted_steps(repo, out, plan, provenance):
+class _StageAbort(Exception):
+    """A stage did not run to completion; its started segments were ended and reaped."""
+
+    def __init__(self, reason, code, signum=None):
+        super().__init__(reason)
+        self.code = code
+        self.signum = signum
+
+
+def _abort_on_signal(signum, _frame):
+    raise _StageAbort('cancelled by signal %d' % signum, 128 + signum, signum)
+
+
+def _trap_termination():
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
+            number = getattr(signal, name, None)
+            try:
+                if number is not None:
+                    previous[number] = signal.signal(number, _abort_on_signal)
+            except (OSError, ValueError):
+                pass
+    return previous
+
+
+def _end_group(pgid, grace=TERMINATE_GRACE):
+    """Terminate what is left of a stage process group: TERM, a bounded wait, then KILL."""
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, signum)
+        except (ProcessLookupError, PermissionError):
+            return
+        if signum is signal.SIGTERM and grace:
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.01)
+
+
+def _shutdown(processes):
+    """End every started segment group within the grace period and reap the direct children."""
+    for process in processes:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.monotonic() + TERMINATE_GRACE
+    for process in processes:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    for process in processes:
+        _end_group(process.pid, grace=0.0)
+        process.wait()
+
+
+class _Drain(threading.Thread):
+    """Copy one captured stream to a bounded log while the segment runs.
+
+    Every raw byte is counted and digested; the log keeps the first and the last half of the
+    retention limit with a marker in between, so the stream never blocks and truncation shows.
+    """
+
+    def __init__(self, read_fd, log_path, retain_bytes):
+        super().__init__(daemon=True)
+        self.read_fd, self.log_path, self.retain_bytes = read_fd, log_path, retain_bytes
+        self.total = 0
+        self.kept = 0
+        self.truncated = False
+        self.digest = hashlib.sha256()
+
+    def run(self):
+        head_limit = self.retain_bytes - self.retain_bytes // 2
+        tail_limit = self.retain_bytes // 2
+        head, tail = bytearray(), bytearray()
+        with os.fdopen(self.read_fd, 'rb') as source, open(self.log_path, 'wb') as log:
+            while True:
+                chunk = source.read(65536)
+                if not chunk:
+                    break
+                self.total += len(chunk)
+                self.digest.update(chunk)
+                room = head_limit - len(head)
+                if room > 0:
+                    head += chunk[:room]
+                tail += chunk
+                if len(tail) > tail_limit:
+                    del tail[:-tail_limit]
+            self.kept = min(self.total, self.retain_bytes)
+            self.truncated = self.total > self.retain_bytes
+            log.write(head)
+            if self.truncated:
+                log.write(b'\n[evidence runner kept the first %d and the last %d of %d raw bytes; '
+                          b'the sha256 in result.json covers all raw bytes]\n'
+                          % (len(head), len(tail), self.total))
+                log.write(tail)
+            elif self.total > len(head):
+                log.write(tail[len(tail) - (self.total - len(head)):])
+
+
+def _text_drain(path, text):
+    """The stream record of a segment that never started: its log holds only the start error."""
+    path.write_bytes(text)
+    drain = _Drain(0, path, DEFAULT_RETAIN_BYTES)
+    drain.total = drain.kept = len(text)
+    drain.digest = hashlib.sha256(text)
+    return drain
+
+
+def _segment_record(index, argv, returncode, pid, stream_drains, started_at, ended_at):
+    record = {'index': index, 'argv': list(argv), 'returncode': returncode,
+              'signal': -returncode if returncode < 0 else None, 'pid': pid,
+              'started_at': started_at, 'duration_seconds': ended_at - started_at}
+    for stream in ('stdout', 'stderr'):
+        drain = stream_drains.get(stream)
+        if drain is None:
+            # A non-final segment writes into the pipe; its stdout is not captured.
+            record.update({stream: None, **{stream + suffix: None for suffix in STREAM_SUFFIXES}})
+            continue
+        record.update({
+            stream: drain.log_path.name, stream + '_sha256': sha(drain.log_path),
+            stream + '_bytes': drain.total, stream + '_retained_bytes': drain.kept,
+            stream + '_truncated': drain.truncated,
+            stream + '_raw_sha256': drain.digest.hexdigest()})
+    return record
+
+
+def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout):
+    """Start the segments of one stage with direct exec; neighbours share one pipe and no shell.
+
+    Returns (segment records, abort or None). Ordinary non-zero statuses are all collected before
+    the stage is judged and no segment is killed at a first non-zero one; only a start failure,
+    the deadline or a cancelling signal ends segments early.
+    """
+    started, drains, clocks, ended = [], [], [], set()
+    abort = None
+    failure = None
+    read_fd = None
+    last = len(argvs) - 1
+    try:
+        for index, argv in enumerate(argvs):
+            final = index == last
+            prefix = 'stage-%d.seg-%d' % (position, index + 1)
+            next_read = next_write = out_read = out_write = None
+            if not final:
+                next_read, next_write = os.pipe()
+            if final:
+                out_read, out_write = os.pipe()
+            err_read, err_write = os.pipe()
+            clocks.append(time.time())
+            try:
+                process = subprocess.Popen(
+                    argv, cwd=repo,
+                    stdin=read_fd if read_fd is not None else subprocess.DEVNULL,
+                    stdout=out_write if final else next_write, stderr=err_write,
+                    shell=False, executable=argv[0], start_new_session=True)
+            except OSError as exc:
+                failure = exc
+                for fd in (read_fd, err_read, err_write, out_read, out_write, next_read, next_write):
+                    if fd is not None:
+                        os.close(fd)
+                read_fd = None
+                break
+            # The parent keeps no end of a segment pipe, so a closed reader reaches its writer as EPIPE.
+            for fd in (read_fd, err_write, out_write, next_write):
+                if fd is not None:
+                    os.close(fd)
+            read_fd = next_read
+            stream_drains = {'stderr': _Drain(err_read, out / (prefix + '.stderr.log'), retain_bytes)}
+            if final:
+                stream_drains['stdout'] = _Drain(out_read, out / (prefix + '.stdout.log'), retain_bytes)
+            for drain in stream_drains.values():
+                drain.start()
+            drains.append(stream_drains)
+            started.append(process)
+        while failure is None and any(process.returncode is None for process in started):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _StageAbort('timed out: the %s second limit passed' % timeout, 124)
+            for index, process in enumerate(started):
+                if index not in ended and process.poll() is not None:
+                    ended.add(index)
+                    # A finished leader may leave background children holding pipe ends: end its group now.
+                    _end_group(process.pid)
+            time.sleep(0.005)
+    except _StageAbort as exc:
+        abort = exc
+    except BaseException:
+        _shutdown([process for index, process in enumerate(started) if index not in ended])
+        raise
+    # Leaders already reaped in the loop had their group ended there; the rest are ended now.
+    _shutdown([process for index, process in enumerate(started) if index not in ended])
+    for process in started:
+        process.wait()
+    every_drain = [drain for stream_drains in drains for drain in stream_drains.values()]
+    for drain in every_drain:
+        drain.join(5)
+    if abort is None and any(drain.is_alive() for drain in every_drain):
+        abort = _StageAbort('a captured stream stayed open after every segment ended: a program '
+                            'left the managed process group', 125)
+    ended_at = time.time()
+    if failure is not None:
+        abort = _StageAbort('segment %d could not start: %s' % (len(started) + 1, failure), 127)
+        clocks.extend([ended_at] * (len(argvs) - len(clocks)))
+    records = []
+    for index, argv in enumerate(argvs):
+        if index < len(started):
+            process = started[index]
+            records.append(_segment_record(index + 1, argv, process.returncode, process.pid,
+                                           drains[index], clocks[index], ended_at))
+        else:
+            name = 'stage-%d.seg-%d.stderr.log' % (position, index + 1)
+            records.append(_segment_record(
+                index + 1, argv, 127, None,
+                {'stderr': _text_drain(out / name, ('[evidence runner] %s\n' % failure).encode())},
+                clocks[index], ended_at))
+    return records, abort
+
+
+def _run_stage_plan(repo, out, plan, timeout, retain_bytes):
+    """Run the stages in declaration order; a stage starts only when every earlier one exited 0.
+
+    Returns (stage records, plan summary fields, abort or None).
+    """
+    started_at = time.monotonic()
+    deadline = None if timeout is None else started_at + timeout
+    previous = _trap_termination()
+    records = []
+    abort = None
+    try:
+        for position, stage in enumerate(plan, 1):
+            shape = 'argv' if 'argv' in stage else 'pipe'
+            argvs = [stage['argv']] if shape == 'argv' else stage['pipe']
+            record = {'index': position, shape: [list(argv) for argv in argvs] if shape == 'pipe'
+                      else list(argvs[0])}
+            if abort is not None or (records and records[-1]['exit_code'] != 0):
+                # A dependent of an aborted or failed stage never starts.
+                record.update({'status': 'skipped', 'exit_code': None, 'segments': []})
+            else:
+                segments, abort = _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout)
+                if abort is not None:
+                    record.update({'status': 'aborted', 'exit_code': None, 'segments': segments})
+                else:
+                    code, _failed = stage_exit_code([segment['returncode'] for segment in segments])
+                    record.update({'status': 'completed' if code == 0 else 'failed',
+                                   'exit_code': code, 'segments': segments})
+            records.append(record)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    failed = [record['index'] for record in records if record['status'] == 'failed']
+    status = 'aborted' if abort is not None else ('failed' if failed else 'completed')
+    exit_code = abort.code if abort is not None else (
+        records[failed[0] - 1]['exit_code'] if failed else 0)
+    summary = {'sha256': plan_digest(plan), 'stage_count': len(plan), 'status': status,
+               'failed_stages': failed, 'exit_code': exit_code}
+    return records, summary, abort
+
+
+def _run_trusted_steps(repo, out, plan, provenance, stages=None, timeout=None, retain_bytes=None):
     repo = outside_repo(repo, out)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     try:
         before = code_tree(repo)
         overall_start = time.time()
-        results = []
-        overall_exit = 0
-        for index, item in enumerate(plan, 1):
-            argv = item['argv']
-            stdout_name = 'step-%d.stdout.log' % index
-            stderr_name = 'step-%d.stderr.log' % index
-            stdout_path = out / stdout_name
-            stderr_path = out / stderr_name
-            started = time.time()
-            status = 0
-            # Direct exec of the configured absolute path: no shell, no PATH lookup.
-            with stdout_path.open('wb') as stdout_log, stderr_path.open('wb') as stderr_log:
-                try:
-                    process = subprocess.run(argv, cwd=repo, stdout=stdout_log, stderr=stderr_log,
-                                             shell=False, executable=argv[0])
-                    status = process.returncode
-                except OSError as exc:
-                    stderr_log.write(str(exc).encode())
-                    status = 127
-            entry = {
-                'index': index, 'argv': argv, 'returncode': status,
-                'stdout': stdout_name, 'stderr': stderr_name,
-                'stdout_sha256': sha(stdout_path), 'stderr_sha256': sha(stderr_path),
-                'started_at': started, 'duration_seconds': time.time() - started,
-            }
-            if item.get('template') is not None:
-                entry['template'] = item['template']
-            results.append(entry)
-            if overall_exit == 0 and status != 0:
-                overall_exit = status
+        if stages is not None:
+            results, summary, abort = _run_stage_plan(repo, out, stages, timeout, retain_bytes)
+            overall_exit = summary['exit_code']
+            record = {'steps': [], 'retain_bytes': retain_bytes, 'plan': summary, 'stages': results}
+            if abort is not None:
+                record['abort'] = {'reason': str(abort), 'signal': abort.signum}
+                print('stage plan aborted: %s' % abort, file=sys.stderr)
+        else:
+            results = []
+            overall_exit = 0
+            for index, item in enumerate(plan, 1):
+                argv = item['argv']
+                stdout_name = 'step-%d.stdout.log' % index
+                stderr_name = 'step-%d.stderr.log' % index
+                stdout_path = out / stdout_name
+                stderr_path = out / stderr_name
+                started = time.time()
+                status = 0
+                # Direct exec of the configured absolute path: no shell, no PATH lookup.
+                with stdout_path.open('wb') as stdout_log, stderr_path.open('wb') as stderr_log:
+                    try:
+                        process = subprocess.run(argv, cwd=repo, stdout=stdout_log, stderr=stderr_log,
+                                                 shell=False, executable=argv[0])
+                        status = process.returncode
+                    except OSError as exc:
+                        stderr_log.write(str(exc).encode())
+                        status = 127
+                entry = {
+                    'index': index, 'argv': argv, 'returncode': status,
+                    'stdout': stdout_name, 'stderr': stderr_name,
+                    'stdout_sha256': sha(stdout_path), 'stderr_sha256': sha(stderr_path),
+                    'started_at': started, 'duration_seconds': time.time() - started,
+                }
+                if item.get('template') is not None:
+                    entry['template'] = item['template']
+                results.append(entry)
+                if overall_exit == 0 and status != 0:
+                    overall_exit = status
+            record = {'steps': results}
         after = code_tree(repo)
         write_json(out / 'result.json', {
             'version': 2, 'cwd': str(repo), 'head': git(repo, 'rev-parse', 'HEAD'),
@@ -584,18 +1162,26 @@ def _run_trusted_steps(repo, out, plan, provenance):
             'trusted_config': provenance['trusted_config'],
             'tree_before': before, 'tree_after': after, 'exit_code': overall_exit,
             'started_at': overall_start, 'duration_seconds': time.time() - overall_start,
-            'steps': results,
+            **record,
         })
         print(str(out / 'result.json'))
+        if stages is not None and abort is not None and abort.signum is not None:
+            # Leave with the cancelling signal, never with a status that reads as a finished run.
+            signal.signal(abort.signum, signal.SIG_DFL)
+            os.kill(os.getpid(), abort.signum)
         return overall_exit if overall_exit >= 0 else 128 - overall_exit
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)
         raise
 
-def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, template=None):
+
+def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, template=None,
+              stages_file=None, timeout=None, retain_bytes=None):
     if not require_trusted:
-        if steps_file is not None or template is not None:
-            raise ValueError('--steps and --template require --version 2')
+        if steps_file is not None or template is not None or stages_file is not None \
+                or timeout is not None or retain_bytes is not None:
+            raise ValueError(
+                '--steps, --template, --stages, --timeout and --retain-bytes require --version 2')
         repo = outside_repo(repo, out)
         if not argv:
             raise ValueError('A command is required after --')
@@ -621,10 +1207,18 @@ def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, temp
         print(str(out / 'result.json'))
         return status if status >= 0 else 128 - status
     argv = list(argv or [])
-    sources = [bool(argv), steps_file is not None, template is not None]
+    sources = [bool(argv), steps_file is not None, template is not None, stages_file is not None]
     if sum(sources) != 1:
         raise ValueError(_trusted_message(
-            'v2 run requires exactly one of: direct argv after --, --steps <file>, or --template <name>'))
+            'v2 run requires exactly one of: direct argv after --, --steps <file>, '
+            '--template <name>, or --stages <file>'))
+    if timeout is not None and (stages_file is None or isinstance(timeout, bool)
+                                or not isinstance(timeout, (int, float)) or not timeout > 0):
+        raise ValueError(_trusted_message('--timeout requires --stages and a positive number of seconds'))
+    if retain_bytes is not None and (stages_file is None or type(retain_bytes) is not int
+                                     or retain_bytes <= 0):
+        raise ValueError(_trusted_message(
+            '--retain-bytes requires --stages and a positive whole number of bytes'))
     trusted, templates, provenance = load_trusted_config(repo)
     if template is not None:
         if not isinstance(template, str) or template not in templates:
@@ -633,6 +1227,12 @@ def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, temp
         plan = [{'argv': list(templates[template]), 'template': template}]
     elif steps_file is not None:
         plan = [{'argv': argv_step} for argv_step in load_steps_file(steps_file, trusted)]
+    elif stages_file is not None:
+        # The whole plan is validated before any stage starts or the output directory exists.
+        stages = load_stages_file(stages_file, trusted)
+        return _run_trusted_steps(
+            repo, out, [], provenance, stages=stages, timeout=timeout,
+            retain_bytes=DEFAULT_RETAIN_BYTES if retain_bytes is None else retain_bytes)
     else:
         plan = [{'argv': _validate_argv(argv, trusted, 'argv')}]
     return _run_trusted_steps(repo, out, plan, provenance)
@@ -1001,6 +1601,21 @@ def add_evidence_parsers(sub, workflow=None):
     run.add_argument('--template',
                      help='v2 fixed template name defined in repo trusted_executables.json; fixed argv array '
                           'without variable expansion, cannot be combined with --steps or argv (v2 only)')
+    run.add_argument('--stages',
+                     help='v2 JSON stage plan file {"stages": [["/abs/executable", "arg"], '
+                          '{"pipe": [["/abs/a"], ["/abs/b"]]}, ...]}: stages run in order, each a direct '
+                          'argv exec or one single-level pipeline whose neighbouring segments the runner '
+                          'joins with direct pipes (no shell); a stage starts only when every earlier stage '
+                          'exited 0, every segment status is recorded and any non-zero status fails the run '
+                          '(exit code = first non-zero in declaration order); cannot be combined with '
+                          '--steps, --template or argv (v2 only)')
+    run.add_argument('--timeout', type=float,
+                     help='Seconds after which a --stages pipeline is aborted: started stages are '
+                          'killed and reaped, the aborted plan is recorded and the run fails '
+                          '(v2 --stages only)')
+    run.add_argument('--retain-bytes', type=int,
+                     help='Raw bytes kept per captured stdout/stderr stream of a --stages run, split between the first and the last half (default %d); more is counted, digested and marked truncated, and a truncated stream never verifies as a passing check (v2 --stages only)'
+                     % DEFAULT_RETAIN_BYTES)
     run.add_argument('argv', nargs=argparse.REMAINDER,
                      help='Single-step argv list passed after -- (v2 requires argv[0] to be an absolute path '
                           'listed in repo trusted_executables.json)')
@@ -1079,6 +1694,9 @@ def main():
             return run_check(args.repo, args.out, argv,
                              require_trusted=getattr(args, 'version', None) == 2,
                              steps_file=getattr(args, 'steps', None),
+                             stages_file=getattr(args, 'stages', None),
+                             timeout=getattr(args, 'timeout', None),
+                             retain_bytes=getattr(args, 'retain_bytes', None),
                              template=getattr(args, 'template', None))
         if args.command == 'archive':
             return archive(args.out, args.file)
