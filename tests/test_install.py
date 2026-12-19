@@ -357,8 +357,8 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertEqual(len(self.RELEASED_072_FILES), 35)
         old_marker = self.install_released_072()
         self.assertEqual((old_marker['version'], len(old_marker['files'])), ('0.7.2', 35))
-        # A source that still says 0.7.2 but already ships the two tools is same-version drift, the
-        # trap this bump avoids.
+        # A source that still says 0.7.2 but already ships what 0.8.0 adds (here the two cost tools) is
+        # same-version drift, the trap this bump avoids.
         (self.source / "VERSION").write_text("0.7.2\n")
         with self.assertRaisesRegex(ValueError, "increment VERSION"):
             installer.install(self.source, self.dest)

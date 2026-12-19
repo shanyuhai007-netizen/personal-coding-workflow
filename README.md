@@ -62,7 +62,7 @@ python3 scripts/install.py --target codex --check
 python3 -m unittest discover -s tests -v
 ```
 
-测试使用合成 Git / 文件案例，覆盖真实工作树评审、退出码 / 长日志、证据失效、v2 合并闸门（发现关闭、派发互斥、收口映射、文档摘要）、Plan A trusted-executables argv 步骤与配置 provenance、安装保护与中断恢复；`tests/test_v2_trusted_steps.py` 是 v2 步骤/配置矩阵，`tests/test_v2_docs.py` 覆盖文档契约，`tests/test_merge_gate.py` 覆盖 v2 端到端 CLI 行为。全套测试在 `0.7.2` 发布时为 224 项，当前为 366 项；CI 在 Ubuntu / macOS 的 Python 3.10 / 3.13 上运行同一套测试，共 8 项 check-runs；运行结果以 GitHub Actions 为准。原生三客户端闭环尚需分别验证，见 [版本记录](CHANGELOG.md)。
+测试使用合成 Git / 文件案例，覆盖真实工作树评审、退出码 / 长日志、证据失效、v2 合并闸门（发现关闭、派发互斥、收口映射、文档摘要）、Plan A trusted-executables argv 步骤与配置 provenance、安装保护与中断恢复；`tests/test_v2_trusted_steps.py` 是 v2 步骤/配置矩阵，`tests/test_v2_docs.py` 覆盖文档契约，`tests/test_merge_gate.py` 覆盖 v2 端到端 CLI 行为。全套测试在 `0.7.2` 发布时为 224 项，当前为 371 项；CI 在 Ubuntu / macOS 的 Python 3.10 / 3.13 上运行同一套测试，共 8 项 check-runs；运行结果以 GitHub Actions 为准。原生三客户端闭环尚需分别验证，见 [版本记录](CHANGELOG.md)。
 
 自有代码与文档采用 [MIT](LICENSE)。第三方 skill 各自许可独立，未随本仓库分发。
 

@@ -94,12 +94,13 @@ ZCode 上由 `python3 scripts/zcode_reading.py --json` 直接生成这两种文�
 
 上下文读数与成本分开记：`last_request` 是末次请求的快照，只用来判断接近、到线和压缩前后的变化；`cumulative`、`main_total`、`child_total` 是累计用量，属于成本，另列台账，不参与阈值判定；成本汇总里的 `compactions` 仍在 `unknown` 里，表示未知。检查点（何时读见 [WORKFLOW §4](../WORKFLOW.md#派工模板) 的上下文与资源预算）每次在任务记录里记一行，证据指针指向仓外证据目录。数字为合成值：
 
-| 阶段 | 检查时间 | session | kind | completed_at | last_request.tokens | 预计增量及依据 | 动作 | 证据 |
-|---|---|---|---|---|---|---|---|---|
-| thinking | 2026-12-19T10:05:00Z | sess_11111111-1111-4111-8111-000000000001 | main | 2026-12-19T10:01:00.000Z | 141200 | 约 8k：下一步读三份文档的行数 | 未接近，继续 | reading-thinking-02.json |
-| verify | 2026-12-19T10:40:00Z | sess_11111111-1111-4111-8111-000000000001 | main | 2026-12-19T10:38:00.000Z | 149000 | 未知：测试输出量没有估算 | 读数未到线，增量未知，缩段复测 | reading-verify-01.json |
+| 阶段 | 检查时间 | session | kind | source | completed_at | basis | last_request.tokens | 预计增量及依据 | 动作 | 证据 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| thinking | 2026-12-19T10:05:00Z | sess_11111111-1111-4111-8111-000000000001 | main | `<root>/cli/rollout/model-io-<id>.jsonl` | 2026-12-19T10:01:00.000Z | main_turn 的 inputTokens，含缓存输入 | 141200 | 约 8k：下一步读三份文档的行数 | 未接近，继续 | reading-thinking-02.json |
+| verify | 2026-12-19T10:40:00Z | sess_11111111-1111-4111-8111-000000000001 | main | `<root>/cli/rollout/model-io-<id>.jsonl` | 2026-12-19T10:38:00.000Z | main_turn 的 inputTokens，含缓存输入 | 149000 | 未知：测试输出量没有估算 | 读数未到线，增量未知，缩段复测 | reading-verify-01.json |
+| verify | 2026-12-19T10:55:00Z | sess_11111111-1111-4111-8111-000000000001 | main | 无（记录文件不在） | unavailable | unavailable，`reason` 写读不到的原因 | unavailable | 未知 | 读数缺失，标未知并人工核对，不补零 | reading-verify-02.json |
 
-读数缺失或串会话时这一行照记，`last_request.tokens` 写 unavailable，动作写人工核对；样例见 [验收样例](ACCEPTANCE.md)。
+读数缺失或串会话时这一行照记，`last_request.tokens` 写 unavailable，动作写人工核对；样例见 [验收样例](ACCEPTANCE.md#缺数或串会话)。
 
 close 阶段在 `last_request` 之外另按来源记录可选的 `main_total`、`child_total`，形状相同，读不到同样写 unavailable：`last_request` 的末值反映末次请求大小，`main_total` 对任务覆盖的逐请求用量求和。子上下文返回时先保存该回合用量和原始记录指针，再发送继续消息，防止宿主覆盖 transcript。派出子上下文的全路径阶段，`stage-complete` 另带 `--child-cost <json文件>`（可重复），每个子上下文一份它自己的成本文件；台账取其中 `last_request` 读数的最大值，记为本阶段 `costs` 最新一条的 `child_peak`，形状同 `last_request`，全部读不到时写 unavailable，不估数。
 
