@@ -69,9 +69,9 @@ python3 scripts/evidence.py stage-complete <task.json> --stage <阶段> --receip
 - 会话识别依赖Bash启动参数里的会话目录，这是未文档化的宿主细节。
 - 子上下文的transcript在子上下文结束后才写出（2026-12-02观察：运行中的子上下文目录里只有 `metadata.json`，已结束的才有transcript），运行中只能读它自己的rollout文件；rollout文件也不在时读不到。
 
-## 内部 DB（`model_usage`）评估结论：不采用
+## 内部 DB 评估结论：不采用
 
-2026-12-18 对宿主 `~/.zcode/cli/db/db.sqlite` 的 `model_usage` 表做过只读评估，结论是**不采用、不接入**：`scripts/zcode_reading.py` 不读该 DB，不实现 DB 兜底，也不新增 sqlite 依赖。
+2026-12-18 对宿主内部 DB 做过只读评估，结论是**不采用、不接入**：`scripts/zcode_reading.py` 不读该 DB，不实现 DB 兜底，也不新增 sqlite 依赖。
 
-- **理由与限制**：`model_usage` 属于当时版本未文档化的内部 schema，升级可能改列、枚举或迁移；版本、保留期、WAL 并发只读行为未经验证；隐私面大（DB 含高敏感表，`model_usage` 含标识符、错误文本与原始 JSON 载荷；评估时 DB、WAL、SHM 权限均为 `0644`，本次记录在案但不改宿主权限，若要收紧另行决定）；数据覆盖与口径不确定（部分会话不在 `session` 表；`input_tokens` 是否包含 `cache_read` 缺官方确认；评估快照中 `cache_creation` 与 `reasoning` 全为 0 等）。
+- **理由与限制**：内部 DB 属于当时版本未文档化的 schema，升级可能改表、列或迁移；版本、保留期与并发只读行为未经验证；隐私面大，读取范围超出读数所需，本包也不改宿主文件权限；数据覆盖与读数口径不确定，缺官方确认。评估细节（宿主路径、表结构、文件权限等）留在仓外内部记录，不在本文列出。
 - **收益**：现有 rollout、归档与 transcript 路径已满足读数与成本需求，接入内部 DB 的收益不及耦合与隐私风险。未来若有明确耐久需求，另行立项评估。
