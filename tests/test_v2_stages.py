@@ -647,6 +647,53 @@ class RestrictedStageTests(unittest.TestCase):
             patches=[mock.patch.object(evidence.os, 'killpg', probe_refused)])
         self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
 
+    def test_a_refused_kill_after_a_taken_term_reads_as_ended(self):
+        # CI on macOS (PR #25 at 1efae73) answered the SIGKILL of an ended group with EPERM where
+        # Linux answers success or ESRCH: the leader killed by the taken TERM still waited to be
+        # reaped. A refused KILL after a taken TERM means "ended": the group is not reported, and a
+        # run that leaves a background child keeps its plan result instead of aborting with 125.
+        real_killpg = os.killpg
+        calls = []
+
+        def ended_group(pgid, signum):
+            calls.append(signum)
+            if signum != signal.SIGTERM:
+                raise PermissionError(1, 'Operation not permitted')
+            return real_killpg(pgid, signum)
+
+        leader = subprocess.Popen(self.tool('sleep', '30'), start_new_session=True)
+        self.addCleanup(lambda: leader.poll() is None and leader.kill())
+        with mock.patch.object(evidence.os, 'killpg', ended_group):
+            self.assertIsNone(evidence._end_group(leader.pid, grace=5))
+        self.assertEqual(calls, [signal.SIGTERM, 0, signal.SIGKILL],
+                         'the refused probe ended the wait')
+        self.assertEqual(leader.wait(timeout=5), -signal.SIGTERM,
+                         'the group was ended by the taken TERM')
+        code, _out, record = self.run_in_process(
+            [{'pipe': [self.tool('bg', '30'), self.tool('upper')]}], self.path('ended-group-run'),
+            patches=[mock.patch.object(evidence.os, 'killpg', ended_group)])
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+
+    def test_shutdown_counts_the_term_it_sends_first_as_taken(self):
+        # The same macOS answers while a run shuts down: _shutdown sends TERM to every group before
+        # it calls _end_group, so a group whose members died of that TERM already took a signal.
+        real_killpg = os.killpg
+        calls, first = [], []
+
+        def ended_by_first_term(pgid, signum):
+            calls.append(signum)
+            if first or signum != signal.SIGTERM:
+                raise PermissionError(1, 'Operation not permitted')
+            first.append(signum)
+            return real_killpg(pgid, signum)
+
+        leader = subprocess.Popen(self.tool('sleep', '30'), start_new_session=True)
+        self.addCleanup(lambda: leader.poll() is None and leader.kill())
+        with mock.patch.object(evidence.os, 'killpg', ended_by_first_term):
+            self.assertEqual(evidence._shutdown([leader]), [])
+        self.assertEqual(calls, [signal.SIGTERM, signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(leader.wait(timeout=5), -signal.SIGTERM)
+
     def test_a_group_that_cannot_be_signalled_keeps_the_evidence_and_reads_as_aborted(self):
         def nothing_signalled(pgid, signum):
             if signum == 0:

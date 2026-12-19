@@ -960,13 +960,18 @@ def _exit_by_signal(signum):
     os.kill(os.getpid(), signum)
 
 
-def _end_group(pgid, grace=TERMINATE_GRACE):
+def _end_group(pgid, grace=TERMINATE_GRACE, taken=False):
     """Terminate what is left of a stage process group: TERM, a bounded wait, then KILL.
 
     Returns why the group could not be signalled, or None when it is gone or was ended. Cleanup is
     best-effort and never raises: a probe that fails, because the group is gone or may not be
     signalled from here (EPERM is seen on macOS while a leader is being reaped), ends the wait
-    instead of failing the run and taking the collected evidence with it.
+    instead of failing the run and taking the collected evidence with it. The signals sent never
+    depend on an earlier refusal; only a KILL refused after the group took TERM reads as ended:
+    macOS skips the members that exited and wait to be reaped, and answers EPERM for such a group
+    where Linux answers success or ESRCH. Only a group that refused both TERM and KILL is reported;
+    ``taken`` marks a group that already took a signal of this run, such as the TERM that _shutdown
+    sends to every group first.
     """
     problem = None
     for signum in (signal.SIGTERM, signal.SIGKILL):
@@ -975,9 +980,12 @@ def _end_group(pgid, grace=TERMINATE_GRACE):
         except ProcessLookupError:
             return None
         except OSError as exc:
+            if taken and signum is signal.SIGKILL:
+                return None
             # The group may still take the next signal: a group that refused TERM takes KILL.
             problem = 'killpg(%d, %d) failed: %s' % (pgid, int(signum), exc)
             continue
+        taken = True
         problem = None
         if signum is signal.SIGTERM and grace:
             deadline = time.monotonic() + grace
@@ -997,11 +1005,14 @@ def _shutdown(processes):
     keeps its evidence and never reads as clean while a managed process may be alive.
     """
     problems = []
+    taken = set()
     for process in processes:
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
             pass
+        else:
+            taken.add(process.pid)
     deadline = time.monotonic() + TERMINATE_GRACE
     for process in processes:
         try:
@@ -1009,7 +1020,7 @@ def _shutdown(processes):
         except subprocess.TimeoutExpired:
             pass
     for process in processes:
-        problem = _end_group(process.pid, grace=0.0)
+        problem = _end_group(process.pid, grace=0.0, taken=process.pid in taken)
         if problem is not None:
             problems.append(problem)
         try:
