@@ -142,21 +142,24 @@ class ReadingTests(unittest.TestCase):
         child = '/tmp/bash-startup/' + CHILD + '/'
         self.rollout(MAIN, [main_record(4321, '2026-12-02T10:05:00.000Z')])
         self.rollout(CHILD, [child_record(8765, '2026-12-02T10:05:00.000Z', 7)])
-        for args, found, tokens in (("/bin/bash -c . '/x/snap.sh' . '" + parent + "embedded-search-startup-1.sh'",
-                                     MAIN, 4321),
-                                    ("bash " + child + "embedded-search-startup-2.sh", CHILD, 8765),
-                                    ('/bin/bash -c python3 scripts/zcode_reading.py', None, None),
-                                    ('bash-startup/sess_short/embedded-search-startup-1.sh', None, None),
-                                    ('zcode-cli', None, None)):
+        cases = ({'args': "/bin/bash -c . '/x/snap.sh' . '" + parent + "embedded-search-startup-1.sh'",
+                  'session': MAIN, 'tokens': 4321},
+                 {'args': "bash " + child + "embedded-search-startup-2.sh", 'session': CHILD, 'tokens': 8765},
+                 {'args': '/bin/bash -c python3 scripts/zcode_reading.py'},
+                 {'args': 'bash-startup/sess_short/embedded-search-startup-1.sh'},
+                 {'args': 'zcode-cli'})
+        for case in cases:
+            args = case['args']
             with self.subTest(args[:40]):
                 result = self.cli('--root', self.root, '--json', env=self.process_table_env((os.getpid(), 1, args)))
-                if found is None:
+                if 'session' not in case:
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertIn('--session', result.stderr)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     reading = json.loads(result.stdout)
-                    self.assertEqual((reading['session'], reading['last_request']['tokens']), (found, tokens))
+                    self.assertEqual((reading['session'], reading['last_request']['tokens']),
+                                     (case['session'], case['tokens']))
 
     def test_unidentified_session_exits_two_and_asks_for_the_session_argument(self):
         result = self.cli('--root', self.root, env=self.process_table_env())
@@ -174,19 +177,25 @@ class ReadingTests(unittest.TestCase):
         pids = [os.getpid()] + list(range(700001, 700007))
         self.rollout(MAIN, [main_record(4321, '2026-12-02T11:00:00.000Z')])
         self.transcript(PARENT, [agent_record('model_complete', 8765, '2026-12-02T11:00:00.000Z')])
-        for level, found, tokens in ((1, MAIN, 4321), (6, CHILD, 8765), (7, None, None)):
+        cases = ({'level': 1, 'session': MAIN, 'tokens': 4321},
+                 {'level': 6, 'session': CHILD, 'tokens': 8765},
+                 {'level': 7})
+        for case in cases:
+            level = case['level']
             with self.subTest(level):
                 # Level 1 is the parent of the script; every later level is the ppid of the one before.
                 rows = [(pids[i - 1], pids[i] if i < 7 else 1, 'process %d' % i) for i in range(1, 8)]
-                rows[level - 1] = (pids[level - 1], rows[level - 1][1], 'bash ' + startup % found)
+                rows[level - 1] = (pids[level - 1], rows[level - 1][1],
+                                   'bash ' + startup % case.get('session', 'not-a-session'))
                 result = self.cli('--root', self.root, '--json', env=self.process_table_env(*rows))
-                if found is None:
+                if 'session' not in case:
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertIn('--session', result.stderr)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual((json.loads(result.stdout)['session'], json.loads(result.stdout)['last_request']['tokens']),
-                                     (found, tokens))
+                    reading = json.loads(result.stdout)
+                    self.assertEqual((reading['session'], reading['last_request']['tokens']),
+                                     (case['session'], case['tokens']))
 
     def test_child_takes_the_last_model_complete_and_ignores_turn_and_network_totals(self):
         path = self.transcript(PARENT, [
@@ -202,11 +211,11 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['last_request']['tokens'], 45678)
         self.assertEqual(reading['completed_at'], '2026-12-02T12:01:00.000Z')
         self.assertIsNone(reading['message_count'])
-        self.assertEqual(reading['kind'], 'subagent')
+        self.assertEqual(reading['kind'], 'child')
         self.assertEqual(reading['session'], CHILD)
         self.assertEqual(reading['source'], str(path))
         self.assertEqual(reading['last_request']['basis'],
-                         'ZCode subagent transcript last model_complete payload.usage.inputTokens including cached input, agent agent_'
+                         'ZCode child transcript last model_complete payload.usage.inputTokens including cached input, agent agent_'
                          + AGENT + ', completed 2026-12-02T12:01:00.000Z')
 
     def test_child_transcript_is_searched_by_agent_id_and_the_newest_one_is_used(self):
@@ -234,26 +243,43 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(reading['completed_at'], '2026-12-02T15:40:24.718Z')
         self.assertEqual(reading['message_count'], 10)
         self.assertEqual(reading['session'], CHILD)
-        self.assertEqual(reading['kind'], 'subagent')
+        self.assertEqual(reading['kind'], 'child')
         self.assertEqual(reading['source'], str(path))
-        self.assertEqual(reading['basis'], 'ZCode model-io last subagent response.usage.inputTokens including cached input, session '
+        self.assertEqual(reading['basis'], 'ZCode model-io last child response.usage.inputTokens including cached input, session '
                          + CHILD + ', completed 2026-12-02T15:40:24.718Z')
+
+    def test_child_transcript_without_a_qualified_record_does_not_fall_back_to_rollout(self):
+        # A transcript that exists stays the source even when it holds no usable record: the rollout file
+        # beside it is not consulted (docs/ZCODE.md, child contexts).
+        rollout = self.rollout(CHILD, [child_record(144620, '2026-12-02T12:01:00.000Z', 10)])
+        cases = ({'label': 'empty transcript', 'records': [], 'reason': 'record file is empty'},
+                 {'label': 'transcript without model_complete',
+                  'records': [agent_record('model_network_status', 45678, '2026-12-02T12:01:05.000Z'),
+                              agent_record('turn_complete', 999999, '2026-12-02T12:01:06.000Z', modelRequestCount=7)],
+                  'reason': 'no model_complete record'})
+        for case in cases:
+            with self.subTest(case['label']):
+                path = self.transcript(PARENT, case['records'])
+                result = self.cli('--root', self.root, '--session', CHILD, '--json')
+                reading = self.assert_unavailable_cost_file(result, 1, case['reason'], str(path))
+                self.assertNotIn('144620', result.stdout)
+                self.assertNotIn(rollout.name, reading['reason'])
 
     def test_child_without_transcript_or_rollout_record_reports_unavailable(self):
         (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT)).mkdir(parents=True)
         title_only = [main_record(318, '2026-12-02T15:40:25.000Z', query='session_title', messages=1)]
         file = 'model-io-' + CHILD + '.jsonl'
         # Both files are named: the model-io file name alone already contains the agent id.
-        cases = (('no model-io file either', None, ('transcript.jsonl', 'agent_' + AGENT, file)),
-                 ('empty model-io file', [], ('empty', file)),
-                 ('no child request in it', title_only, ('subagent record', file)))
-        for label, records, parts in cases:
-            with self.subTest(label):
+        cases = ({'label': 'no model-io file either', 'parts': ('transcript.jsonl', 'agent_' + AGENT, file)},
+                 {'label': 'empty model-io file', 'records': [], 'parts': ('empty', file)},
+                 {'label': 'no child request in it', 'records': title_only, 'parts': ('child record', file)})
+        for case in cases:
+            with self.subTest(case['label']):
                 (self.root / 'cli' / 'rollout' / file).unlink(missing_ok=True)
-                if records is not None:
-                    self.rollout(CHILD, records)
+                if 'records' in case:
+                    self.rollout(CHILD, case['records'])
                 result = self.cli('--root', self.root, '--session', CHILD, '--json')
-                self.assert_unavailable_cost_file(result, 1, *parts)
+                self.assert_unavailable_cost_file(result, 1, *case['parts'])
         result = self.cli('--root', self.root, '--session', CHILD)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
@@ -274,25 +300,31 @@ class ReadingTests(unittest.TestCase):
         del stripped['request']
         undated = main_record(77777, '2026-12-02T10:02:00.000Z')
         del undated['completedAt']
-        cases = (('last record crosses blocks', [main_record(50000, '2026-12-02T10:01:00.000Z'),
-                                                 {**stripped, **padding}], '2026-12-02T10:02:00.000Z', None),
-                 ('first record only, then a long title request', [stripped, big_title], '2026-12-02T10:02:00.000Z', None),
-                 ('record without a completion time', [undated], None, 14))
-        for label, records, completed, messages in cases:
-            with self.subTest(label):
-                self.rollout(MAIN, records)
+        cases = ({'label': 'last record crosses blocks',
+                  'records': [main_record(50000, '2026-12-02T10:01:00.000Z'), {**stripped, **padding}],
+                  'completed': '2026-12-02T10:02:00.000Z', 'messages': None},
+                 {'label': 'first record only, then a long title request',
+                  'records': [stripped, big_title],
+                  'completed': '2026-12-02T10:02:00.000Z', 'messages': None},
+                 {'label': 'record without a completion time',
+                  'records': [undated], 'completed': None, 'messages': 14})
+        for case in cases:
+            with self.subTest(case['label']):
+                self.rollout(MAIN, case['records'])
                 result = self.cli('--root', self.root, '--session', MAIN, '--json')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 reading = json.loads(result.stdout)
                 self.assertEqual(reading['last_request']['tokens'], 77777)
-                self.assertEqual(reading['completed_at'], completed)
-                self.assertEqual(reading['message_count'], messages)
-                self.assertTrue(reading['last_request']['basis'].endswith('completed ' + (completed or 'unknown')))
+                self.assertEqual(reading['completed_at'], case['completed'])
+                self.assertEqual(reading['message_count'], case['messages'])
+                self.assertTrue(reading['last_request']['basis'].endswith(
+                    'completed ' + (case['completed'] or 'unknown')))
 
     def test_json_output_carries_the_documented_keys_and_no_derived_numbers(self):
         self.rollout(MAIN, [main_record(114361, '2026-12-02T10:05:00.000Z')])
         self.transcript(PARENT, [agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z')])
-        for session, count in ((MAIN, 14), (CHILD, None)):
+        for case in ({'session': MAIN, 'message_count': 14}, {'session': CHILD, 'message_count': None}):
+            session = case['session']
             with self.subTest(session):
                 result = self.cli('--root', self.root, '--session', session, '--json')
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -303,8 +335,12 @@ class ReadingTests(unittest.TestCase):
                 self.assertIs(type(reading['basis']), str)
                 self.assertIs(type(reading['last_request']['tokens']), int)
                 self.assertIs(type(reading['last_request']['basis']), str)
-                self.assertEqual(reading['message_count'], count)
-                for other in (114361 + 321, 102656, 11705, 45678 + 321):  # Totals and cache fields are not reported.
+                self.assertEqual(reading['message_count'], case['message_count'])
+                main_usage, child_usage = usage(114361), usage(45678)
+                others = (main_usage['totalTokens'], child_usage['totalTokens'],
+                          main_usage['cacheReadTokens'], child_usage['cacheReadTokens'],
+                          main_usage['cacheWriteTokens'], child_usage['cacheWriteTokens'])
+                for other in others:  # Totals and cache fields are not reported.
                     self.assertNotIn(str(other), result.stdout)
 
     def test_running_the_command_leaves_the_records_untouched(self):
@@ -354,9 +390,14 @@ def snapshot(directory):
             for path in directory.rglob('*')}
 
 
+OUTPUT_TOKENS = 300
+
+
 def usage(tokens):
-    return {'inputTokens': tokens, 'outputTokens': 321, 'totalTokens': tokens + 321,
-            'cacheReadTokens': 102656, 'cacheWriteTokens': 11705}
+    """Synthetic usage counts with rounded cache shares; inputTokens includes the cached input."""
+    half = max(tokens, 0) // 2
+    return {'inputTokens': tokens, 'outputTokens': OUTPUT_TOKENS, 'totalTokens': tokens + OUTPUT_TOKENS,
+            'cacheReadTokens': half // 100 * 100, 'cacheWriteTokens': half // 1000 * 100}
 
 
 def main_record(tokens, completed, query='main_turn', messages=14):
