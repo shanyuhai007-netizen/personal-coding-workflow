@@ -441,7 +441,9 @@ def _interpreter_root(name):
     so the rule neither misses Rscript nor catches every program that starts with python. R keeps
     its one-letter name, so r2 (radare2) is not taken for it.
     """
-    name = name.lower()
+    # Case folding, not lowercasing: lower() leaves the long s (U+017F) as it is, and macOS reads
+    # it as s, so BAſH would not be bash under lower().
+    name = name.casefold()
     root = INTERPRETER_VERSION.sub('', name)
     return name if len(root) == 1 and len(name) > 1 else root
 
@@ -452,6 +454,8 @@ def _rule_names(program):
 
     macOS keeps /dev and the system volume case-insensitive, so BASH, Bash and bash are one program
     there, and a link whose own name says nothing (repo/bashlink -> /bin/bash) is known by its target.
+    That file system folds by Unicode, so BAſH (long s) is bash there too; every name here is folded
+    the same way before it is compared.
     """
     return {_interpreter_root(name) for name in _interpreter_names(program)}
 
@@ -467,6 +471,18 @@ def _is_fd_script_path(path):
             or PROC_FD_SCRIPT_PATH.fullmatch(path) is not None)
 
 
+def _decided_path(path):
+    """The path as the fd-script rule reads it: normalized, with a leading // read as one /.
+
+    POSIX leaves a pathname that begins with exactly two slashes to the implementation, and
+    os.path.normpath keeps that pair: walked upwards, //DEV/stdin never reaches a root. Read as
+    one slash it is /DEV/stdin and is refused like every other spelling, and an operand written
+    with a leading // that is no fd path is still refused afterwards as not normalized.
+    """
+    path = os.path.normpath(path)
+    return path[1:] if path.startswith('//') else path
+
+
 def _leads_to_fd_script(path):
     """True when a script operand is an fd path or reaches one through any chain of symbolic links.
 
@@ -474,26 +490,30 @@ def _leads_to_fd_script(path):
     /proc/self/fd/0 is caught even where that path resolves further to whatever stdin is here, and
     a linked directory (repo/dev -> /dev) cannot name the fd path indirectly. A chain that cannot be
     read or that loops is taken as a match: the operand cannot be shown to be an ordinary file.
+    The walk always ends: at most 40 links are followed, and upwards it stops at the root whatever
+    that root is spelled like.
     """
     if not os.path.isabs(path):
         path = os.path.join(os.getcwd(), path)
-    current = os.path.normpath(path)
+    current = _decided_path(path)
     for _ in range(40):
         if _is_fd_script_path(current):
             return True
         component = current
-        while component not in ('', '/'):
+        while True:
             if os.path.islink(component):
                 try:
                     target = os.readlink(component)
                 except OSError:
                     return True
                 rest = current[len(component):]
-                current = os.path.normpath(os.path.join(os.path.dirname(component), target) + rest)
+                current = _decided_path(os.path.join(os.path.dirname(component), target) + rest)
                 break
-            component = os.path.dirname(component)
-        else:
-            return False
+            parent = os.path.dirname(component)
+            # dirname('//') is '//', so a fixed root name would walk in place for ever.
+            if parent == component:
+                return False
+            component = parent
     return True
 
 

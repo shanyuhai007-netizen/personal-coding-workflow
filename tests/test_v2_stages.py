@@ -20,6 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -931,6 +932,132 @@ class RestrictedStageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'stage-stdin-script'):
                     self.verify(out, head='current', stages_file=variant)
         self.verify(out, head='current', stages_file=self.plan_file([self.tool('emit', 'ordinary script by path')]))
+
+    def bounded(self, function, *args, seconds=20, **kwargs):
+        """Call in a thread and fail when it has not returned: a preflight that never returns would
+        otherwise hang this test the same way it hangs run --stages."""
+        box = {}
+
+        def call():
+            try:
+                box['value'] = function(*args, **kwargs)
+            except BaseException as exc:  # re-raised below, so unittest reports it for this test
+                box['error'] = exc
+
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        thread.join(seconds)
+        if 'error' in box:
+            raise box['error']
+        if 'value' not in box:
+            self.fail('%s(%s) did not return within %s seconds'
+                      % (getattr(function, '__name__', function), ', '.join(map(repr, args)), seconds))
+        return box['value']
+
+    def test_long_s_aliases_of_restricted_names_are_rejected_like_the_lowercase_spellings(self):
+        # Review round 3 of PR #25: macOS folds file names by Unicode, where the long s (U+017F)
+        # is s, so /bin/BAſH runs /bin/bash there, and lower() keeps ſ, so the preflight passed it.
+        # The #! line is read as text and argv[0] is judged by its name, so no case-insensitive
+        # file system is needed; the names made in the temp repo differ by more than case.
+        long_s, marker = '\u017f', self.path('long-s-marker')
+        # (file, #! interpreter, rejection code or None to run)
+        scripts = (
+            ('long-s-sh', '/bin/%sh' % long_s, 'stage-shell-interpreter'),
+            ('long-s-bash', '/bin/BA%sH' % long_s, 'stage-shell-interpreter'),
+            ('long-s-dash', '/bin/Da%sh' % long_s, 'stage-shell-interpreter'),
+            ('long-s-dir-sh', '/tool%r/bin/%sh' % (long_s, long_s), 'stage-shell-interpreter'),
+            ('long-s-env', '/u%sr/bin/env' % long_s, 'stage-launcher-shebang'),
+            ('long-s-sed', '/usr/bin/%sed' % long_s, 'stage-launcher-shebang'),
+            ('long-s-python', sys.executable, None),
+        )
+        paths = {}
+        for name, interpreter, code in scripts:
+            path = self.repo / name
+            content = ('printf SHELL_RAN > %s\n' % shlex.quote(str(marker)) if code
+                       else 'import sys\nsys.stdout.write("via %s\\n")\n' % name)
+            path.write_text('#!' + interpreter + '\n' + content)
+            path.chmod(0o755)
+            paths[name] = str(path)
+        # The documented positive example is judged, not run: the host need not have it.
+        plain = self.repo / 'long-s-usr-bin-python3'
+        plain.write_text('#!/usr/bin/python3\nprint("x")\n')
+        self.assertEqual(evidence.validate_stages([[str(plain)]], {str(plain)}), [{'argv': [str(plain)]}])
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'long s scripts')
+        self.commit_config({'trusted_executables': [
+            sys.executable, '/bin/%sh' % long_s, '/usr/bin/%sed' % long_s,
+            '/tool%r/%sh' % (long_s, long_s), *paths.values()], 'templates': {}})
+        for name, _interpreter, code in scripts:
+            if code:
+                self.refused('long-s-' + name, [self.tool('touch', marker), [paths[name]]], code)
+        for label, segment, code in (
+                ('sh', ['/bin/%sh' % long_s, '-c', 'true'], 'stage-shell-interpreter'),
+                ('dir-sh', ['/tool%r/%sh' % (long_s, long_s), '-c', 'true'], 'stage-shell-interpreter'),
+                ('sed', ['/usr/bin/%sed' % long_s, 's/x/y/', 'f'], 'stage-inline-program'),
+                ('stdin-operand', [sys.executable, '/DEV/%sTDIN' % long_s], 'stage-stdin-script')):
+            self.refused('long-s-argv0-' + label,
+                         [self.tool('touch', marker), segment], code)
+        self.assertFalse(marker.exists(), 'no long s alias of a shell, sed or an fd path ran')
+        # The names are folded, not lowercased: lower() alone leaves the long s as it is.
+        for name, root in (('ſh', 'sh'), ('BAſH', 'bash'), ('python3.13T', 'python'), ('Rscript', 'rscript'),
+                           ('perldoc', 'perldoc'), ('r2', 'r2')):
+            with self.subTest(root=name):
+                self.assertEqual(evidence._interpreter_root(name), root)
+        _result, out, record = self.run_plan([[paths['long-s-python']]])
+        self.assertEqual(record['exit_code'], 0)
+        self.assertEqual((out / record['stages'][0]['segments'][0]['stdout']).read_text(),
+                         'via long-s-python\n')
+        # verify_check loads a supplied plan through the same rule, whatever result it is given.
+        for label, stage, code in (
+                ('shebang', [paths['long-s-sh']], 'stage-shell-interpreter'),
+                ('argv0', ['/bin/%sh' % long_s, '-c', 'true'], 'stage-shell-interpreter'),
+                ('inline', ['/usr/bin/%sed' % long_s, 's/x/y/', 'f'], 'stage-inline-program'),
+                ('stdin-operand', [sys.executable, '/DEV/%sTDIN' % long_s], 'stage-stdin-script')):
+            with self.subTest(verify=label):
+                variant = self.plan_file([self.tool('emit', 'x'), stage])
+                with self.assertRaisesRegex(ValueError, code):
+                    self.verify(out, head='current', stages_file=variant)
+
+    def test_leading_double_slash_script_operands_are_refused_without_hanging(self):
+        # Review round 3 of PR #25: os.path.normpath keeps a leading // and dirname('//') is '//',
+        # so the link walk upwards never reached a root and run --stages and
+        # verify_check(stages_file=) hung. Every call is bounded here so a regression fails
+        # instead of hanging. POSIX leaves a leading // to the implementation; the rule reads it
+        # as one slash, so an fd path spelled that way is an fd path and anything else written
+        # with // is refused as not normalized.
+        marker = self.path('double-slash-marker')
+        (self.repo / 'double-link.py').symlink_to('//DEV/stdin')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'double slash link')
+        repo = str(self.repo)
+        cases = (
+            ('DEV-stdin', '//DEV/stdin', 'stage-stdin-script'),
+            ('dev-stdin', '//dev/stdin', 'stage-stdin-script'),
+            ('dev-fd', '//dev/fd/0', 'stage-stdin-script'),
+            ('three-slashes', '///DEV/stdin', 'stage-stdin-script'),
+            ('DEV-dot', '//DEV/./stdin', 'stage-stdin-script'),
+            ('link', repo + '/double-link.py', 'stage-stdin-script'),
+            ('only', '//', 'stage-script-path'),
+            ('ordinary', '//tmp/ordinary.py', 'stage-script-path'),
+            ('ordinary-dot', '//tmp/./x/../ordinary.py', 'stage-script-path'),
+        )
+        for label, operand, code in cases:
+            self.bounded(self.refused, 'double-slash-' + label,
+                         [{'pipe': [self.tool('touch', marker), [sys.executable, operand]]},
+                          self.tool('emit', 'x')], code)
+        self.assertFalse(marker.exists(), 'no segment started for an operand written with a leading //')
+        self.assertIs(self.bounded(evidence._leads_to_fd_script, '//DEV/stdin'), True)
+        self.assertIs(self.bounded(evidence._leads_to_fd_script, '//tmp/ordinary.py'), False)
+        self.assertIs(self.bounded(evidence._leads_to_fd_script, '//'), False)
+        _result, out, record = self.run_plan([self.tool('emit', 'ordinary script by path')])
+        self.assertEqual(record['exit_code'], 0)
+        for label, operand, code in (cases[0], cases[7]):
+            with self.subTest(verify=label):
+                variant = self.plan_file([self.tool('emit', 'x'), [sys.executable, operand]])
+                with self.assertRaisesRegex(ValueError, code):
+                    self.bounded(self.verify, out, head='current', stages_file=variant)
+        self.bounded(self.verify, out, head='current',
+                     stages_file=self.plan_file([self.tool('emit', 'ordinary script by path')]))
 
     def test_shebang_interpreter_is_judged_by_its_link_target_and_case(self):
         bash, env = shutil.which('bash'), shutil.which('env')
