@@ -634,7 +634,7 @@ def rolled(args):
         for _, entries in read:  # A child archived under a named parent comes along.
             chosen.update(taken['session'] for taken in entries if taken['parent'] in named)
         chosen.update(session for session, link in links.items()
-                      if session.startswith(reading.SUBAGENT) and link['parent'] in named)
+                      if session.startswith(reading.CHILD_SESSION_PREFIX) and link['parent'] in named)
         if everything:
             chosen.update(taken['session'] for _, entries in read for taken in entries)
         notes, hits, paths, parents = blank_notes(), [], [], {}

@@ -18,9 +18,9 @@ sys.dont_write_bytecode = True
 
 BLOCK = 1 << 20
 LEVELS = 6  # Processes checked upwards from the parent, inclusive.
-# sess_<uuid> for a main session, sess_subagent_agent_<uuid> for one of its subagents.
+# sess_<uuid> for a main session, sess_subagent_agent_<uuid> for one of its child contexts.
 SESSION = re.compile(r'bash-startup/(sess(?:_subagent_agent)?_[0-9a-f-]{36})/')
-SUBAGENT = 'sess_subagent_agent_'
+CHILD_SESSION_PREFIX = 'sess_subagent_agent_'
 # inputTokens adds the cached input to the uncached input (2026-12-02); the basis says so.
 CACHED = ' including cached input'
 
@@ -37,7 +37,7 @@ class Source(NamedTuple):
     path: Path
     kind: str
     select: Callable  # Gives the Request of one parsed record, or None for any other record.
-    record: str  # What select looks for; named when the file holds none of it.
+    description: str  # What select looks for; named when the file holds none of it.
     basis: str
     missing: str  # The error raised when the file is not there.
 
@@ -96,11 +96,11 @@ def model_io_request(record, query):
                    nonnegative_int(request.get('messageCount') if isinstance(request, dict) else None))
 
 
-MAIN_TURN = partial(model_io_request, query='main_turn')
-SUBAGENT_TURN = partial(model_io_request, query='subagent')
+main_turn = partial(model_io_request, query='main_turn')
+child_turn = partial(model_io_request, query='subagent')
 
 
-def subagent_request(record):
+def child_request(record):
     """What one model_complete record says about its request; None for any other record."""
     if not isinstance(record, dict) or record.get('type') != 'model_complete':
         return None
@@ -116,7 +116,7 @@ def transcript(root, agent):
     return max(found, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
-def selected(line, select):
+def parse_selected(line, select):
     """What select takes from one parsed line; None for a line that is not complete JSON."""
     try:
         record = json.loads(line)
@@ -136,32 +136,34 @@ def last_value(path, select):
             lines = (stream.read(end - start) + pending).split(b'\n')
             pending = lines[0]  # May be cut at the block edge; the block before it completes it.
             for line in reversed(lines[1:]):
-                value = selected(line, select)
+                value = parse_selected(line, select)
                 if value is not None:
                     return value
             end = start
-        return selected(pending, select)
+        return parse_selected(pending, select)
 
 
 def source(root, session):
     """The file the reading of one session is taken from, the record looked for in it, and the basis."""
     rollout = root / 'cli' / 'rollout' / ('model-io-' + session + '.jsonl')
-    if not session.startswith(SUBAGENT):
-        return Source(path=rollout, kind='main', select=MAIN_TURN, record='main_turn record with response.usage.inputTokens',
+    if not session.startswith(CHILD_SESSION_PREFIX):
+        return Source(path=rollout, kind='main', select=main_turn,
+                      description='main_turn record with response.usage.inputTokens',
                       basis='ZCode model-io last main_turn response.usage.inputTokens' + CACHED + ', session ' + session,
                       missing='rollout file not found: ' + str(rollout))
-    # A subagent's transcript is written once it has ended (ZCode 3.8.1, 2026-12-02); while it runs, its own
+    # A child's transcript is written once it has ended (ZCode 3.8.1, 2026-12-02); while it runs, its own
     # model-io file is the record being written.
-    agent = session[len(SUBAGENT):]
+    agent = session[len(CHILD_SESSION_PREFIX):]
     path = transcript(root, agent)
     if path is not None:
-        return Source(path=path, kind='subagent', select=subagent_request,
-                      record='model_complete record with payload.usage.inputTokens',
-                      basis='ZCode subagent transcript last model_complete payload.usage.inputTokens' + CACHED
+        return Source(path=path, kind='child', select=child_request,
+                      description='model_complete record with payload.usage.inputTokens',
+                      basis='ZCode child transcript last model_complete payload.usage.inputTokens' + CACHED
                       + ', agent agent_' + agent,
                       missing='transcript not found: ' + str(path))
-    return Source(path=rollout, kind='subagent', select=SUBAGENT_TURN, record='subagent record with response.usage.inputTokens',
-                  basis='ZCode model-io last subagent response.usage.inputTokens' + CACHED + ', session ' + session,
+    return Source(path=rollout, kind='child', select=child_turn,
+                  description='child record with response.usage.inputTokens',
+                  basis='ZCode model-io last child response.usage.inputTokens' + CACHED + ', session ' + session,
                   missing='no transcript.jsonl of agent_' + agent + ' under ' + str(root / 'cli' / 'agents')
                   + ' and rollout file not found: ' + str(rollout))
 
@@ -175,7 +177,7 @@ def session_reading(root, session):
         raise ValueError('record file is empty: ' + str(where.path))
     found = last_value(where.path, where.select)
     if found is None:
-        raise ValueError('no ' + where.record + ' in ' + str(where.path))
+        raise ValueError('no ' + where.description + ' in ' + str(where.path))
     basis = where.basis + ', completed ' + (found.completed or 'unknown')
     return {'basis': basis, 'last_request': {'tokens': found.tokens, 'basis': basis},
             'session': session, 'kind': where.kind, 'source': str(where.path),
@@ -187,30 +189,8 @@ def unavailable(reason):
     return {'basis': 'unavailable', 'last_request': {'basis': 'unavailable'}, 'reason': reason}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--session', help='Session id; taken from the Bash start-up arguments when omitted')
-    parser.add_argument('--root', default=str(Path.home() / '.zcode'),
-                        help='Directory holding cli/rollout and cli/agents (default: %(default)s)')
-    parser.add_argument('--json', action='store_true',
-                        help='Print one JSON object instead of a line of text; it serves as the stage-complete --cost file as is')
-    args = parser.parse_args()
-    session = args.session or current_session()
-    reading, problem, code = None, None, 0
-    if not session:
-        problem, code = 'Cannot tell which session this is; pass the id with --session', 2
-    else:
-        try:
-            reading = session_reading(Path(args.root).expanduser(), session)
-        except (OSError, ValueError) as exc:
-            problem, code = str(exc), 1
-    if problem is None:
-        if args.json:
-            print(json.dumps(reading, ensure_ascii=False))
-        else:
-            print('tokens=' + str(reading['last_request']['tokens']) + ' session=' + reading['session']
-                  + ' kind=' + reading['kind'] + ' completed_at=' + (reading['completed_at'] or 'unknown'))
-        return 0
+def report_problem(args, problem, code):
+    """Print the failure as its exit code and output mode require, and return that exit code."""
     # With --json every failure prints the unavailable --cost file on stdout; only the text output differs.
     if args.json:
         print(json.dumps(unavailable(problem), ensure_ascii=False))
@@ -220,6 +200,29 @@ def main():
         print('unavailable: ' + problem, file=sys.stderr)
         print('add --json and write the output into the stage-complete --cost file; do not estimate', file=sys.stderr)
     return code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--session', help='Session id; taken from the Bash start-up arguments when omitted')
+    parser.add_argument('--root', default=str(Path.home() / '.zcode'),
+                        help='Directory holding cli/rollout and cli/agents (default: %(default)s)')
+    parser.add_argument('--json', action='store_true',
+                        help='Print one JSON object instead of a line of text; it serves as the stage-complete --cost file as is')
+    args = parser.parse_args()
+    session = args.session or current_session()
+    if not session:
+        return report_problem(args, 'Cannot tell which session this is; pass the id with --session', 2)
+    try:
+        reading = session_reading(Path(args.root).expanduser(), session)
+    except (OSError, ValueError) as exc:
+        return report_problem(args, str(exc), 1)
+    if args.json:
+        print(json.dumps(reading, ensure_ascii=False))
+    else:
+        print('tokens=' + str(reading['last_request']['tokens']) + ' session=' + reading['session']
+              + ' kind=' + reading['kind'] + ' completed_at=' + (reading['completed_at'] or 'unknown'))
+    return 0
 
 
 if __name__ == '__main__':

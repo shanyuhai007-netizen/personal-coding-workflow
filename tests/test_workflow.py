@@ -1156,7 +1156,8 @@ class WorkflowTests(unittest.TestCase):
         entry = self.state()['stages'][0]['costs'][-1]
         self.assertEqual(entry['last_request'], COST['last_request'])
         self.assertEqual(entry['child_peak']['tokens'], 900)
-        self.assertIn('2', entry['child_peak']['basis'])
+        self.assertEqual(entry['child_peak']['basis'],
+                         'max of 2 child readings; rollout inputTokens including cached input')
         self.assertIn('rollout inputTokens including cached input', entry['child_peak']['basis'])
 
     def test_stage_complete_child_costs_all_unavailable_record_unavailable_child_peak(self):
@@ -1269,8 +1270,9 @@ class WorkflowTests(unittest.TestCase):
         refused = self.review_round()
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(len(passed['completions']), 3)
-        for word in ('3', 'standards', 'owner'):
-            self.assertIn(word, refused.stderr)
+        for phrase in ('Review round cap reached for standards', '3 passing rounds',
+                       'max_review_rounds 3', 'resume only on the owner instruction'):
+            self.assertIn(phrase, refused.stderr)
         stage = self.stage('standards')
         # The refusal sits before receipts are checked and before an attempt is spent.
         for key in ('attempts', 'receipts', 'completions'):
@@ -1570,9 +1572,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('last_request', complete)
         self.assertNotIn('Optional', complete)
         resume = ' '.join(self.cli('stage-resume', '--help').stdout.split())
-        reason = resume.split('options:')[1].split('--reason REASON')[1].split('--proof')[0]
-        self.assertIn('owner', reason)
-        self.assertIn('not verified', reason)
+        for phrase in ('The fix that unblocks the stage; after the review round cap, the owner instruction '
+                       '(recorded, not verified)',
+                       'File evidencing the fix or the cited owner instruction'):
+            self.assertIn(phrase, resume)
 
     def load_component(self, stage='standards'):
         obligation = self.stage(stage)['required_obligations'][0]

@@ -21,7 +21,7 @@ import zcode_reading as reading
 SCHEMA = 'personal-coding/cost-rollup/1'
 STAGE_SCHEMA = 'personal-coding/cost-stage/1'
 UNKNOWN = 'unknown'
-SUBAGENT_QUERY = 'subagent'
+CHILD_QUERY = 'subagent'
 # Field of the rollup: field of the host's usage object.
 FIELDS = (('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens'), ('total_tokens', 'totalTokens'),
           ('cache_read_tokens', 'cacheReadTokens'), ('cache_write_tokens', 'cacheWriteTokens'))
@@ -139,7 +139,7 @@ def transcript_request(record, session):
     return request_of(session=session_of(record, session),
                       request=reading.text(record.get('requestId')) or reading.text(payload.get('requestId')),
                       when=moment(record.get('timestamp')), model=model_name(payload.get('model') or record.get('model')),
-                      query=SUBAGENT_QUERY, attempt=reading.nonnegative_int(payload.get('attempt')), finish=finish,
+                      query=CHILD_QUERY, attempt=reading.nonnegative_int(payload.get('attempt')), finish=finish,
                       failed=failed_of(finish, record, payload), usage=usage_of(payload))
 
 
@@ -254,7 +254,7 @@ def links_of(paths):
 def mapped_parent(session, links):
     """The parent that the mapping gives to a child session; None for a main session, whatever its entry says."""
     entry = links.get(session)
-    return (entry['parent'] or None) if entry and session.startswith(reading.SUBAGENT) else None
+    return (entry['parent'] or None) if entry and session.startswith(reading.CHILD_SESSION_PREFIX) else None
 
 
 def windows(entry, session, allow_empty=False):
@@ -335,7 +335,7 @@ def sources(root, named, everything, links):
         if SESSION_ID.fullmatch(session):
             files.setdefault(session, []).append((path, rollout_request, session))
     for path in sorted(agents.glob('*/agent_*')):
-        parent, child = path.parent.name, reading.SUBAGENT + path.name[len('agent_'):]
+        parent, child = path.parent.name, reading.CHILD_SESSION_PREFIX + path.name[len('agent_'):]
         if not path.is_dir() or not (SESSION_ID.fullmatch(parent) and SESSION_ID.fullmatch(child)):
             continue
         children.setdefault(child, parent)  # A child sits in a directory under its parent.
@@ -349,7 +349,7 @@ def sources(root, named, everything, links):
             if parent == session:
                 chosen.setdefault(child, session)
         for child in links:
-            if child.startswith(reading.SUBAGENT) and links[child]['parent'] == session:
+            if child.startswith(reading.CHILD_SESSION_PREFIX) and links[child]['parent'] == session:
                 chosen.setdefault(child, session)
     if everything:
         for session in [*files, *transcripts, *children]:  # A child directory without records is taken too.
@@ -368,8 +368,8 @@ def missing_reason(root, chosen):
     if len(empty) == len(chosen['paths']):
         if not empty:
             rollout = root / 'cli' / 'rollout' / (ROLLOUT + chosen['session'] + '.jsonl')
-            hint = (' and no transcript.jsonl of agent_%s under %s' % (chosen['session'][len(reading.SUBAGENT):], root / 'cli' / 'agents')
-                    if chosen['session'].startswith(reading.SUBAGENT) else '')
+            hint = (' and no transcript.jsonl of agent_%s under %s' % (chosen['session'][len(reading.CHILD_SESSION_PREFIX):], root / 'cli' / 'agents')
+                    if chosen['session'].startswith(reading.CHILD_SESSION_PREFIX) else '')
             return 'rollout file not found: ' + str(rollout) + hint
         return 'record file is empty: ' + ', '.join(str(path) for path in empty)
     return 'no request records for session %s (record files: %s)' % (chosen['session'], ', '.join(str(path) for path, _, _ in chosen['paths']))
@@ -480,8 +480,8 @@ def stage_cost(requests, notes, session, stage, session_windows, explicit):
         'schema': STAGE_SCHEMA, 'basis': STAGE_BASIS, 'stage': stage, 'session': session,
         'window': {'from': None if start == float('-inf') else stamp(start), 'until': stamp(end),
                    'basis': 'explicit' if explicit else 'ledger'},
-        'main_total': stage_bucket([request for request in own if not request['session'].startswith(reading.SUBAGENT)]),
-        'child_total': stage_bucket([request for request in own if request['session'].startswith(reading.SUBAGENT)]),
+        'main_total': stage_bucket([request for request in own if not request['session'].startswith(reading.CHILD_SESSION_PREFIX)]),
+        'child_total': stage_bucket([request for request in own if request['session'].startswith(reading.CHILD_SESSION_PREFIX)]),
         'total': total,
         'coverage': {'requests_total': total_requests, 'usage_complete': complete,
                      'usage_complete_ratio': complete / total_requests if total_requests else None,
@@ -557,7 +557,7 @@ def rollup(requests, parent_of, paths, notes):
 
     def entry(key):
         host, session = key
-        kind = 'child' if session.startswith(reading.SUBAGENT) else 'main'
+        kind = 'child' if session.startswith(reading.CHILD_SESSION_PREFIX) else 'main'
         kids = [other for other in sorted(grouped) if kind == 'main' and other[0] == host and parent_of.get(other) == session]
         return dict(bucket(grouped[key]), scope={'host': host, 'session': session, 'kind': kind, 'parent': parent_of.get(key)},
                     children=[entry(kid) for kid in kids],
@@ -570,7 +570,7 @@ def rollup(requests, parent_of, paths, notes):
                 scope={'hosts': sorted({host for host, _ in grouped}),
                        'sessions': sorted({session for _, session in grouped}),
                        'parents': sorted({parent_of[key] for key in grouped if parent_of.get(key)}),
-                       'children': sorted({session for _, session in grouped if session.startswith(reading.SUBAGENT)})},
+                       'children': sorted({session for _, session in grouped if session.startswith(reading.CHILD_SESSION_PREFIX)})},
                 coverage={'requests_total': total, 'usage_complete': complete, 'usage_complete_ratio': complete / total,
                           'stage_mapped': mapped, 'stage_unmapped': total - mapped, 'stage_coverage_ratio': mapped / total,
                           'children_without_records': sorted({session for _, session in notes['children_without_records']})},
@@ -660,7 +660,7 @@ def main():
     if args.host and len(roots) != 1:
         return unavailable('--host labels exactly one --root; %d given' % len(roots), 2)
     main = None
-    if args.stage_cost and (everything or len(named) != 1 or named[0].startswith(reading.SUBAGENT)):
+    if args.stage_cost and (everything or len(named) != 1 or named[0].startswith(reading.CHILD_SESSION_PREFIX)):
         return unavailable('--stage-cost reads one main session: name it alone with --session', 2)
     elif args.stage_cost:
         main = named[0]
