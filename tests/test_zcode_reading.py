@@ -265,6 +265,59 @@ class ReadingTests(unittest.TestCase):
                 self.assertNotIn('144620', result.stdout)
                 self.assertNotIn(rollout.name, reading['reason'])
 
+    def test_child_transcript_passes_over_model_complete_records_whose_tokens_are_not_a_count(self):
+        # inputTokens that is not a non-negative integer leaves its model_complete record unqualified, like a
+        # line that is not complete JSON: the search goes on to the record before it, and never to the rollout file.
+        unusable = (('tokens are text', '900'), ('tokens are negative', -5), ('tokens are absent', None))
+        rollout = self.rollout(CHILD, [child_record(144620, '2026-12-02T12:01:00.000Z', 10)])
+        for label, value in unusable:
+            bad = agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z')
+            if value is None:
+                del bad['payload']['usage']['inputTokens']
+            else:
+                bad['payload']['usage']['inputTokens'] = value
+            cases = ({'where': 'after a qualified record',
+                      'records': [agent_record('model_complete', 23456, '2026-12-02T12:00:00.000Z'), bad],
+                      'tokens': 23456, 'completed': '2026-12-02T12:00:00.000Z'},
+                     {'where': 'alone', 'records': [bad], 'tokens': None})
+            for case in cases:
+                with self.subTest(label + ', ' + case['where']):
+                    path = self.transcript(PARENT, case['records'])
+                    result = self.cli('--root', self.root, '--session', CHILD, '--json')
+                    self.assertNotIn('144620', result.stdout)  # The rollout file beside the transcript is not read.
+                    self.assertNotIn(rollout.name, result.stdout)
+                    if case['tokens'] is None:
+                        self.assert_unavailable_cost_file(result, 1, 'no model_complete record', str(path))
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        reading = json.loads(result.stdout)
+                        self.assertEqual((reading['last_request']['tokens'], reading['completed_at'], reading['source']),
+                                         (case['tokens'], case['completed'], str(path)))
+
+    def test_child_transcript_with_a_half_written_line_reads_the_complete_record_before_it_or_nothing(self):
+        # A line cut while being written is skipped like in every record file; when no complete qualified record
+        # is left, the transcript still is the source and the rollout file is not consulted (docs/ZCODE.md).
+        cut = json.dumps(agent_record('model_complete', 45678, '2026-12-02T12:01:00.000Z'))[:40]
+        cases = ({'label': 'cut line only', 'records': [], 'tokens': None},
+                 {'label': 'another record, then a cut line',
+                  'records': [agent_record('model_network_status', 45678, '2026-12-02T12:01:05.000Z')], 'tokens': None},
+                 {'label': 'complete record, then a cut line',
+                  'records': [agent_record('model_complete', 23456, '2026-12-02T12:00:00.000Z')], 'tokens': 23456})
+        rollout = self.rollout(CHILD, [child_record(144620, '2026-12-02T12:01:00.000Z', 10)])
+        for case in cases:
+            with self.subTest(case['label']):
+                path = self.transcript(PARENT, case['records'], tail=cut)
+                result = self.cli('--root', self.root, '--session', CHILD, '--json')
+                self.assertNotIn('144620', result.stdout)
+                self.assertNotIn(rollout.name, result.stdout)
+                if case['tokens'] is None:
+                    reading = self.assert_unavailable_cost_file(result, 1, 'no model_complete record', str(path))
+                    self.assertNotIn('record file is empty', reading['reason'])
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    reading = json.loads(result.stdout)
+                    self.assertEqual((reading['last_request']['tokens'], reading['source']), (case['tokens'], str(path)))
+
     def test_child_without_transcript_or_rollout_record_reports_unavailable(self):
         (self.root / 'cli' / 'agents' / PARENT / ('agent_' + AGENT)).mkdir(parents=True)
         title_only = [main_record(318, '2026-12-02T15:40:25.000Z', query='session_title', messages=1)]
