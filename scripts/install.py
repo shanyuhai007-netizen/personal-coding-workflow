@@ -18,10 +18,12 @@ FILES = (
     'scripts/zcode_hook.py', 'scripts/zcode_reading.py',
     'scripts/cost_rollup.py', 'scripts/cost_archive.py',
     'docs/EXECUTION.md', 'docs/ZCODE.md', 'docs/TOOLS.md', 'docs/COMPONENTS.md', 'docs/BENCHMARK.md',
-    'docs/COMPATIBILITY.md', 'docs/VISUAL.md', 'docs/CONTEXT.md', 'docs/SPEC.md', 'docs/COST.md', 'LICENSE', 'CHANGELOG.md',
+    'docs/COMPATIBILITY.md', 'docs/VISUAL.md', 'docs/CONTEXT.md', 'docs/SPEC.md', 'docs/COST.md', 'docs/ACCEPTANCE.md',
+    'LICENSE', 'CHANGELOG.md',
     'docs/adr/0001-rotate-per-ticket-keep-thinking-in-main-session.md',
     'docs/adr/0002-stop-at-first-clean-round-and-cap-review-rounds.md',
     'docs/adr/0003-fix-rounds-in-fresh-subcontexts-judge-context-use.md',
+    'docs/adr/0004-main-session-owns-compaction-rotate-as-recovery.md',
     'docs/agents/domain.md', 'docs/agents/issue-tracker.md', 'docs/agents/triage-labels.md',
 )
 MARKER = '.personal-coding-install.json'
