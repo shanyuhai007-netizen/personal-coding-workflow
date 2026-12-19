@@ -15,7 +15,7 @@ python3 scripts/install.py --target codex
 python3 scripts/install.py --target codex --check
 ```
 
-目标可换为 `claude` 或 `zcode`，分别放到 `~/.agents/skills/`、`~/.claude/skills/`、`~/.zcode/skills/` 下的 `personal-coding/`。安装会分发 37 个受管文件（含根目录 `GLOSSARY.md`、全部发布的 Markdown 文档，以及成本聚合与归档脚本 `scripts/cost_rollup.py`、`scripts/cost_archive.py`）并写入 marker；只更新本包，不下载第三方 skill，不改全局入口、hooks 或权限。升级前修改、未托管文件和同版本漂移会被拒绝；升级会保留前一完整目录。从版本号同为 `0.7.2` 的安装副本（26 个或 35 个受管文件）升级只需重跑同一条安装命令：旧 marker 的文件是新清单的子集，直接升级，旧目录备份到状态目录下的 `0.7.2/`。中断后重跑，见 [恢复说明](docs/TOOLS.md#安装恢复)。
+目标可换为 `claude` 或 `zcode`，分别放到 `~/.agents/skills/`、`~/.claude/skills/`、`~/.zcode/skills/` 下的 `personal-coding/`。安装会分发 39 个受管文件（含根目录 `GLOSSARY.md`、全部发布的 Markdown 文档，以及成本聚合与归档脚本 `scripts/cost_rollup.py`、`scripts/cost_archive.py`）并写入 marker；只更新本包，不下载第三方 skill，不改全局入口、hooks 或权限。升级前修改、未托管文件和同版本漂移会被拒绝；升级会保留前一完整目录。从版本号同为 `0.7.2` 的安装副本（26 个或 35 个受管文件）升级只需重跑同一条安装命令：旧 marker 的文件是新清单的子集，直接升级，旧目录备份到状态目录下的 `0.7.2/`。中断后重跑，见 [恢复说明](docs/TOOLS.md#安装恢复)。
 
 此 Git 仓库是唯一产品源码；安装目录是锁版本副本，旧文档包是历史基准。更新需审阅新版本、运行测试后重新安装。安装成功、客户端发现、模型实际选择、完整任务通过是四层不同证据。源码仍为实验候选；仓库 `0.7.2` 的隔离安装与全量测试结果、`0.8.0` 的升级路径与 devbox 隔离安装记录见 [版本记录](CHANGELOG.md)，共享安装副本需按上述纪律在审阅后更新。
 
@@ -62,7 +62,7 @@ python3 scripts/install.py --target codex --check
 python3 -m unittest discover -s tests -v
 ```
 
-测试使用合成 Git / 文件案例，覆盖真实工作树评审、退出码 / 长日志、证据失效、v2 合并闸门（发现关闭、派发互斥、收口映射、文档摘要）、Plan A trusted-executables argv 步骤与配置 provenance、安装保护与中断恢复；`tests/test_v2_trusted_steps.py` 是 v2 步骤/配置矩阵，`tests/test_v2_docs.py` 覆盖文档契约，`tests/test_merge_gate.py` 覆盖 v2 端到端 CLI 行为。全套测试在 `0.7.2` 发布时为 224 项，当前为 361 项；CI 在 Ubuntu / macOS 的 Python 3.10 / 3.13 上运行同一套测试，共 8 项 check-runs；运行结果以 GitHub Actions 为准。原生三客户端闭环尚需分别验证，见 [版本记录](CHANGELOG.md)。
+测试使用合成 Git / 文件案例，覆盖真实工作树评审、退出码 / 长日志、证据失效、v2 合并闸门（发现关闭、派发互斥、收口映射、文档摘要）、Plan A trusted-executables argv 步骤与配置 provenance、安装保护与中断恢复；`tests/test_v2_trusted_steps.py` 是 v2 步骤/配置矩阵，`tests/test_v2_docs.py` 覆盖文档契约，`tests/test_merge_gate.py` 覆盖 v2 端到端 CLI 行为。全套测试在 `0.7.2` 发布时为 224 项，当前为 371 项；CI 在 Ubuntu / macOS 的 Python 3.10 / 3.13 上运行同一套测试，共 8 项 check-runs；运行结果以 GitHub Actions 为准。原生三客户端闭环尚需分别验证，见 [版本记录](CHANGELOG.md)。
 
 自有代码与文档采用 [MIT](LICENSE)。第三方 skill 各自许可独立，未随本仓库分发。
 

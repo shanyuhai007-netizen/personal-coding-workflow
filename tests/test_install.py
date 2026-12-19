@@ -28,6 +28,11 @@ def document_hashes(scripts):
     return json.loads(result.stdout)
 
 
+# What 0.8.0 is the first release to ship: the cost tools and the two documents issue #8 added.
+FIRST_SHIPPED_IN_080 = ('scripts/cost_rollup.py', 'scripts/cost_archive.py', 'docs/ACCEPTANCE.md',
+                        'docs/adr/0004-main-session-owns-compaction-rotate-as-recovery.md')
+
+
 class WorkflowInstallTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -267,13 +272,13 @@ class WorkflowInstallTests(unittest.TestCase):
 
     def test_install_ships_glossary_and_check_matches_marker(self):
         self.assertIn('GLOSSARY.md', installer.FILES)
-        self.assertEqual(len(installer.FILES), 37)
+        self.assertEqual(len(installer.FILES), 39)
         source = SCRIPT.parents[1]
         installer.install(source, self.dest)
         self.assertTrue((self.dest / 'GLOSSARY.md').is_file())
         marker = json.loads((self.dest / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 37)
+        self.assertEqual(len(marker['files']), 39)
         self.assertEqual(marker['files']['GLOSSARY.md'],
                          hashlib.sha256((source / 'GLOSSARY.md').read_bytes()).hexdigest())
         self.assertTrue(installer.install(source, self.dest, check=True).startswith('CURRENT'))
@@ -291,7 +296,7 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertTrue((installed / 'GLOSSARY.md').is_file())
         marker = json.loads((installed / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
-        self.assertEqual(len(marker['files']), 37)
+        self.assertEqual(len(marker['files']), 39)
         result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode', '--check'],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -314,9 +319,9 @@ class WorkflowInstallTests(unittest.TestCase):
         installer.install(source, self.dest)
         self.assertEqual(document_hashes(self.dest / 'scripts'), document_hashes(source / 'scripts'))
 
-    # What an installed 0.7.2 copy holds: every managed file of 0.8.0 except the cost tools, which
-    # 0.8.0 is the first release to ship. An upgrade starts from exactly this layout and marker.
-    RELEASED_072_FILES = tuple(name for name in installer.FILES if not name.startswith('scripts/cost_'))
+    # What an installed 0.7.2 copy holds: every managed file of 0.8.0 except what it ships first. An
+    # upgrade starts from exactly this layout and marker.
+    RELEASED_072_FILES = tuple(name for name in installer.FILES if name not in FIRST_SHIPPED_IN_080)
 
     # 0.7.2 shipped two layouts. Its first one, of 26 files, predates AGENTS.md and the documents
     # PR #15 added under docs/ (26 -> 35 managed files); installs of that release still hold it.
@@ -352,8 +357,8 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertEqual(len(self.RELEASED_072_FILES), 35)
         old_marker = self.install_released_072()
         self.assertEqual((old_marker['version'], len(old_marker['files'])), ('0.7.2', 35))
-        # A source that still says 0.7.2 but already ships the two tools is same-version drift, the
-        # trap this bump avoids.
+        # A source that still says 0.7.2 but already ships what 0.8.0 adds (here the two cost tools) is
+        # same-version drift, the trap this bump avoids.
         (self.source / "VERSION").write_text("0.7.2\n")
         with self.assertRaisesRegex(ValueError, "increment VERSION"):
             installer.install(self.source, self.dest)
@@ -364,7 +369,7 @@ class WorkflowInstallTests(unittest.TestCase):
             installer.install(self.source, self.dest, check=True)
         self.assertTrue(installer.install(self.source, self.dest).startswith("INSTALLED 0.8.0"))
         marker = json.loads((self.dest / installer.MARKER).read_text())
-        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.0', 37))
+        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.0', 39))
         self.assertEqual(sorted(marker['files']), sorted(installer.FILES))
         self.assertEqual(self.listing(self.dest), sorted([*installer.FILES, installer.MARKER]))
         self.assertTrue(installer.install(self.source, self.dest, check=True).startswith("CURRENT"))
@@ -394,10 +399,10 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('INSTALLED 0.8.0', result.stdout)
         marker = json.loads((installed / installer.MARKER).read_text())
-        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.0', 37))
+        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.0', 39))
         self.assertEqual(sorted(marker['files']), sorted(installer.FILES))
         self.assertEqual(sorted(set(marker['files']) - set(old_marker['files'])),
-                         sorted([*added, 'scripts/cost_rollup.py', 'scripts/cost_archive.py']))
+                         sorted([*added, *FIRST_SHIPPED_IN_080]))
         self.assertEqual(self.listing(installed), sorted([*installer.FILES, installer.MARKER]))
         result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode', '--check'],
                                 env=env, capture_output=True, text=True)
