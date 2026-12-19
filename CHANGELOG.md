@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.1 — 2026-12-19
+
+本条补记 `0.8.0` 发布说明定稿之后合入 main 的变更（PR #20–#24），只记已合并的代码与文档事实。`0.8.1` 的安装与验收结果尚未产生，待安装完成后另行补记。
+
+- 工作流校验与登记（PR #20；pcfw #7 B）：`scripts/workflow.py` 把需要绑定原始条件与验收的阶段改为由评审轴推导的 `ACCEPTANCE_STAGES`（两轴评审与 close），不再在各处手写同一份列表；`stage-complete --cost` 要求 `basis` 为非空字符串、用量为有限非负数（NaN 与无穷不再通过），读不到时的提示改为说明各部分的写法；失败登记收口为 `register_failure`，一次写入阶段状态、错误、阻塞原因与 attempt 历史。`tests/test_workflow.py` 补对应用例。
+- 证据工具（PR #21；pcfw #13 SPEC-1/2/3）：`scripts/evidence.py` 的 v2 检查除已提交的 HEAD 配置外，还要求 `trusted_executables.json` 在索引与工作树中与 HEAD 一致，仅暂存（staged-only）的修改、删除或冲突一律 fail-closed 拒绝并给出恢复命令；`verify_check` 对未给出预期提交的 v2 结果改为绑定仓库当前 HEAD，早于后来提交的记录视为过期；finish 的来源记录（provenance）补测试。`docs/TOOLS.md` 同步一句，`tests/test_merge_gate.py`、`tests/test_v2_trusted_steps.py` 补用例。
+- 子上下文命名与文案（PR #22；pcfw #7、#13）：`scripts/zcode_reading.py` 把子上下文相关的常量与函数改为 child 命名（`CHILD_SESSION_PREFIX`、`child_request`、`child_turn`；会话前缀 `sess_subagent_agent_` 的取值不变），`--json` 输出里子上下文的 `kind` 由 `subagent` 改为 `child`；`scripts/cost_rollup.py`、`scripts/cost_archive.py` 同步改用新常量名，取值与聚合口径不变。读数口径、退出码与其余输出键不变；面向使用者的变更说明与边界用例见下方 `0.8.0` 条目内的两条补记（PR #23 写入）。`docs/ZCODE.md` 同步，`tests/test_zcode_reading.py`、`tests/test_workflow.py` 收紧断言。
+- 评审 follow-up（PR #23；pcfw #7 Low1–Low4）：README 同步测试计数，`docs/ZCODE.md` 的 DB 评估一节只留结论，`tests/test_zcode_reading.py` 新增 2 项子上下文 transcript 边界用例；本文件在 `0.8.0` 条目内补记上面两条。
+- 压缩执行者与换新等效恢复（PR #24；pcfw #8 首期）：新增 [ADR-0004](docs/adr/0004-main-session-owns-compaction-rotate-as-recovery.md)，决定压缩由主会话里的 Agent 发起与复核、宿主执行，换新作为获批的恢复路径；新增[验收样例](docs/ACCEPTANCE.md)。`WORKFLOW.md`、`docs/CONTEXT.md`、`docs/EXECUTION.md`、`docs/TOOLS.md`、`docs/ZCODE.md`、`GLOSSARY.md` 与 ADR-0001、ADR-0003 同步，`scripts/install.py` 的 `FILES` 登记上述两份新文档（37 → 39 个受管文件），`tests/test_context_acceptance.py` 新增验收用例，README 与文档契约测试同步计数。
+- 打包与升级路径：VERSION 递增至 `0.8.1`。当前受管文件白名单共 39 个，测试 371 项（`tests/` 下测试函数数，与 README 一致）；`scripts/workflow_rules.json` 在上述五个 PR 中未改。从版本号同为 `0.7.2` 的安装副本（26 个或 35 个受管文件）升级到 `0.8.1` 走与 `0.8.0` 相同的路径，重跑 `python3 scripts/install.py --target zcode`：旧 marker 的文件是新清单的子集，直接升级，旧目录备份到状态目录的 `0.7.2/`。`0.8.1` 的全新安装、由 `0.7.2` 升级与两机共享安装的实际结果尚未验证，待安装完成后补记。
+- 验证记录（devbox，Python 3.14，2026-12-19）：定向运行 `tests.test_v2_docs`、`tests.test_v11_docs`、`tests.test_install`、`tests.test_cli_help`、`tests.test_pr1_tools` 共 81 项，全部通过，耗时约 30 秒。VERSION 递增后的第一遍运行有 2 项失败（`test_install_ships_glossary_and_check_matches_marker`、`test_upgrade_from_072_26_file_layout_keeps_the_old_copy_as_backup`），原因是断言写死了 `INSTALLED 0.8.0` 与 marker 版本 `0.8.0`，而检出现在报 `INSTALLED 0.8.1`；本提交把 `tests/test_install.py` 里对当前检出断言的 3 处版本号（连同 2 行注释）同步为 `0.8.1` 后通过，未增减测试函数。测试按 `tests/` 下测试函数计 371 项，与 README 一致；全量 371 项未在本机重跑，由 CI 给出。`0.8.1` 的全新安装、由 `0.7.2` 升级与两机共享安装的实际安装结果仍待安装后补记（见上一条）。
+
 ## 0.8.0 — 2026-12-18
 
 - 成本工具（PR #14、PR #16；事项 163）：`scripts/cost_rollup.py` 只读聚合 ZCode 逐请求记录为一份稳定 JSON，主会话与辅助请求分列，辅助请求在 model-io 记录里缺失时合计是下界；`--stage-cost` 产生阶段边界的累计用量，供 `stage-complete --cost` 的 `cumulative` 字段使用。`scripts/cost_archive.py` 把逐请求读数留存到状态目录（`archive`、`verify`、`cleanup` 与带 `--root`/`--host` 的 `rollup`），宿主删掉记录文件后仍可复算；归档条目与活记录按请求键合并，一条记录只计一次，合计跨宿主。口径以 [成本口径](docs/COST.md) 为唯一契约；两个脚本只读宿主记录，不改 `scripts/evidence.py`、`scripts/workflow.py` 的行为。
