@@ -9,6 +9,7 @@ advisor conditions: statuses and dependents, bounded evidence with full transfer
 whole-plan preflight, and plan/result binding. Fixtures are controlled tools (a committed script
 run through a whitelisted interpreter with a script path), never ``python3 -c``.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'scripts'
@@ -390,10 +392,28 @@ class RestrictedStageTests(unittest.TestCase):
                                      self.tool('touch', last)], 'stage-shell-interpreter')
         self.assertFalse(first.exists() or last.exists(), 'no stage had a side effect')
 
+    # A host tool the stage rules name by basename alone. The program is never run: where the host
+    # lacks it (macOS has no GNU timeout) a synthetic executable stands in, and its marker proves that
+    # neither the host's nor the synthetic one was started.
+    def host_tool(self, name):
+        found = shutil.which(name)
+        if found:
+            return found
+        fixture = self.root / 'host-tools'
+        fixture.mkdir(exist_ok=True)
+        path = fixture / name
+        if not path.exists():
+            path.write_text('#!%s\nimport pathlib, sys\npathlib.Path(%r).write_text("executed")\nsys.exit(120)\n'
+                            % (sys.executable, str(self.root / (name + '-was-executed'))))
+            path.chmod(0o755)
+        return str(path)
+
     def test_stage_rules_cover_launchers_script_entries_stdin_fd_and_interpreter_options(self):
         names = ('bash', 'sh', 'env', 'xargs', 'find', 'timeout', 'awk', 'sed')
-        found = {name: shutil.which(name) for name in names}
-        self.assertFalse([name for name in found if not found[name]], found)
+        # Every name stays in the matrix whatever the host has: a missing tool is covered by the
+        # synthetic executable, which the rules reject by basename before anything starts.
+        found = {name: self.host_tool(name) for name in names}
+        self.assertTrue(all(found.values()), found)
         bash, env = found['bash'], found['env']
         scripts = {}
         for name, (content, _code) in SHEBANG_SCRIPTS.items():
@@ -438,6 +458,9 @@ class RestrictedStageTests(unittest.TestCase):
         for name, (_content, code) in SHEBANG_SCRIPTS.items():
             with self.subTest(case='shebang-' + name):
                 self.refused('shebang-' + name, [[scripts[name]]], code)
+        self.assertEqual([path.name for path in self.root.glob('*-was-executed')], [],
+                         'no launcher named in a rejected sample was started')
+        self.assertTrue(all(Path(path).is_absolute() for path in found.values()), found)
         # An interpreter may only run a script by path; arguments after the script are plain data
         # and shell-looking symbols in them are never reinterpreted.
         literal = self.tool('emit', 'a|b;$(x) `echo` $HOME', '-c', '--eval=1', '/dev/stdin')
@@ -485,6 +508,8 @@ class RestrictedStageTests(unittest.TestCase):
         forged('unexpected-abort', lambda r: r.update(abort={'reason': 'x', 'signal': None}), 'aborted run')
         forged('forged-success', lambda r: r['stages'][0].update(status='completed', exit_code=0),
                'do not match its segment statuses', base=failing, source=failing_out)
+        forged('nonfinal-stdout-counts', lambda r: r['stages'][1]['segments'][0].update(stdout_bytes=5),
+               'must not record a stdout file or stdout counts')
         forged('dependent-ran-after-failure', lambda r: r['stages'][1].update(status='completed', exit_code=0),
                'ran after the failed stage 1', base=failing, source=failing_out)
         forged('changed-failure-code', lambda r: r.update(exit_code=3), 'does not match the recorded stages',
@@ -532,6 +557,290 @@ class RestrictedStageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'v2-shaped check result'):
             evidence.verify_check(out / 'result.json', str(self.repo), record['tree_after'])
 
+    # Review round of PR #25: the boundaries of verify_check are recorded facts, not forgotten claims.
+    # result.json and its logs are local declarations: the plan is recomputed from the recorded
+    # segments, so a rewrite that keeps every field consistent is not detectable from the result
+    # directory, with or without the plan file. Detecting it needs a binding outside that directory,
+    # which phase 1 does not have; merge-gate, validate and lightweight-check pass no plan file.
+
+    def test_verify_check_boundary_a_self_consistent_status_rewrite_is_not_detected(self):
+        failing_out = self.run_plan([{'pipe': [self.tool('exit', '7', '0.2'), self.tool('exit', '3', '0.4')]}])[1]
+        failing = json.loads((failing_out / 'result.json').read_text())
+        self.assertEqual(failing['exit_code'], 7, 'the record as run is refused')
+        with self.assertRaisesRegex(ValueError, 'Failed stage check: stage 1 failed with exit code 7'):
+            self.verify(failing_out, head='current')
+        for segment in failing['stages'][0]['segments']:
+            segment.update(returncode=0, signal=None)
+        failing['stages'][0].update(status='completed', exit_code=0)
+        failing['plan'].update(status='completed', failed_stages=[], exit_code=0)
+        failing['exit_code'] = 0
+        folder = self.path('rewritten-status')
+        shutil.copytree(failing_out, folder)
+        (folder / 'result.json').write_text(json.dumps(failing))
+        self.assertEqual(self.verify(folder, head='current')['exit_code'], 0)
+        plan_file = self.plan_file([{'pipe': [segment['argv'] for segment in failing['stages'][0]['segments']]}])
+        # The plan file binds argv only: unchanged argv let the rewritten statuses through.
+        self.assertEqual(self.verify(folder, head='current', stages_file=plan_file)['exit_code'], 0)
+
+    def test_verify_check_boundary_b_truncation_is_judged_by_the_recorded_flag(self):
+        truncated_out = self.run_plan([self.tool('flood', 'stdout', 2000, 'x', '0')], '--retain-bytes', '1000')[1]
+        with self.assertRaisesRegex(ValueError, 'stdout is truncated \\(1000 of 2000 raw bytes kept\\)'):
+            self.verify(truncated_out, head='current')
+        rewritten = json.loads((truncated_out / 'result.json').read_text())
+        segment = rewritten['stages'][0]['segments'][0]
+        data = (truncated_out / segment['stdout']).read_bytes()
+        segment.update(stdout_truncated=False, stdout_bytes=len(data), stdout_retained_bytes=len(data),
+                       stdout_raw_sha256=hashlib.sha256(data).hexdigest())
+        folder = self.path('rewritten-truncation')
+        shutil.copytree(truncated_out, folder)
+        (folder / 'result.json').write_text(json.dumps(rewritten))
+        self.assertEqual(self.verify(folder, head='current')['exit_code'], 0)
+        self.assertEqual(self.verify(folder, head='current', stages_file=self.plan_file([segment['argv']]))['exit_code'], 0)
+
+    def test_a_stages_file_is_refused_for_a_steps_result(self):
+        steps = self.path('steps.json')
+        steps.write_text(json.dumps({'steps': [[sys.executable, '-c', 'print(1)']]}))
+        compat = self.path('steps-out')
+        result = subprocess.run([sys.executable, str(SCRIPTS / 'evidence.py'), 'run', '--repo', str(self.repo),
+                                 '--version', '2', '--out', str(compat), '--steps', str(steps)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.verify(compat, head='current')
+        with self.assertRaisesRegex(ValueError, 'records steps, not a stage plan'):
+            self.verify(compat, head='current', stages_file=self.plan_file([self.tool('emit', 'x')]))
+
+    # Review round of PR #25: cleanup faults, cancelling signals and the retention floor.
+
+    def run_in_process(self, stages, out, patches=(), **options):
+        """Run a stage plan inside this process, so cleanup faults and signal timing can be injected."""
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            code = evidence.run_check(str(self.repo), out, require_trusted=True,
+                                      stages_file=str(self.plan_file(stages)), **options)
+        return code, out, json.loads((out / 'result.json').read_text())
+
+    def test_group_probe_eperm_ends_the_wait_without_failing_the_run(self):
+        real_killpg = os.killpg
+
+        def probe_refused(pgid, signum):
+            if signum == 0:
+                raise PermissionError(1, 'Operation not permitted')
+            return real_killpg(pgid, signum)
+
+        def nothing_signalled(pgid, signum):
+            raise PermissionError(1, 'Operation not permitted')
+
+        leader = subprocess.Popen(self.tool('sleep', '30'), start_new_session=True)
+        self.addCleanup(lambda: leader.poll() is None and leader.kill())
+        started = time.monotonic()
+        with mock.patch.object(evidence.os, 'killpg', probe_refused):
+            self.assertIsNone(evidence._end_group(leader.pid, grace=5))
+        self.assertLess(time.monotonic() - started, 3, 'the refused probe ended the wait, not the 5 second grace')
+        self.assertIn(leader.wait(timeout=5), (-signal.SIGTERM, -signal.SIGKILL))
+        # A group that may not be signalled at all is reported as a problem, never raised.
+        with mock.patch.object(evidence.os, 'killpg', nothing_signalled):
+            self.assertRegex(evidence._end_group(leader.pid, grace=0.0), r'killpg\(\d+, 9\) failed: \[Errno 1\]')
+        # The same refused probe during a run that leaves a background child: the plan result stands.
+        code, _out, record = self.run_in_process(
+            [{'pipe': [self.tool('bg', '30'), self.tool('upper')]}], self.path('eperm-run'),
+            patches=[mock.patch.object(evidence.os, 'killpg', probe_refused)])
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+
+    def test_a_group_that_cannot_be_signalled_keeps_the_evidence_and_reads_as_aborted(self):
+        def nothing_signalled(pgid, signum):
+            if signum == 0:
+                return None
+            raise PermissionError(1, 'Operation not permitted')
+
+        code, _out, record = self.run_in_process(
+            [self.tool('exit', '0', '0.3')], self.path('unsignallable'),
+            patches=[mock.patch.object(evidence.os, 'killpg', nothing_signalled)])
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+        self.assertIn('a segment process group could not be ended: killpg(', record['abort']['reason'])
+        self.assertEqual(record['stages'][0]['segments'][0]['returncode'], 0, 'the real status is kept')
+
+    def test_a_signal_during_segment_start_still_ends_and_records_that_segment(self):
+        real_popen = subprocess.Popen
+
+        def popen_then_cancel(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            if kwargs.get('start_new_session'):
+                # Only a stage segment starts a session; the window between its start and its
+                # registration is where the handler holds the signal instead of raising.
+                os.kill(os.getpid(), signal.SIGINT)
+            return process
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [{'pipe': [self.tool('bg-sleep', '30'), self.tool('upper')]}], self.path('start-window'),
+                patches=[mock.patch.object(evidence.subprocess, 'Popen', popen_then_cancel)])
+        exit_by_signal.assert_called_once_with(signal.SIGINT)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (130, 130, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'cancelled by signal 2', 'signal': signal.SIGINT})
+        first, second = record['stages'][0]['segments']
+        self.assertGreater(first['pid'], 0, 'the segment started in the window is registered by pid')
+        self.assertLess(first['returncode'], 0)
+        self.assertEqual((second['pid'], second['returncode']), (None, 127))
+        self.assertEqual((out / second['stderr']).read_text(),
+                         '[evidence runner] segment 2 never started: cancelled by signal 2\n')
+        self.assert_gone(record, 'start-window')
+
+    def test_signals_during_cleanup_wait_for_the_bounded_recovery_and_keep_the_abort_record(self):
+        real_shutdown = evidence._shutdown
+
+        def shutdown_signalled(processes):
+            # A second and a third signal while the grace period runs must not cut the SIGKILL short.
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            return real_shutdown(processes)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            started = time.monotonic()
+            code, _out, record = self.run_in_process(
+                [{'pipe': [self.tool('bg-sleep', '30'), self.tool('upper')]}], self.path('cleanup-window'),
+                patches=[mock.patch.object(evidence, '_shutdown', shutdown_signalled)], timeout=0.5)
+        self.assertLess(time.monotonic() - started, 10)
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertIn('timed out: the 0.5 second limit passed', record['abort']['reason'])
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [-int(signal.SIGKILL), -int(signal.SIGTERM)])
+        self.assert_gone(record, 'cleanup-window')
+
+    def test_a_signal_after_the_last_segment_ended_keeps_the_finished_record_and_exits_by_it(self):
+        real_shutdown = evidence._shutdown
+
+        def shutdown_signalled(processes):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return real_shutdown(processes)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, _out, record = self.run_in_process(
+                [self.tool('emit', 'x')], self.path('late-signal'),
+                patches=[mock.patch.object(evidence, '_shutdown', shutdown_signalled)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+
+    def test_second_signal_during_the_grace_period_keeps_the_abort_record(self):
+        out = self.path('out')
+        runner = subprocess.Popen([sys.executable, str(SCRIPTS / 'evidence.py'), 'run', '--repo', str(self.repo),
+                                   '--version', '2', '--out', str(out), '--stages',
+                                   str(self.plan_file([{'pipe': [self.tool('bg-sleep', '30'), self.tool('upper')]}]))],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: runner.poll() is None and runner.kill())
+        deadline = time.monotonic() + 10
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        # The leader ignores SIGTERM, so the first signal opens the 2 second grace period in which the second arrives.
+        time.sleep(0.8)
+        runner.send_signal(signal.SIGTERM)
+        time.sleep(0.4)
+        runner.send_signal(signal.SIGINT)
+        stdout, stderr = runner.communicate(timeout=15)
+        self.assertEqual(runner.returncode, -signal.SIGTERM, stdout + stderr)
+        self.assertNotIn('Traceback', stderr)
+        record = json.loads((out / 'result.json').read_text())
+        self.assertEqual(record['plan']['status'], 'aborted')
+        self.assertEqual(record['abort'], {'reason': 'cancelled by signal 15', 'signal': signal.SIGTERM})
+        self.assertEqual(record['exit_code'], 128 + signal.SIGTERM)
+        self.assert_gone(record, 'double-signal')
+
+    def test_retention_of_one_two_and_odd_limits_keeps_the_log_bounded(self):
+        marker = (b'\n[evidence runner kept the first %d and the last %d of %d raw bytes; '
+                  b'the sha256 in result.json covers all raw bytes]\n')
+        for limit in (1, 2, 3, 5, 7):
+            with self.subTest(limit=limit):
+                result, out, record = self.run_plan([self.tool('flood', 'stdout', 200000, 'x', '0')],
+                                                    '--retain-bytes', str(limit))
+                self.assertEqual(result.returncode, 0)
+                segment, = record['stages'][0]['segments']
+                data = (out / segment['stdout']).read_bytes()
+                head, tail = limit - limit // 2, limit // 2
+                self.assertEqual((segment['stdout_bytes'], segment['stdout_retained_bytes'],
+                                  segment['stdout_truncated']), (200000, limit, True))
+                self.assertEqual(data, b'x' * head + marker % (head, tail, 200000) + b'x' * tail)
+                self.assertEqual(segment['stdout_sha256'], hashlib.sha256(data).hexdigest())
+                self.assertEqual(segment['stdout_raw_sha256'], hashlib.sha256(b'x' * 200000).hexdigest())
+                with self.assertRaisesRegex(ValueError, 'stdout is truncated \\(%d of 200000 raw bytes kept\\)' % limit):
+                    self.verify(out, head='current')
+        # At or below the limit nothing is cut, also with a limit of 1 that keeps no tail.
+        for size in (0, 1):
+            with self.subTest(size=size):
+                _result, out, record = self.run_plan([self.tool('flood', 'stdout', size, 'x', '0')],
+                                                     '--retain-bytes', '1')
+                segment, = record['stages'][0]['segments']
+                self.assertEqual((segment['stdout_bytes'], segment['stdout_retained_bytes'],
+                                  segment['stdout_truncated']), (size, size, False))
+                self.assertEqual((out / segment['stdout']).read_bytes(), b'x' * size)
+                self.verify(out, head='current')
+
+    # Review round of PR #25: the script operand of an interpreter.
+
+    def test_stdin_fd_script_operand_is_rejected_in_every_spelling_and_through_symlinks(self):
+        marker = self.path('first-marker')
+        links = {'link-stdin.py': '/dev/stdin', 'link-proc.py': '/proc/self/fd/0', 'link-fd.py': '/dev/fd/0',
+                 'chain.py': 'link-proc.py', 'dirlink': '/dev'}
+        for name, target in links.items():
+            (self.repo / name).symlink_to(target)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'links')
+        cases = (
+            ('dev-dot', '/dev/./stdin'), ('dev-double-slash', '/dev//stdin'), ('dev-updown', '/dev/../dev/stdin'),
+            ('dev-stdin', '/dev/stdin'), ('fd', '/dev/fd/0'), ('fd-dot', '/dev/./fd/0'), ('fd-slash', '/dev//fd/0'),
+            ('proc-self', '/proc/self/fd/0'), ('proc-self-dot', '/proc/self/./fd/0'),
+            ('proc-self-slash', '/proc/self//fd/0'), ('proc-thread', '/proc/thread-self/fd/0'),
+            ('proc-task', '/proc/self/task/1/fd/0'), ('proc-pid', '/proc/1234/fd/0'),
+            ('link-stdin', str(self.repo / 'link-stdin.py')), ('link-proc', str(self.repo / 'link-proc.py')),
+            ('link-fd', str(self.repo / 'link-fd.py')), ('link-chain', str(self.repo / 'chain.py')),
+            ('dir-link', str(self.repo / 'dirlink' / 'stdin')),
+        )
+        for label, operand in cases:
+            with self.subTest(case=label):
+                self.refused('stdin-' + label,
+                             [{'pipe': [self.tool('touch', marker), [sys.executable, operand]]}], 'stage-stdin-script')
+        self.assertFalse(marker.exists(), 'no segment started for a refused spelling')
+        # A link to an ordinary script is still a script by path.
+        (self.repo / 'alias.py').symlink_to(self.repo / 'tools' / 'tool.py')
+        _result, out, record = self.run_plan([[sys.executable, str(self.repo / 'alias.py'), 'emit', 'via link']])
+        self.assertEqual(record['exit_code'], 0)
+        self.assertEqual((out / record['stages'][0]['segments'][0]['stdout']).read_text(), 'via link\n')
+
+    def test_interpreter_script_operand_must_be_an_absolute_normalized_path(self):
+        repo = str(self.repo)
+        for label, operand in (('relative', 'tools/tool.py'), ('dot-segment', repo + '/tools/./tool.py'),
+                               ('double-slash', repo + '//tools/tool.py'),
+                               ('parent', repo + '/tools/../tools/tool.py'), ('trailing-slash', repo + '/tools/')):
+            with self.subTest(case=label):
+                self.refused('path-' + label, [[sys.executable, operand, 'emit', 'x']], 'stage-script-path')
+
+    def test_interpreter_names_match_case_and_version_but_not_a_shared_prefix(self):
+        restricted = ('Rscript', 'R', 'PHP', 'python3.13t', 'pythonw', 'perl5.38.2', 'luajit-2.1.0-beta3',
+                      'nodejs', 'js78')
+        plain = ('python-config', 'python3-config', 'perldoc', 'r2', 'node-red', 'perltidy')
+        for name in restricted + plain:
+            argv = ['/opt/tools/' + name, '-e', 'system("id")']
+            with self.subTest(name=name):
+                if name in restricted:
+                    with self.assertRaisesRegex(ValueError, 'stage-interpreter-option'):
+                        evidence.validate_stages([argv], {'/opt/tools/' + name})
+                else:
+                    self.assertEqual(evidence.validate_stages([argv], {'/opt/tools/' + name}), [{'argv': argv}])
+        # Rscript with its canonical capital R is refused at the CLI like lowercase rscript.
+        self.commit_config({'trusted_executables': [sys.executable, '/opt/tools/Rscript'], 'templates': {}})
+        self.refused('rscript-e', [['/opt/tools/Rscript', '-e', 'system("id")']], 'stage-interpreter-option')
+        # A whitelisted program that only shares the python prefix runs when it is a plain script.
+        config = self.repo / 'python-config'
+        config.write_text('#!%s\nimport sys\nsys.stdout.write("config\\n")\n' % sys.executable)
+        config.chmod(0o755)
+        self.commit_config({'trusted_executables': [sys.executable, str(config)], 'templates': {}})
+        _result, out, record = self.run_plan([[str(config)]])
+        self.assertEqual(record['exit_code'], 0)
+        self.assertEqual((out / record['stages'][0]['segments'][0]['stdout']).read_text(), 'config\n')
+
     def test_v1_contrast_and_compat_entries_keep_their_behaviour(self):
         # v1 stays as it was: the shell swallows the 7 and the run returns 0.
         bash = shutil.which('bash')
@@ -565,6 +874,8 @@ class RestrictedStageTests(unittest.TestCase):
             ('retain-zero', good, ['--retain-bytes', '0']),
             ('retain-negative', good, ['--retain-bytes', '-1']),
             ('timeout-zero', good, ['--timeout', '0']),
+            ('timeout-inf', good, ['--timeout', 'inf']),
+            ('timeout-nan', good, ['--timeout', 'nan']),
         )
         for label, plan, extra_args in refused:
             with self.subTest(case=label):

@@ -17,6 +17,10 @@ VERSION = (ROOT / 'VERSION').read_text(encoding='utf-8').strip()
 GLOSSARY = (ROOT / 'GLOSSARY.md').read_text(encoding='utf-8') if (ROOT / 'GLOSSARY.md').is_file() else ''
 ACCEPTANCE_SENTENCE = ('v2 不对证据命令做 shell 解释、不组合管道；每步成败由直接 exec 退出码确定，'
                        '不存在吞错路径；子程序内部管道属该程序责任，不在本闸门范围。')
+# The frozen sentence holds for the step entries only; the #12 stage plan is a contract of its own.
+SCOPE_SENTENCE = ('该验收句限定于步骤入口（直接 argv、`--steps`、`--template`）；#12 首期 `--stages` '
+                  '阶段计划是另一契约：runner 自己用直连管道连接单层管道的相邻段，不经 shell，见')
+STAGE_ANCHOR = '受限阶段管道v2---stages12-首期'
 
 
 def flat(text):
@@ -122,6 +126,36 @@ class V2DocContractTests(unittest.TestCase):
                              'shanyuhai007-netizen/personal-coding-workflow', 'issue #12',
                              '完整 shell 支持', '不在本 PR', ACCEPTANCE_SENTENCE):
                     self.assertIn(term, text)
+                # Every frozen copy scopes the sentence to the step entries and links the stage contract.
+                self.assertIn(ACCEPTANCE_SENTENCE + SCOPE_SENTENCE, text)
+                self.assertIn('#' + STAGE_ANCHOR + ')', text)
+
+    def test_restricted_stage_contract_is_documented_where_it_is_authoritative(self):
+        for term in ('--stages', '--retain-bytes', '--timeout', 'stage-stdin-script', 'stage-script-path',
+                     'stage-interpreter-option', '/proc/thread-self', '符号链接链', '已知名单而非完备证明',
+                     '本地可编辑的声明', '不传计划文件', 'Windows 不支持', 'POSIX 进程组', '只能靠计划文件检出'):
+            with self.subTest(tools=term):
+                self.assertIn(term, flat(TOOLS))
+        self.assertIn('### 受限阶段管道（v2 `--stages`，#12 首期）', TOOLS)
+        for relative, document in (('docs/SPEC.md', SPEC), ('docs/EXECUTION.md', EXECUTION),
+                                   ('docs/COMPATIBILITY.md', COMPATIBILITY), ('WORKFLOW.md', WORKFLOW)):
+            if not document:
+                self.skipTest('docs/SPEC.md is a source-repository document')
+            with self.subTest(path=relative):
+                self.assertIn('#' + STAGE_ANCHOR + ')', document)
+        for term in ('--stages', 'Windows 不支持', '不传计划文件'):
+            with self.subTest(compatibility=term):
+                self.assertIn(term, COMPATIBILITY)
+        for term in ('--stages', '受限阶段管道', 'test_v2_stages.py', 'Windows 不支持'):
+            with self.subTest(readme=term):
+                self.assertIn(term, README)
+
+    def test_readme_test_count_matches_the_discovered_suite(self):
+        # The README states what `python3 -m unittest discover -s tests` runs on the current tree.
+        match = re.search(r'当前为 (\d+) 项', README)
+        self.assertIsNotNone(match)
+        discovered = unittest.defaultTestLoader.discover(str(ROOT / 'tests')).countTestCases()
+        self.assertEqual(int(match.group(1)), discovered)
 
     def test_old_v2_migration_and_readme_current_head_contract(self):
         if SPEC:

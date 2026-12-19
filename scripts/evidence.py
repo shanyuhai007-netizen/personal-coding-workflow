@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -394,10 +395,15 @@ RESTRICTED_LAUNCHERS = frozenset((
     'setpriv', 'runuser', 'pkexec', 'unshare', 'nsenter', 'make', 'gmake', 'cmake', 'ninja',
     'npm', 'npx', 'cargo', 'pip', 'pip3'))
 INLINE_PROGRAM_TOOLS = frozenset(('awk', 'gawk', 'mawk', 'nawk', 'sed', 'gsed', 'ex', 'vim', 'nvim'))
-RESTRICTED_INTERPRETERS = ('python', 'perl', 'ruby', 'node', 'php', 'lua', 'tclsh', 'wish', 'expect',
-                           'rscript')
-FD_SCRIPT_PATHS = ('/dev/stdin', '/dev/fd', '/proc/self/fd')
-FD_SCRIPT_PREFIXES = ('/dev/fd/', '/proc/self/fd/')
+# A known list, not a proof: a program that is not named here is not refused by these rules.
+RESTRICTED_INTERPRETERS = frozenset((
+    'python', 'pythonw', 'pypy', 'perl', 'ruby', 'jruby', 'node', 'nodejs', 'js', 'gjs', 'php', 'php-cgi',
+    'lua', 'luajit', 'tclsh', 'wish', 'expect', 'rscript', 'r'))
+# The version part of an interpreter name: python3.13t, perl5.38.2 or luajit-2.1.0-beta3.
+INTERPRETER_VERSION = re.compile(r'-?\d+(?:[.\-][a-z]*\d[a-z0-9]*)*[a-z]?$')
+# A script read from stdin or a file descriptor: in a pipeline the upstream output would run as the program.
+FD_SCRIPT_PATHS = ('/dev/stdin', '/dev/fd')
+PROC_FD_SCRIPT_PATH = re.compile(r'/proc/[^/]+/(?:task/[^/]+/)?fd(?:/.*)?$')
 DEFAULT_RETAIN_BYTES = 65536
 TERMINATE_GRACE = 2.0
 STAGE_GUIDANCE = (
@@ -426,6 +432,54 @@ def _interpreter_names(argv0):
     except (OSError, ValueError):
         pass
     return names
+
+
+def _interpreter_root(name):
+    """The interpreter a program name stands for: case and version are dropped (Rscript, python3.13t).
+
+    python-config or perldoc stay what they are: only the whole name after its version part counts,
+    so the rule neither misses Rscript nor catches every program that starts with python. R keeps
+    its one-letter name, so r2 (radare2) is not taken for it.
+    """
+    name = name.lower()
+    root = INTERPRETER_VERSION.sub('', name)
+    return name if len(root) == 1 and len(name) > 1 else root
+
+
+def _is_fd_script_path(path):
+    """stdin or a file descriptor of this or another process, as named under /dev or /proc."""
+    return (path in FD_SCRIPT_PATHS or path.startswith('/dev/fd/')
+            or PROC_FD_SCRIPT_PATH.fullmatch(path) is not None)
+
+
+def _leads_to_fd_script(path):
+    """True when a script operand is an fd path or reaches one through any chain of symbolic links.
+
+    Each link is read as written and checked before its own target is followed, so a link to
+    /proc/self/fd/0 is caught even where that path resolves further to whatever stdin is here, and
+    a linked directory (repo/dev -> /dev) cannot name the fd path indirectly. A chain that cannot be
+    read or that loops is taken as a match: the operand cannot be shown to be an ordinary file.
+    """
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    current = os.path.normpath(path)
+    for _ in range(40):
+        if _is_fd_script_path(current):
+            return True
+        component = current
+        while component not in ('', '/'):
+            if os.path.islink(component):
+                try:
+                    target = os.readlink(component)
+                except OSError:
+                    return True
+                rest = current[len(component):]
+                current = os.path.normpath(os.path.join(os.path.dirname(component), target) + rest)
+                break
+            component = os.path.dirname(component)
+        else:
+            return False
+    return True
 
 
 def _shebang_words(argv0):
@@ -467,16 +521,23 @@ def _validate_segment(argv, trusted, label):
         if len(shebang) > 1:
             raise _stage_reject('stage-shebang-option', detail + (
                 ' is a script whose #! line passes options (%s)' % ' '.join(shebang[1:])))
-    if any(name.startswith(RESTRICTED_INTERPRETERS) for name in names):
+    if any(_interpreter_root(name) in RESTRICTED_INTERPRETERS for name in names):
         # Options are refused outright (clusters such as -Ic can carry -c), and so is a script
         # read from stdin: in a pipeline that would run the upstream output as the script.
         if len(argv) < 2 or argv[1].startswith('-'):
             raise _stage_reject('stage-interpreter-option', detail + (
                 ' is an interpreter that takes no options here: write "interpreter /abs/script.py '
                 '[args]"; -c, -m, -e, --eval and every other interpreter option are rejected'))
-        if argv[1] in FD_SCRIPT_PATHS or argv[1].startswith(FD_SCRIPT_PREFIXES):
+        script = argv[1]
+        if _leads_to_fd_script(script):
             raise _stage_reject('stage-stdin-script', detail + (
-                ' reads its script from stdin or a file descriptor %r' % (argv[1],)))
+                ' reads its script from stdin or a file descriptor: %r is, or leads through symbolic '
+                'links to, /dev/stdin, /dev/fd/N or /proc/*/fd/N in any spelling' % (script,)))
+        if not _is_normalized_absolute_path(script):
+            raise _stage_reject('stage-script-path', detail + (
+                ' must name its script by an absolute normalized path (/abs/script.py), not %r: the '
+                'plan is checked before the run while a relative path would be read from the '
+                'repository root at run time' % (script,)))
     return list(argv)
 
 
@@ -571,10 +632,11 @@ def _verify_run_item(item, position, trusted, result_path, label, noun, allowed,
         name = item.get(stream)
         digest = item.get(stream + '_sha256')
         if stream == 'stdout' and not has_stdout:
-            if name is not None or digest is not None:
+            # A non-final segment writes into the pipe: none of its stdout fields may claim a stream.
+            if any(item.get(stream + suffix) is not None for suffix in STREAM_SUFFIXES):
                 raise ValueError(_trusted_message(
-                    '%s must not record a stdout file; only the final segment of a stage writes '
-                    'stdout (fail-closed)' % prefix))
+                    '%s must not record a stdout file or stdout counts; only the final segment of a '
+                    'stage writes stdout (fail-closed)' % prefix))
             continue
         if not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..'):
             raise ValueError('Result %s file name is invalid for %s %d' % (stream, noun, position))
@@ -763,6 +825,10 @@ def verify_check(result_path, repo, tree, head_value=None, require_trusted=False
             stages = None if stages_file is None else load_stages_file(stages_file, trusted)
             _verify_stage_result(result, trusted, result_path, stages)
         else:
+            if stages_file is not None:
+                raise ValueError(_trusted_message(
+                    'a stages file was given but the v2 check result records steps, not a stage plan; '
+                    'stages_file is compared with --stages results only (fail-closed)'))
             if not isinstance(steps, list) or not steps:
                 raise ValueError(_trusted_message(
                     'v2 check result steps must be a non-empty list of argv steps'))
@@ -855,46 +921,86 @@ class _StageAbort(Exception):
         self.signum = signum
 
 
-def _abort_on_signal(signum, _frame):
-    raise _StageAbort('cancelled by signal %d' % signum, 128 + signum, signum)
+class _Cancellation:
+    """A cancelling signal is held here and raised only where every started segment is registered.
+
+    The handler never raises: a signal that arrives while a segment is starting, or again while
+    another one is being cleaned up, waits for the next check instead of escaping between a
+    start and its registration or through the middle of the bounded SIGKILL recovery.
+    """
+
+    def __init__(self):
+        self.signum = None
+
+    def request(self, signum, _frame):
+        if self.signum is None:
+            self.signum = signum
+
+    def check(self):
+        if self.signum is not None:
+            raise _StageAbort('cancelled by signal %d' % self.signum, 128 + self.signum, self.signum)
 
 
-def _trap_termination():
+def _trap_termination(cancel):
     previous = {}
     if threading.current_thread() is threading.main_thread():
         for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
             number = getattr(signal, name, None)
             try:
                 if number is not None:
-                    previous[number] = signal.signal(number, _abort_on_signal)
+                    previous[number] = signal.signal(number, cancel.request)
             except (OSError, ValueError):
                 pass
     return previous
 
 
+def _exit_by_signal(signum):
+    """Leave with the cancelling signal, never with a status that reads as a finished run."""
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
 def _end_group(pgid, grace=TERMINATE_GRACE):
-    """Terminate what is left of a stage process group: TERM, a bounded wait, then KILL."""
+    """Terminate what is left of a stage process group: TERM, a bounded wait, then KILL.
+
+    Returns why the group could not be signalled, or None when it is gone or was ended. Cleanup is
+    best-effort and never raises: a probe that fails, because the group is gone or may not be
+    signalled from here (EPERM is seen on macOS while a leader is being reaped), ends the wait
+    instead of failing the run and taking the collected evidence with it.
+    """
+    problem = None
     for signum in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pgid, signum)
-        except (ProcessLookupError, PermissionError):
-            return
+        except ProcessLookupError:
+            return None
+        except OSError as exc:
+            # The group may still take the next signal: a group that refused TERM takes KILL.
+            problem = 'killpg(%d, %d) failed: %s' % (pgid, int(signum), exc)
+            continue
+        problem = None
         if signum is signal.SIGTERM and grace:
             deadline = time.monotonic() + grace
             while time.monotonic() < deadline:
                 try:
                     os.killpg(pgid, 0)
-                except ProcessLookupError:
-                    return
+                except OSError:
+                    break
                 time.sleep(0.01)
+    return problem
 
 
 def _shutdown(processes):
-    """End every started segment group within the grace period and reap the direct children."""
+    """End every started segment group within the grace period and reap the direct children.
+
+    Returns the groups that could not be ended; the caller turns those into an abort, so a run
+    keeps its evidence and never reads as clean while a managed process may be alive.
+    """
+    problems = []
     for process in processes:
         try:
             os.killpg(process.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
+        except OSError:
             pass
     deadline = time.monotonic() + TERMINATE_GRACE
     for process in processes:
@@ -903,8 +1009,14 @@ def _shutdown(processes):
         except subprocess.TimeoutExpired:
             pass
     for process in processes:
-        _end_group(process.pid, grace=0.0)
-        process.wait()
+        problem = _end_group(process.pid, grace=0.0)
+        if problem is not None:
+            problems.append(problem)
+        try:
+            process.wait(timeout=TERMINATE_GRACE)
+        except subprocess.TimeoutExpired:
+            problems.append('segment pid %d still runs after SIGKILL' % process.pid)
+    return problems
 
 
 class _Drain(threading.Thread):
@@ -936,9 +1048,11 @@ class _Drain(threading.Thread):
                 room = head_limit - len(head)
                 if room > 0:
                     head += chunk[:room]
-                tail += chunk
-                if len(tail) > tail_limit:
-                    del tail[:-tail_limit]
+                # An odd limit of 1 keeps no tail: nothing is appended, so the tail never grows unbounded.
+                if tail_limit:
+                    tail += chunk
+                    if len(tail) > tail_limit:
+                        del tail[:-tail_limit]
             self.kept = min(self.total, self.retain_bytes)
             self.truncated = self.total > self.retain_bytes
             log.write(head)
@@ -978,20 +1092,24 @@ def _segment_record(index, argv, returncode, pid, stream_drains, started_at, end
     return record
 
 
-def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout):
+def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, cancel):
     """Start the segments of one stage with direct exec; neighbours share one pipe and no shell.
 
     Returns (segment records, abort or None). Ordinary non-zero statuses are all collected before
     the stage is judged and no segment is killed at a first non-zero one; only a start failure,
-    the deadline or a cancelling signal ends segments early.
+    the deadline or a cancelling signal ends segments early. A cancelling signal is raised by
+    cancel.check() inside the try, so the shutdown below always holds every started segment and is
+    itself never interrupted: a signal that arrives meanwhile waits for the next check.
     """
     started, drains, clocks, ended = [], [], [], set()
     abort = None
     failure = None
+    problems = []
     read_fd = None
     last = len(argvs) - 1
     try:
         for index, argv in enumerate(argvs):
+            cancel.check()
             final = index == last
             prefix = 'stage-%d.seg-%d' % (position, index + 1)
             next_read = next_write = out_read = out_write = None
@@ -1027,13 +1145,16 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout):
             drains.append(stream_drains)
             started.append(process)
         while failure is None and any(process.returncode is None for process in started):
+            cancel.check()
             if deadline is not None and time.monotonic() >= deadline:
                 raise _StageAbort('timed out: the %s second limit passed' % timeout, 124)
             for index, process in enumerate(started):
                 if index not in ended and process.poll() is not None:
                     ended.add(index)
                     # A finished leader may leave background children holding pipe ends: end its group now.
-                    _end_group(process.pid)
+                    problem = _end_group(process.pid)
+                    if problem is not None:
+                        problems.append(problem)
             time.sleep(0.005)
     except _StageAbort as exc:
         abort = exc
@@ -1041,65 +1162,72 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout):
         _shutdown([process for index, process in enumerate(started) if index not in ended])
         raise
     # Leaders already reaped in the loop had their group ended there; the rest are ended now.
-    _shutdown([process for index, process in enumerate(started) if index not in ended])
-    for process in started:
-        process.wait()
+    problems += _shutdown([process for index, process in enumerate(started) if index not in ended])
     every_drain = [drain for stream_drains in drains for drain in stream_drains.values()]
     for drain in every_drain:
         drain.join(5)
     if abort is None and any(drain.is_alive() for drain in every_drain):
         abort = _StageAbort('a captured stream stayed open after every segment ended: a program '
                             'left the managed process group', 125)
+    if abort is None and problems:
+        abort = _StageAbort('a segment process group could not be ended: ' + '; '.join(problems), 125)
     ended_at = time.time()
     if failure is not None:
         abort = _StageAbort('segment %d could not start: %s' % (len(started) + 1, failure), 127)
-        clocks.extend([ended_at] * (len(argvs) - len(clocks)))
+    clocks.extend([ended_at] * (len(argvs) - len(clocks)))
     records = []
     for index, argv in enumerate(argvs):
         if index < len(started):
             process = started[index]
-            records.append(_segment_record(index + 1, argv, process.returncode, process.pid,
+            # A leader that outlived SIGKILL has no status; its pid stays on record with 127.
+            code = 127 if process.returncode is None else process.returncode
+            records.append(_segment_record(index + 1, argv, code, process.pid,
                                            drains[index], clocks[index], ended_at))
         else:
+            # A segment the stage never reached records 127 without a pid; its log says why.
             name = 'stage-%d.seg-%d.stderr.log' % (position, index + 1)
+            why = ('could not start: %s' % failure if index == len(started) and failure is not None
+                   else 'never started: %s' % abort)
             records.append(_segment_record(
                 index + 1, argv, 127, None,
-                {'stderr': _text_drain(out / name, ('[evidence runner] %s\n' % failure).encode())},
+                {'stderr': _text_drain(out / name, ('[evidence runner] segment %d %s\n' % (index + 1, why)).encode())},
                 clocks[index], ended_at))
     return records, abort
 
 
-def _run_stage_plan(repo, out, plan, timeout, retain_bytes):
+def _run_stage_plan(repo, out, plan, timeout, retain_bytes, cancel):
     """Run the stages in declaration order; a stage starts only when every earlier one exited 0.
 
-    Returns (stage records, plan summary fields, abort or None).
+    Returns (stage records, plan summary fields, abort or None). An aborted stage carries the
+    statuses of the segments that started and is not a failed stage: failed_stages lists only the
+    stages that ran to a non-zero end, so it is empty for every aborted plan.
     """
     started_at = time.monotonic()
     deadline = None if timeout is None else started_at + timeout
-    previous = _trap_termination()
     records = []
     abort = None
-    try:
-        for position, stage in enumerate(plan, 1):
-            shape = 'argv' if 'argv' in stage else 'pipe'
-            argvs = [stage['argv']] if shape == 'argv' else stage['pipe']
-            record = {'index': position, shape: [list(argv) for argv in argvs] if shape == 'pipe'
-                      else list(argvs[0])}
-            if abort is not None or (records and records[-1]['exit_code'] != 0):
-                # A dependent of an aborted or failed stage never starts.
-                record.update({'status': 'skipped', 'exit_code': None, 'segments': []})
+    for position, stage in enumerate(plan, 1):
+        shape = 'argv' if 'argv' in stage else 'pipe'
+        argvs = [stage['argv']] if shape == 'argv' else stage['pipe']
+        record = {'index': position, shape: [list(argv) for argv in argvs] if shape == 'pipe'
+                  else list(argvs[0])}
+        if abort is not None or (records and records[-1]['exit_code'] != 0):
+            # A dependent of an aborted or failed stage never starts.
+            record.update({'status': 'skipped', 'exit_code': None, 'segments': []})
+        else:
+            try:
+                segments, abort = _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, cancel)
+            except Exception as exc:
+                # _run_stage ended its groups before anything escaped it: the run keeps the evidence
+                # collected so far and ends as an aborted plan instead of an uncaught error.
+                segments, abort = [], _StageAbort('runner error in stage %d: %r' % (position, exc), 125)
+            if abort is not None:
+                record.update({'status': 'aborted', 'exit_code': None, 'segments': segments})
             else:
-                segments, abort = _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout)
-                if abort is not None:
-                    record.update({'status': 'aborted', 'exit_code': None, 'segments': segments})
-                else:
-                    code, _failed = stage_exit_code([segment['returncode'] for segment in segments])
-                    record.update({'status': 'completed' if code == 0 else 'failed',
-                                   'exit_code': code, 'segments': segments})
-            records.append(record)
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+                code, _failed = stage_exit_code([segment['returncode'] for segment in segments])
+                record.update({'status': 'completed' if code == 0 else 'failed',
+                               'exit_code': code, 'segments': segments})
+        records.append(record)
     failed = [record['index'] for record in records if record['status'] == 'failed']
     status = 'aborted' if abort is not None else ('failed' if failed else 'completed')
     exit_code = abort.code if abort is not None else (
@@ -1113,11 +1241,13 @@ def _run_trusted_steps(repo, out, plan, provenance, stages=None, timeout=None, r
     repo = outside_repo(repo, out)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
+    cancel = _Cancellation()
+    previous = _trap_termination(cancel) if stages is not None else {}
     try:
         before = code_tree(repo)
         overall_start = time.time()
         if stages is not None:
-            results, summary, abort = _run_stage_plan(repo, out, stages, timeout, retain_bytes)
+            results, summary, abort = _run_stage_plan(repo, out, stages, timeout, retain_bytes, cancel)
             overall_exit = summary['exit_code']
             record = {'steps': [], 'retain_bytes': retain_bytes, 'plan': summary, 'stages': results}
             if abort is not None:
@@ -1165,14 +1295,19 @@ def _run_trusted_steps(repo, out, plan, provenance, stages=None, timeout=None, r
             **record,
         })
         print(str(out / 'result.json'))
-        if stages is not None and abort is not None and abort.signum is not None:
-            # Leave with the cancelling signal, never with a status that reads as a finished run.
-            signal.signal(abort.signum, signal.SIG_DFL)
-            os.kill(os.getpid(), abort.signum)
+        # A signal that ended a segment, or one that arrived after the last segment had ended, is
+        # honoured once the result is written: the record stands and the exit status reports the cancel.
+        signum = (abort.signum if abort is not None and abort.signum is not None
+                  else cancel.signum) if stages is not None else None
+        if signum is not None:
+            _exit_by_signal(signum)
         return overall_exit if overall_exit >= 0 else 128 - overall_exit
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)
         raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, template=None,
@@ -1213,8 +1348,9 @@ def run_check(repo, out, argv=None, require_trusted=False, steps_file=None, temp
             'v2 run requires exactly one of: direct argv after --, --steps <file>, '
             '--template <name>, or --stages <file>'))
     if timeout is not None and (stages_file is None or isinstance(timeout, bool)
-                                or not isinstance(timeout, (int, float)) or not timeout > 0):
-        raise ValueError(_trusted_message('--timeout requires --stages and a positive number of seconds'))
+                                or not isinstance(timeout, (int, float)) or not 0 < timeout < float('inf')):
+        raise ValueError(_trusted_message(
+            '--timeout requires --stages and a positive finite number of seconds'))
     if retain_bytes is not None and (stages_file is None or type(retain_bytes) is not int
                                      or retain_bytes <= 0):
         raise ValueError(_trusted_message(
@@ -1612,7 +1748,7 @@ def add_evidence_parsers(sub, workflow=None):
     run.add_argument('--timeout', type=float,
                      help='Seconds after which a --stages pipeline is aborted: started stages are '
                           'killed and reaped, the aborted plan is recorded and the run fails '
-                          '(v2 --stages only)')
+                          '(v2 --stages only; a positive finite number)')
     run.add_argument('--retain-bytes', type=int,
                      help='Raw bytes kept per captured stdout/stderr stream of a --stages run, split between the first and the last half (default %d); more is counted, digested and marked truncated, and a truncated stream never verifies as a passing check (v2 --stages only)'
                      % DEFAULT_RETAIN_BYTES)
@@ -1710,7 +1846,9 @@ def main():
             return doctor(args)
         if args.command == 'lightweight-check':
             return lightweight_check(args)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, StopIteration) as exc:
+    except (_StageAbort, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError,
+            StopIteration) as exc:
+        # A stage abort that still reaches here (it is handled where the plan ran) is an error, not a traceback.
         print('ERROR: ' + str(exc), file=sys.stderr)
         return 2
 
