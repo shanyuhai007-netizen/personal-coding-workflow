@@ -51,7 +51,7 @@ python3 scripts/evidence.py stage-complete /evidence/task.json --stage implement
 
 每项所需组件先登记事件，再提交一份receipt；无专业组件用 obligation `output`，此时不需要事件文件，也不带 `--source`（读 WORKFLOW 等流程文档不是组件回执）；组件回执创建时即核对登记的规范源路径；登记的源必须是组件文档（[来源登记](COMPONENTS.md#来源登记)），plan 登记与修订、doctor、component-event、stage-receipt 和回执核验一律拒绝本工作流文档、其改名副本、工具安装目录内的文件和其他文件名。component-event 的 `--proof` 必须是实际执行证据（红绿日志、评审报告等），本工作流自身文档（含改名副本）与组件源文件副本会被拒绝。`--event` 可省略：省略时组件义务自动选用本任务最新登记的同阶段、同组件、同 mode 成功事件；显式传入时必须是 component-event 产出的 JSON。native只能来自宿主事件；read/reuse手工事件标为agent声明并关联执行核验文件。事件必须登记于当前任务且与任务、阶段、组件、模式、规范源路径/hash相符。ZCode开始观察后，手工事件不能替代宿主事件。证明文件和receipt仍是调用者声明，不能证明思考质量。输入选择与结论有关文件；最终 verify、两轴评审及close自动绑定完整Git树。实现阶段选有关文件，后续无关改动不会让历史事实永久失效。preflight 绑定基线提交（须留在当前历史中）、核验工具、规则与所读依赖文件（`--input`/`--pin-input`）：纯实现改树或新增提交不失效，基线被改写、工具升级、规则或依赖文件变化才重跑；核验工具按模块名比对当前运行工具的 hash，记录中的旧路径不再是依据——换用改动过的副本即失效，内容未变的副本或原工具照常通过；未给依赖文件则绑定完整树。`--pin-input` 必须在检查之前确定。命令输出直接重定向落盘（`>> 日志 2>&1`），退出码单独回显进日志，不经 tee 转手。
 
-关键检查用 `run` 直接传 argv（不经 shell；不要把检查写成 `| tee`/`| tail`，完整输出由 `run` 写入 `output.log`）；v2 记录检查加 `--version 2`，步骤只能是 argv 字符串数组且每步 `argv[0]` 必须精确等于被检仓库根 `trusted_executables.json` 中 `trusted_executables` 列出的绝对路径；多步检查用 `--steps <json>`（`{"steps": [["/abs/exe", "arg"], ...]}`，每步独立 argv 列表），仓库配置的固定 argv 数组模板可用 `--template <name>`：
+关键检查用 `run` 直接传 argv（不经 shell；不要把检查写成 `| tee`/`| tail`，完整输出由 `run` 写入 `output.log`）；v2 记录检查加 `--version 2`，步骤入口只能是 argv 字符串数组且每步 `argv[0]` 必须精确等于被检仓库根 `trusted_executables.json` 中 `trusted_executables` 列出的绝对路径；多步检查用 `--steps <json>`（`{"steps": [["/abs/exe", "arg"], ...]}`，每步独立 argv 列表），仓库配置的固定 argv 数组模板可用 `--template <name>`：
 
 ```sh
 python3 scripts/evidence.py run --repo /project --out /evidence/check-1 -- python3 -m unittest discover -s tests -v
@@ -178,4 +178,4 @@ acceptance 只登记观测及当前完整树，不授予完成；缺项可先登
 
 前端事实提取必须显式核对 ui / visual_change / interaction。视觉专项组件来源、预算、复用和最终树证据按 [视觉适配](VISUAL.md)；未提供事实不代表已经检查不适用。
 
-#12 首期受限版 A 的 v2 `run --stages` 阶段计划（顺序阶段、单层直连管道、首个非零汇总码、整计划预检、受限留存、限时收尾、计划摘要绑定）契约见 [受限阶段管道](TOOLS.md#受限阶段管道v2---stages12-首期)；v2 检查记录、`verify_check` 与 `merge-gate` 沿用同一核验路径，旧 v2 `steps` 结果和 v1 结果读取不变。结果文件是本地声明：`verify_check` 只拒绝与记录不一致的改写，自洽改写（含截断标记）不能仅凭结果文件检出，`merge-gate`、`validate`、`lightweight-check` 不传计划文件；`--stages` 依赖 POSIX 进程组与信号，Windows 不支持。
+#12 首期受限版 A 的 v2 `run --stages` 阶段计划（顺序阶段、单层直连管道、首个非零汇总码、整计划预检、受限留存、限时收尾、计划摘要绑定）契约见 [受限阶段管道](TOOLS.md#受限阶段管道v2---stages12-首期)；v2 检查记录、`verify_check` 与 `merge-gate` 沿用同一核验路径，旧 v2 `steps` 结果和 v1 结果读取不变。结果文件是本地声明：`verify_check` 只拒绝与记录不一致的改写，自洽改写（含截断标记）不能仅凭结果文件检出，`merge-gate`、`lightweight-check` 不传计划文件（`validate` 只核对任务记录里声明的旧检查的退出码、前后树与 `output.log` hash，不调用 `verify_check`）；`--stages` 依赖 POSIX 进程组与信号，Windows 不支持。

@@ -101,7 +101,7 @@ tags: [agents, coding, workflow]
 
 ## 5. 验证、评审与修复
 
-1. 执行与改动相称的静态检查、测试和构建。关键检查用 [证据工具](docs/TOOLS.md) 的 `run` 保存完整日志、命令与原退出码，优先直接 argv（不经 shell，不写 `| tee`/`| tail`）；v2 记录检查加 `--version 2`，只接受 argv 字符串数组步骤（`--steps` 多步独立列表；`--template` 使用仓库配置固定模板），每步 `argv[0]` 精确命中仓库根 committed regular file `trusted_executables.json` 的绝对路径；不接受 `command` 字符串、管道/重定向/通配/变量展开/命令替换或 shell 模板，子目录 `--repo`、符号链接、未跟踪/被忽略/与 HEAD 不一致的配置及缺少/空/非 UTF-8/含 NUL/坏配置 fail-closed；`result.json` 绑定 `repo_root`/`trusted_config` 并由 `verify_check`/`merge-gate` 重算；直接 exec 逐步骤记录 stdout/stderr 与 returncode，任务成败由退出码确定；旧 v2 记录须迁移为 argv 步骤 + 仓库根 committed 配置，不可迁移写法拒绝并给指引。收集数量与实际通过数量分别记录。
+1. 执行与改动相称的静态检查、测试和构建。关键检查用 [证据工具](docs/TOOLS.md) 的 `run` 保存完整日志、命令与原退出码，优先直接 argv（不经 shell，不写 `| tee`/`| tail`）；v2 记录检查加 `--version 2`，步骤入口只接受 argv 字符串数组步骤（`--steps` 多步独立列表；`--template` 使用仓库配置固定模板；#12 首期 `--stages` 阶段计划是另一契约，见[受限阶段管道](docs/TOOLS.md#受限阶段管道v2---stages12-首期)），每步 `argv[0]` 精确命中仓库根 committed regular file `trusted_executables.json` 的绝对路径；不接受 `command` 字符串、管道/重定向/通配/变量展开/命令替换或 shell 模板，子目录 `--repo`、符号链接、未跟踪/被忽略/与 HEAD 不一致的配置及缺少/空/非 UTF-8/含 NUL/坏配置 fail-closed；`result.json` 绑定 `repo_root`/`trusted_config` 并由 `verify_check`/`merge-gate` 重算；直接 exec 逐步骤记录 stdout/stderr 与 returncode，任务成败由退出码确定；旧 v2 记录须迁移为 argv 步骤 + 仓库根 committed 配置，不可迁移写法拒绝并给指引。收集数量与实际通过数量分别记录。
 
    ```sh
    python3 scripts/evidence.py run --repo . --out /path/outside/repo/check -- python3 -m unittest discover -s tests -v

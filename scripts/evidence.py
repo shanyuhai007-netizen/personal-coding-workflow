@@ -446,8 +446,23 @@ def _interpreter_root(name):
     return name if len(root) == 1 and len(name) > 1 else root
 
 
+def _rule_names(program):
+    """The names a program answers to under the stage rules: its own basename and that of its link
+    target (the whole chain), each read the way an interpreter name is.
+
+    macOS keeps /dev and the system volume case-insensitive, so BASH, Bash and bash are one program
+    there, and a link whose own name says nothing (repo/bashlink -> /bin/bash) is known by its target.
+    """
+    return {_interpreter_root(name) for name in _interpreter_names(program)}
+
+
 def _is_fd_script_path(path):
-    """stdin or a file descriptor of this or another process, as named under /dev or /proc."""
+    """stdin or a file descriptor of this or another process, as named under /dev or /proc.
+
+    The path is case-folded first: macOS keeps /dev (devfs) case-insensitive, so /DEV/stdin,
+    /Dev/fd/0 and /PROC/self/fd/0 are the same files there as their lowercase spellings.
+    """
+    path = path.casefold()
     return (path in FD_SCRIPT_PATHS or path.startswith('/dev/fd/')
             or PROC_FD_SCRIPT_PATH.fullmatch(path) is not None)
 
@@ -497,7 +512,7 @@ def _shebang_words(argv0):
 def _validate_segment(argv, trusted, label):
     """One stage segment: a whitelisted program that neither interprets shell text nor hides segments."""
     _validate_argv(argv, trusted, label)
-    names = _interpreter_names(argv[0])
+    names = _rule_names(argv[0])
     detail = '%s argv[0] %r' % (label, argv[0])
     if names & RESTRICTED_SHELLS:
         raise _stage_reject('stage-shell-interpreter', detail + (
@@ -511,17 +526,19 @@ def _validate_segment(argv, trusted, label):
             ' takes its program text from an argument (awk, sed, vim, ...)'))
     shebang = _shebang_words(argv[0])
     if shebang:
-        head = os.path.basename(shebang[0])
-        if head in RESTRICTED_SHELLS:
+        # The #! interpreter is judged like argv[0] itself: by its link target and case-insensitively,
+        # so #!/bin/BASH and #!/repo/bashlink (-> /bin/bash) are shells as much as #!/bin/bash.
+        heads = _rule_names(shebang[0])
+        if heads & RESTRICTED_SHELLS:
             raise _stage_reject('stage-shell-interpreter', detail + (
                 ' is a script whose #! line starts %s' % shebang[0]))
-        if head in RESTRICTED_LAUNCHERS or head in INLINE_PROGRAM_TOOLS:
+        if heads & (RESTRICTED_LAUNCHERS | INLINE_PROGRAM_TOOLS):
             raise _stage_reject('stage-launcher-shebang', detail + (
                 ' is a script whose #! line starts %s' % shebang[0]))
         if len(shebang) > 1:
             raise _stage_reject('stage-shebang-option', detail + (
                 ' is a script whose #! line passes options (%s)' % ' '.join(shebang[1:])))
-    if any(_interpreter_root(name) in RESTRICTED_INTERPRETERS for name in names):
+    if names & RESTRICTED_INTERPRETERS:
         # Options are refused outright (clusters such as -Ic can carry -c), and so is a script
         # read from stdin: in a pipeline that would run the upstream output as the script.
         if len(argv) < 2 or argv[1].startswith('-'):
@@ -1103,6 +1120,19 @@ def _segment_record(index, argv, returncode, pid, stream_drains, started_at, end
     return record
 
 
+def _worsen(abort, reason, code=125):
+    """Abort with a reason and its code; an abort already held keeps its own reason first.
+
+    A group that could not be ended or a stream still open raises any earlier code to 125: a
+    managed process may be alive, so a timeout or a start failure alone must not name the result.
+    A start failure only sets 127 when nothing ended the stage before it, and a cancelling signal is
+    kept so the runner still exits by it.
+    """
+    if abort is None:
+        return _StageAbort(reason, code)
+    return _StageAbort('%s; %s' % (abort, reason), 125 if code == 125 else abort.code, abort.signum)
+
+
 def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, cancel):
     """Start the segments of one stage with direct exec; neighbours share one pipe and no shell.
 
@@ -1177,14 +1207,16 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     every_drain = [drain for stream_drains in drains for drain in stream_drains.values()]
     for drain in every_drain:
         drain.join(5)
-    if abort is None and any(drain.is_alive() for drain in every_drain):
-        abort = _StageAbort('a captured stream stayed open after every segment ended: a program '
-                            'left the managed process group', 125)
-    if abort is None and problems:
-        abort = _StageAbort('a segment process group could not be ended: ' + '; '.join(problems), 125)
+    # A problem found while ending the segments is never dropped in favour of the abort that led
+    # here: the reason keeps both, and the code says a managed process may still be alive (125).
+    if any(drain.is_alive() for drain in every_drain):
+        abort = _worsen(abort, 'a captured stream stayed open after every segment ended: a program '
+                               'left the managed process group')
+    if problems:
+        abort = _worsen(abort, 'a segment process group could not be ended: ' + '; '.join(problems))
     ended_at = time.time()
     if failure is not None:
-        abort = _StageAbort('segment %d could not start: %s' % (len(started) + 1, failure), 127)
+        abort = _worsen(abort, 'segment %d could not start: %s' % (len(started) + 1, failure), 127)
     clocks.extend([ended_at] * (len(argvs) - len(clocks)))
     records = []
     for index, argv in enumerate(argvs):

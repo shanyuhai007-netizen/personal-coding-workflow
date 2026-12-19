@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -707,6 +708,42 @@ class RestrictedStageTests(unittest.TestCase):
         self.assertIn('a segment process group could not be ended: killpg(', record['abort']['reason'])
         self.assertEqual(record['stages'][0]['segments'][0]['returncode'], 0, 'the real status is kept')
 
+    def test_a_cleanup_problem_keeps_the_earlier_reason_and_names_the_result_125(self):
+        # A group that cannot be signalled does not turn a finished run into an abort (above). Here
+        # the stage was already being aborted when cleanup failed: the timeout stays in the reason,
+        # and the code says a managed process may be alive instead of the timeout's 124. The segment
+        # ends by itself, so no process outlives the test whatever the refused signals say.
+        def nothing_signalled(pgid, signum):
+            if signum == 0:
+                return None
+            raise PermissionError(1, 'Operation not permitted')
+
+        code, _out, record = self.run_in_process(
+            [self.tool('sleep', '1.2')], self.path('timed-out-unsignallable'),
+            patches=[mock.patch.object(evidence.os, 'killpg', nothing_signalled)], timeout=0.3)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+        self.assertRegex(record['abort']['reason'],
+                         r'^timed out: the 0\.3 second limit passed; a segment process group could not '
+                         r'be ended: killpg\(\d+, 9\) failed')
+        self.assertIsNone(record['abort']['signal'])
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(_out, head='current')
+        # A start failure is 127 on its own; after a group that could not be ended the 125 stands.
+        broken = self.repo / 'tools' / 'not-executable'
+        broken.write_text('not a program\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'broken')
+        self.commit_config({'trusted_executables': [sys.executable, str(broken)], 'templates': {}})
+        code, _out, record = self.run_in_process(
+            [{'pipe': [self.tool('sleep', '1.2'), [str(broken)]]}], self.path('start-failure-unsignallable'),
+            patches=[mock.patch.object(evidence.os, 'killpg', nothing_signalled)])
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+        self.assertIn('could not be ended: killpg(', record['abort']['reason'])
+        self.assertIn('; segment 2 could not start', record['abort']['reason'])
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']], [0, 127])
+        self.assertIn(b'[evidence runner] segment 2 could not start',
+                      (_out / record['stages'][0]['segments'][1]['stderr']).read_bytes())
+
     def test_a_signal_during_segment_start_still_ends_and_records_that_segment(self):
         real_popen = subprocess.Popen
 
@@ -855,6 +892,102 @@ class RestrictedStageTests(unittest.TestCase):
         _result, out, record = self.run_plan([[sys.executable, str(self.repo / 'alias.py'), 'emit', 'via link']])
         self.assertEqual(record['exit_code'], 0)
         self.assertEqual((out / record['stages'][0]['segments'][0]['stdout']).read_text(), 'via link\n')
+
+    # Final review round of PR #25: macOS keeps /dev (devfs) case-insensitive, so /DEV/stdin is
+    # /dev/stdin there. The operands need not exist here: the rule judges the path as written,
+    # link by link, before anything starts.
+
+    def test_fd_script_operand_case_aliases_are_rejected_like_the_lowercase_spellings(self):
+        marker = self.path('first-marker')
+        links = {'DEV-link.py': '/DEV/stdin', 'Dev-fd-link.py': '/Dev/fd/0', 'chain.py': 'DEV-link.py',
+                 'DEV-dir': '/DEV', 'Dev-dir': '/Dev'}
+        for name, target in links.items():
+            (self.repo / name).symlink_to(target)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'case links')
+        cases = (
+            ('DEV-stdin', '/DEV/stdin'), ('Dev-stdin', '/Dev/stdin'), ('sTDIN', '/dev/STDIN'),
+            ('DEV-fd-0', '/DEV/fd/0'), ('Dev-fd-0', '/Dev/fd/0'), ('DEV-fd-1', '/DEV/fd/1'),
+            ('Dev-FD-1', '/Dev/FD/1'), ('DEV-dot', '/DEV/./stdin'), ('DEV-updown', '/DEV/../DEV/stdin'),
+            ('PROC-thread-self', '/PROC/thread-self/FD/0'),
+            ('link-DEV-stdin', str(self.repo / 'DEV-link.py')), ('link-Dev-fd', str(self.repo / 'Dev-fd-link.py')),
+            ('link-chain', str(self.repo / 'chain.py')), ('dir-DEV', str(self.repo / 'DEV-dir' / 'stdin')),
+            ('dir-Dev', str(self.repo / 'Dev-dir' / 'fd' / '0')),
+        )
+        for label, operand in cases:
+            with self.subTest(case=label):
+                self.refused('case-' + label,
+                             [{'pipe': [self.tool('touch', marker), [sys.executable, operand]]}, self.tool('emit', 'x')],
+                             'stage-stdin-script')
+        self.assertFalse(marker.exists(), 'no segment started for a case alias of an fd path')
+        # verify_check loads a supplied plan through the same rule, whatever result it is given.
+        _result, out, record = self.run_plan([self.tool('emit', 'ordinary script by path')])
+        self.assertEqual(record['exit_code'], 0)
+        self.verify(out, head='current', stages_file=self.plan_file([self.tool('emit', 'ordinary script by path')]))
+        for label, operand in cases[:6]:
+            with self.subTest(verify=label):
+                variant = self.plan_file([self.tool('emit', 'x'), [sys.executable, operand]])
+                with self.assertRaisesRegex(ValueError, 'stage-stdin-script'):
+                    self.verify(out, head='current', stages_file=variant)
+        self.verify(out, head='current', stages_file=self.plan_file([self.tool('emit', 'ordinary script by path')]))
+
+    def test_shebang_interpreter_is_judged_by_its_link_target_and_case(self):
+        bash, env = shutil.which('bash'), shutil.which('env')
+        self.assertIsNotNone(bash)
+        self.assertIsNotNone(env)
+        marker = self.path('shebang-marker')
+        (self.repo / 'bashlink').symlink_to(bash)
+        (self.repo / 'sub').mkdir()
+        (self.repo / 'sub' / 'bashrel').symlink_to('../bashlink')
+        (self.repo / 'envlink').symlink_to(env)
+        (self.repo / 'pylink').symlink_to(sys.executable)
+        repo = str(self.repo)
+        # (file, #! interpreter, rejection code or None to run)
+        scripts = (
+            ('case-sh', '/bin/SH', 'stage-shell-interpreter'),
+            ('case-bash', '/bin/BASH', 'stage-shell-interpreter'),
+            ('case-bash-mixed', '/bin/Bash', 'stage-shell-interpreter'),
+            ('link-bash', repo + '/bashlink', 'stage-shell-interpreter'),
+            ('link-bash-chain', repo + '/sub/bashrel', 'stage-shell-interpreter'),
+            ('link-bash-dotdot', repo + '/sub/../bashlink', 'stage-shell-interpreter'),
+            ('case-env', '/usr/bin/ENV', 'stage-launcher-shebang'),
+            ('link-env', repo + '/envlink', 'stage-launcher-shebang'),
+            ('case-awk', '/usr/bin/AWK', 'stage-launcher-shebang'),
+            ('case-sed', '/usr/bin/SED', 'stage-launcher-shebang'),
+            ('case-bash-option', '/bin/BASH -c', 'stage-shell-interpreter'),
+            ('plain-python', sys.executable, None),
+            ('link-python', repo + '/pylink', None),
+            ('link-python-dotdot', repo + '/sub/../pylink', None),
+        )
+        paths = {}
+        for name, interpreter, code in scripts:
+            path = self.repo / name
+            # A refused script would leave the marker behind had its interpreter run; an allowed one prints.
+            content = ('printf SHELL_RAN > %s\n' % shlex.quote(str(marker)) if code
+                       else 'import sys\nsys.stdout.write("via %s\\n")\n' % name)
+            path.write_text('#!' + interpreter + '\n' + content)
+            path.chmod(0o755)
+            paths[name] = str(path)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'shebang scripts')
+        self.commit_config({'trusted_executables': [sys.executable, *paths.values()], 'templates': {}})
+        for name, _interpreter, code in scripts:
+            with self.subTest(script=name):
+                if code:
+                    self.refused('shebang-' + name, [self.tool('touch', marker), [paths[name]]], code)
+                else:
+                    _result, out, record = self.run_plan([[paths[name]]])
+                    self.assertEqual(record['exit_code'], 0)
+                    self.assertEqual((out / record['stages'][0]['segments'][0]['stdout']).read_text(),
+                                     'via %s\n' % name)
+        self.assertFalse(marker.exists(), 'no shebang interpreter that is a shell or a launcher ran')
+        # argv[0] itself is read the same way: its case, a trailing version and its link target.
+        for argv0, code in (('/bin/BASH', 'stage-shell-interpreter'), ('/bin/Sh', 'stage-shell-interpreter'),
+                            ('/opt/tools/bash5', 'stage-shell-interpreter'), ('/usr/bin/ENV', 'stage-launcher'),
+                            ('/usr/bin/TIMEOUT', 'stage-launcher'), ('/usr/bin/AWK', 'stage-inline-program')):
+            with self.subTest(argv0=argv0):
+                with self.assertRaisesRegex(ValueError, code):
+                    evidence.validate_stages([[argv0, 'x']], {argv0})
 
     def test_interpreter_script_operand_must_be_an_absolute_normalized_path(self):
         repo = str(self.repo)
