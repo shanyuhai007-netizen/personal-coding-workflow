@@ -895,12 +895,13 @@ class RestrictedStageTests(unittest.TestCase):
 
     # Final review round of PR #25: macOS keeps /dev (devfs) case-insensitive, so /DEV/stdin is
     # /dev/stdin there. The operands need not exist here: the rule judges the path as written,
-    # link by link, before anything starts.
+    # link by link, before anything starts. The link names are created in the temp repo, which macOS
+    # also keeps case-insensitive: no two of them may differ by case alone.
 
     def test_fd_script_operand_case_aliases_are_rejected_like_the_lowercase_spellings(self):
         marker = self.path('first-marker')
         links = {'DEV-link.py': '/DEV/stdin', 'Dev-fd-link.py': '/Dev/fd/0', 'chain.py': 'DEV-link.py',
-                 'DEV-dir': '/DEV', 'Dev-dir': '/Dev'}
+                 'DEV-dir': '/DEV', 'Dev-fd-dir': '/Dev'}
         for name, target in links.items():
             (self.repo / name).symlink_to(target)
         self.git('add', '-A')
@@ -912,7 +913,7 @@ class RestrictedStageTests(unittest.TestCase):
             ('PROC-thread-self', '/PROC/thread-self/FD/0'),
             ('link-DEV-stdin', str(self.repo / 'DEV-link.py')), ('link-Dev-fd', str(self.repo / 'Dev-fd-link.py')),
             ('link-chain', str(self.repo / 'chain.py')), ('dir-DEV', str(self.repo / 'DEV-dir' / 'stdin')),
-            ('dir-Dev', str(self.repo / 'Dev-dir' / 'fd' / '0')),
+            ('dir-Dev', str(self.repo / 'Dev-fd-dir' / 'fd' / '0')),
         )
         for label, operand in cases:
             with self.subTest(case=label):
