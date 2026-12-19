@@ -177,12 +177,18 @@ class V2DocContractTests(unittest.TestCase):
                      'committed regular file', '符号链接', '未跟踪', '忽略', 'HEAD blob',
                      'repo_root', 'trusted_config', 'sha256', '迁移', 'issue #12',
                      'test_v2_trusted_steps.py', 'GitHub Actions', '8 项', '224 项', VERSION,
-                     '37 个受管文件', 'cost_rollup.py', 'cost_archive.py'):
+                     '39 个受管文件', 'cost_rollup.py', 'cost_archive.py'):
             with self.subTest(readme=term):
                 self.assertIn(term, readme)
         changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
         self.assertIn('## ' + VERSION, changelog)
         self.assertIn('224 项测试通过', changelog)
+
+    def test_readme_test_count_matches_the_suite(self):
+        # The suite has no generated tests, so its size is the number of test functions under tests/.
+        count = sum(len(re.findall(r'^\s+def test_\w+', path.read_text(encoding='utf-8'), re.M))
+                    for path in sorted((ROOT / 'tests').glob('test_*.py')))
+        self.assertRegex(flat(README), r'当前为 %d 项' % count)
 
     def test_no_generic_product_docs_or_errors_hardcode_a_specific_host(self):
         for path in (ROOT / 'WORKFLOW.md', ROOT / 'docs/EXECUTION.md', ROOT / 'docs/TOOLS.md',

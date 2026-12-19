@@ -62,6 +62,23 @@ python3 scripts/evidence.py stage-complete <task.json> --stage <阶段> --receip
 
 子上下文的用法：报结前在自己的上下文里运行 `python3 scripts/zcode_reading.py --json > <仓外证据目录>/cost-<票>.json`（读法见上，`last_request` 就是该子上下文的读数）；主会话登记该阶段完成时把每个子上下文的文件交给 `stage-complete --child-cost`，语义见[执行说明](EXECUTION.md#记录执行与阶段出口)的阶段成本一段。
 
+检查点用法：主会话在每个检查点（何时读见 [WORKFLOW §4](../WORKFLOW.md#派工模板) 的上下文与资源预算）带上会话 ID 运行 `python3 scripts/zcode_reading.py --session <主会话ID> --json`，输出存进仓外证据目录，再记录阶段、检查时间、输出的 `session`、`kind`、`source`、`completed_at`、`basis`、`last_request.tokens`、预计增量及依据、动作与证据指针。采信前核对四件事，缺一不可：①退出码 0；②输出的 `kind` 是 `main`；③输出的 `session` 等于任务记录或派单登记的预期主会话 ID——先从任务记录或派单取预期 ID 再比对，只和命令行里传入的 `--session` 比对不够，传错了 ID 时两者照样相等；④`completed_at` 晚于要核对的那一步（例如压缩完成回执）。任一项不满足都不能证明主读数，按下文「不能」的处理标未知并人工核对。换新阈值只看 `last_request.tokens`；累计用量由成本工具另算，见 [成本口径](COST.md)。
+
+异常示例（2026-12-19 在 devbox 上用合成记录运行本命令得到，会话 ID 与数字都是合成的；它只证明命令对这些记录的行为，不证明真实宿主的压缩或触发能力。完整输出留在仓外证据目录）：
+
+| 情形 | 传入 | 退出码与输出 | 能否当主读数 |
+|---|---|---|---|
+| 读到 | 主会话 `sess_…0001`，记录末条 main_turn 为 141200 | 0，`kind` 为 `main`，`last_request.tokens` 为 141200 | 能 |
+| 没有合格记录 | `sess_…0004`，文件里只有整轮累加和没有 inputTokens 的记录 | 1，`reason` 为 `no main_turn record with response.usage.inputTokens in …` | 不能 |
+| 记录缺失或为空 | 不存在的会话 ID；或文件为空 | 1，`reason` 为 `rollout file not found: …` 或 `record file is empty: …` | 不能 |
+| 身份未知 | 识别不出会话又没传 `--session` | 2，stderr 为 `Cannot tell which session this is; pass the id with --session`，stdout 仍是 unavailable 对象 | 不能 |
+| 错 ID | 主会话是 `sess_…0001`，却传入 `sess_…0002` | 0，但输出的 `session` 是 `sess_…0002`，读数 60000 属于另一个会话 | 不能 |
+| 子上下文 | `--session sess_subagent_agent_…` | 0，`kind` 为 `child` | 不能 |
+| 累计值 | 整轮累加记录，或成本文件里的 `cumulative` | 命令不选它们；它们是整轮或阶段累计，不是末次请求 | 不能 |
+| 来源过期 | 读数的 `completed_at` 早于要核对的步骤；或记录文件已被轮转 | 前者仍退出 0，但证明不了当前状态；后者退出 1 | 不能 |
+
+身份未知一行取自命令代码和 `tests/test_zcode_reading.py` 的既有用例：命令缺省时从父进程起向上最多查 6 层，合成进程表上第 6 层识别、第 7 层退出码 2。本机没有复现，因为工具命令的父 shell（第 1 层）参数里就带会话目录（2026-12-19 在 devbox 上用 `ps` 看到）。以上任一「不能」都把主读数标为未知并人工核对：不估数、不补零，读到的合法零值照常保留。输入下降本身不能证明压缩成功，成功的证据见 [WORKFLOW §4](../WORKFLOW.md#派工模板)。
+
 限制：
 
 - ZCode专用。宿主记录的格式没有文档约定；以上路径和字段是2026-12-02在ZCode 3.8.1上核对的，格式变了命令要跟着改。
