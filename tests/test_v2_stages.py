@@ -56,6 +56,11 @@ elif name == 'bg':
     child = subprocess.Popen([sys.executable, sys.argv[0], 'sleep', args[0]])
     err.write(b'%d\\n' % child.pid)
     err.flush()
+elif name == 'orphan':
+    child = subprocess.Popen([sys.executable, sys.argv[0], 'sleep', args[0], 'ignore-term'])
+    err.write(b'%d\\n' % child.pid)
+    err.flush()
+    time.sleep(float(args[1]))
 elif name == 'sleep':
     if len(args) > 1 and args[1] == 'ignore-term':
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -98,6 +103,19 @@ def alive(pid):
     except ProcessLookupError:
         return False
     return True
+
+
+class _Clock:
+    """The runner's clock: real time, then far past every deadline once ``passed`` is set."""
+
+    def __init__(self):
+        self.passed = False
+
+    def monotonic(self):
+        return time.monotonic() + (3600 if self.passed else 0)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
 
 
 class RestrictedStageTests(unittest.TestCase):
@@ -809,6 +827,416 @@ class RestrictedStageTests(unittest.TestCase):
                 patches=[mock.patch.object(evidence, '_shutdown', shutdown_signalled)])
         exit_by_signal.assert_called_once_with(signal.SIGTERM)
         self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+
+    # Issue #25 leftover: the wait loop judged the deadline and a cancelling signal before it took
+    # the statuses of the segments that had already exited, so a finished stage read as aborted
+    # (124 or 128+signal) and verify_check refused a check that had passed.
+
+    def patch_segments(self, after_poll):
+        """Patch Popen so a stage segment hides for one poll the exit its real poll found.
+
+        The segment really runs and really exits. The runner is told once that it still runs, and
+        ``after_poll(status)`` runs with the status the real poll found. The runner's next deadline
+        or cancel decision therefore falls after the exit and before it took the status: the window
+        of the race, met on every run instead of by timing.
+        """
+        real_popen = subprocess.Popen
+
+        class Segment:
+            def __init__(self, process):
+                self.process, self.hidden, self.pid = process, None, process.pid
+
+            def poll(self):
+                if self.hidden is not None:
+                    status, self.hidden = self.hidden, None
+                    return status
+                status = self.process.poll()
+                after_poll(status)
+                if status is not None:
+                    self.hidden, status = status, None
+                return status
+
+            @property
+            def returncode(self):
+                # The status stays hidden until the next poll takes it or the cleanup waits.
+                return None if self.hidden is not None else self.process.returncode
+
+            def wait(self, timeout=None):
+                self.hidden = None
+                return self.process.wait(timeout=timeout)
+
+            def __getattr__(self, name):
+                return getattr(self.process, name)
+
+        def popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            # Only a stage segment starts a session; git and other calls keep the real Popen.
+            return Segment(process) if kwargs.get('start_new_session') else process
+
+        return mock.patch.object(evidence.subprocess, 'Popen', popen)
+
+    def test_a_deadline_seen_after_every_segment_exited_keeps_the_completed_record(self):
+        clock = _Clock()
+
+        def exit_seen(status):
+            if status is not None:
+                clock.passed = True
+
+        code, out, record = self.run_in_process(
+            [self.tool('emit', 'x')], self.path('exited-before-deadline'),
+            patches=[self.patch_segments(exit_seen), mock.patch.object(evidence, 'time', clock)], timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+        self.assertNotIn('abort', record)
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']], [0])
+        self.verify(out, head='current')
+
+    def test_a_signal_in_the_unpolled_window_keeps_the_completed_record_and_exits_by_it(self):
+        def exit_seen(status):
+            if status is not None:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('emit', 'x')], self.path('exited-before-signal'), patches=[self.patch_segments(exit_seen)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+        self.assertNotIn('abort', record)
+        self.verify(out, head='current')
+
+    def test_a_deadline_seen_while_a_segment_still_runs_still_aborts_as_124(self):
+        clock = _Clock()
+
+        def still_running(status):
+            if status is None:
+                clock.passed = True
+
+        def exit_seen(status):
+            if status is not None:
+                clock.passed = True
+
+        patches = [self.patch_segments(still_running), mock.patch.object(evidence, 'time', clock)]
+        code, out, record = self.run_in_process(
+            [self.tool('sleep', '30')], self.path('live-at-deadline'), patches=patches, timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'timed out: the 5 second limit passed', 'signal': None})
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [-int(signal.SIGTERM)])
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+        self.assert_gone(record, 'live-at-deadline')
+        # A neighbour that already exited keeps its own status; the one still running ends the stage.
+        # The same clock again, wound back: the closure above passes the limit of this clock only.
+        clock.passed = False
+        started = time.monotonic()
+        patches = [self.patch_segments(exit_seen), mock.patch.object(evidence, 'time', clock)]
+        code, _out, record = self.run_in_process(
+            [{'pipe': [self.tool('emit', 'x'), self.tool('sleep', '30')]}], self.path('pipe-live-at-deadline'),
+            patches=patches, timeout=5)
+        self.assertLess(time.monotonic() - started, 2, 'the injected clock meets the limit long before the real timeout')
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [0, -int(signal.SIGTERM)])
+        self.assert_gone(record, 'pipe-live-at-deadline')
+
+    def test_a_signal_while_a_segment_still_runs_still_aborts_and_exits_by_it(self):
+        def still_running(status):
+            if status is None:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('sleep', '30')], self.path('live-at-signal'), patches=[self.patch_segments(still_running)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (143, 143, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'cancelled by signal 15', 'signal': signal.SIGTERM})
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+        self.assert_gone(record, 'live-at-signal')
+
+    # Review rounds of PR #27: --timeout is the limit of the whole plan. A segment still running
+    # when the round that reads the limit or a cancelling signal takes its statuses aborts its
+    # stage, and no further segment or stage starts once the limit passed. A segment that exited
+    # before that reap is recorded by its status and the stage keeps its record; only what comes
+    # after the limit is held back.
+
+    def patch_at_start(self, met_at_start):
+        """Patch Popen so ``met_at_start()`` runs right after a stage segment really started.
+
+        The limit or the signal is therefore read as pending while that segment still runs, met
+        on every run instead of by timing. Only a stage segment starts a session; git and other
+        calls keep the real Popen.
+        """
+        real_popen = subprocess.Popen
+
+        def popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            if kwargs.get('start_new_session'):
+                met_at_start()
+            return process
+
+        return mock.patch.object(evidence.subprocess, 'Popen', popen)
+
+    def limit_at_start(self):
+        """The runner's clock passes the limit as soon as a segment runs."""
+        clock = _Clock()
+        return [self.patch_at_start(lambda: setattr(clock, 'passed', True)),
+                mock.patch.object(evidence, 'time', clock)]
+
+    def patch_exit_before_reap(self, met_at_start):
+        """Patch Popen so the limit or a signal is met while the segment runs and the segment
+        exits before the round that reads it takes its status.
+
+        ``met_at_start()`` runs right after the real start, so the first round reads the limit or
+        the signal as pending. The poll of that round then waits for the real end and reports it:
+        the segment ran past the limit, exited, and the reap of the round that saw the limit takes
+        its status. Met on every run instead of by timing.
+        """
+        real_popen = subprocess.Popen
+
+        class Segment:
+            def __init__(self, process):
+                self.process, self.pid = process, process.pid
+
+            def poll(self):
+                return self.process.wait()
+
+            @property
+            def returncode(self):
+                return self.process.returncode
+
+            def wait(self, timeout=None):
+                return self.process.wait(timeout=timeout)
+
+            def __getattr__(self, name):
+                return getattr(self.process, name)
+
+        def popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            if kwargs.get('start_new_session'):
+                met_at_start()
+                return Segment(process)
+            return process
+
+        return mock.patch.object(evidence.subprocess, 'Popen', popen)
+
+    def limit_before_reap(self):
+        """The runner's clock passes the limit while the segment runs, before the reap takes its exit."""
+        clock = _Clock()
+        return [self.patch_exit_before_reap(lambda: setattr(clock, 'passed', True)),
+                mock.patch.object(evidence, 'time', clock)]
+
+    def test_a_segment_still_running_when_the_limit_is_read_aborts_the_stage_as_124(self):
+        code, out, record = self.run_in_process(
+            [self.tool('sleep', '30')], self.path('running-at-limit'),
+            patches=self.limit_at_start(), timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'timed out: the 5 second limit passed', 'signal': None})
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [-int(signal.SIGTERM)], 'it still ran when the abort was carried out')
+        self.assert_gone(record, 'running-at-limit')
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
+    def test_a_dependent_stage_never_starts_after_the_limit_passed(self):
+        marker = self.path('late-marker')
+        code, out, record = self.run_in_process(
+            [self.tool('sleep', '30'), self.tool('touch', marker)], self.path('dependent-after-limit'),
+            patches=self.limit_at_start(), timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual([stage['status'] for stage in record['stages']], ['aborted', 'skipped'])
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [-int(signal.SIGTERM)], 'it still ran when the abort was carried out')
+        self.assertEqual(record['stages'][1]['segments'], [])
+        self.assertFalse(marker.exists(), 'the dependent never ran after the limit passed')
+        self.assertEqual([name for name in os.listdir(out) if name.startswith('stage-2')], [])
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
+    def test_a_stage_recorded_as_the_limit_passed_still_never_starts_its_dependent(self):
+        # The limit passes as the real poll finds the exit; the next round reads the limit, takes
+        # the status it hid and keeps the record. The limit has passed, so the dependent never starts.
+        marker = self.path('boundary-marker')
+        clock = _Clock()
+
+        def exit_seen(status):
+            if status is not None:
+                clock.passed = True
+
+        patches = [self.patch_segments(exit_seen), mock.patch.object(evidence, 'time', clock)]
+        code, out, record = self.run_in_process(
+            [self.tool('emit', 'x'), self.tool('touch', marker)], self.path('dependent-at-limit'),
+            patches=patches, timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual([stage['status'] for stage in record['stages']], ['completed', 'skipped'])
+        self.assertEqual(record['abort'], {'reason': 'timed out: the 5 second limit passed', 'signal': None})
+        self.assertEqual(record['plan']['failed_stages'], [])
+        self.assertFalse(marker.exists(), 'the dependent never ran after the limit passed')
+        self.assertEqual([name for name in os.listdir(out) if name.startswith('stage-2')], [])
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
+    def test_a_signal_read_while_a_segment_still_runs_aborts_and_exits_by_it(self):
+        def signal_now():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('sleep', '30')], self.path('running-at-signal'),
+                patches=[self.patch_at_start(signal_now)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (143, 143, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'cancelled by signal 15', 'signal': signal.SIGTERM})
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [-int(signal.SIGTERM)], 'it still ran when the abort was carried out')
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
+    def test_a_segment_never_starts_once_the_limit_passed(self):
+        code, out, record = self.run_in_process(
+            [{'pipe': [self.tool('emit', 'x'), self.tool('sleep', '30')]}], self.path('limit-between-starts'),
+            patches=self.limit_at_start(), timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'timed out: the 5 second limit passed', 'signal': None})
+        first, second = record['stages'][0]['segments']
+        self.assertGreater(first['pid'], 0, 'the segment that started before the limit is registered by pid')
+        self.assertEqual((second['pid'], second['returncode']), (None, 127))
+        self.assertEqual((out / second['stderr']).read_text(),
+                         '[evidence runner] segment 2 never started: timed out: the 5 second limit passed\n')
+        self.assert_gone(record, 'limit-between-starts')
+
+    def test_the_abort_after_the_limit_ends_every_group_within_one_grace_period(self):
+        # The first segment ended leaving a child that ignores SIGTERM and the second ignores it
+        # itself: both are ended within one shared grace period, not one per reap. Only the stage
+        # plan is timed, so the checks before and after it on a slow host do not count.
+        clock = _Clock()
+
+        def exit_seen(status):
+            if status is not None:
+                clock.passed = True
+
+        spans = []
+        real_plan = evidence._run_stage_plan
+
+        def timed_plan(*args):
+            started = time.monotonic()
+            try:
+                return real_plan(*args)
+            finally:
+                spans.append(time.monotonic() - started)
+
+        patches = [self.patch_segments(exit_seen), mock.patch.object(evidence, 'time', clock),
+                   mock.patch.object(evidence, '_run_stage_plan', timed_plan)]
+        code, out, record = self.run_in_process(
+            [{'pipe': [self.tool('orphan', '30', '0.3'), self.tool('bg-sleep', '30')]}], self.path('one-grace'),
+            patches=patches, timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual(len(spans), 1)
+        self.assertLess(spans[0], 4, 'one grace period after the limit, not one per reap: %.2f s' % spans[0])
+        segments = record['stages'][0]['segments']
+        self.assertEqual([segment['returncode'] for segment in segments], [0, -int(signal.SIGKILL)])
+        self.assert_gone(record, 'one-grace')
+        for segment in segments:
+            self.assertFalse(alive(int((out / segment['stderr']).read_text().split()[-1])), 'background child')
+
+    # A segment that exited before the reap of the round that read the limit or the signal: the
+    # stage is recorded by the status that reap takes, and the limit only holds back what comes
+    # after it.
+
+    def test_a_segment_that_exited_before_the_reap_of_the_limit_round_keeps_the_stage_completed(self):
+        code, out, record = self.run_in_process(
+            [self.tool('exit', '0', '0.3')], self.path('exited-at-limit-reap'),
+            patches=self.limit_before_reap(), timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+        self.assertNotIn('abort', record)
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']], [0])
+        self.verify(out, head='current')
+
+    def test_a_final_stage_that_exited_before_the_reap_of_the_limit_round_keeps_the_plan_completed(self):
+        clock, starts = _Clock(), []
+
+        def last_stage_running():
+            starts.append(1)
+            if len(starts) == 2:
+                clock.passed = True
+
+        patches = [self.patch_exit_before_reap(last_stage_running), mock.patch.object(evidence, 'time', clock)]
+        code, out, record = self.run_in_process(
+            [self.tool('emit', 'x'), self.tool('exit', '0', '0.3')], self.path('final-stage-at-limit-reap'),
+            patches=patches, timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+        self.assertNotIn('abort', record)
+        self.assertEqual([stage['status'] for stage in record['stages']], ['completed', 'completed'])
+        self.verify(out, head='current')
+
+    def test_an_earlier_stage_that_exited_before_the_reap_of_the_limit_round_keeps_its_record(self):
+        # The stage keeps its completed record; the limit has passed, so its dependent never starts
+        # and the plan ends as the abort of 124.
+        marker = self.path('reap-marker')
+        code, out, record = self.run_in_process(
+            [self.tool('exit', '0', '0.3'), self.tool('touch', marker)], self.path('earlier-stage-at-limit-reap'),
+            patches=self.limit_before_reap(), timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'timed out: the 5 second limit passed', 'signal': None})
+        self.assertEqual([stage['status'] for stage in record['stages']], ['completed', 'skipped'])
+        self.assertEqual(record['plan']['failed_stages'], [])
+        self.assertFalse(marker.exists(), 'the dependent never ran after the limit passed')
+        self.assertEqual([name for name in os.listdir(out) if name.startswith('stage-2')], [])
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
+    def test_a_segment_that_exited_before_the_reap_of_the_signal_round_keeps_the_completed_record(self):
+        def signal_now():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('exit', '0', '0.3')], self.path('exited-at-signal-reap'),
+                patches=[self.patch_exit_before_reap(signal_now)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+        self.assertNotIn('abort', record)
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']], [0])
+        self.verify(out, head='current')
+
+    def test_a_failed_stage_keeps_its_code_when_the_limit_passes_before_its_dependent(self):
+        # The failure code comes first: the limit that passes afterwards does not turn the plan
+        # into the abort of 124; the dependent is skipped either way.
+        clock = _Clock()
+
+        def exit_seen(status):
+            if status is not None:
+                clock.passed = True
+
+        marker = self.path('failed-marker')
+        patches = [self.patch_segments(exit_seen), mock.patch.object(evidence, 'time', clock)]
+        code, out, record = self.run_in_process(
+            [self.tool('exit', '3'), self.tool('touch', marker)], self.path('failed-before-limit'),
+            patches=patches, timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (3, 3, 'failed'))
+        self.assertNotIn('abort', record)
+        self.assertEqual([stage['status'] for stage in record['stages']], ['failed', 'skipped'])
+        self.assertEqual(record['plan']['failed_stages'], [1])
+        self.assertFalse(marker.exists(), 'the dependent never ran after the failure')
+        self.assertEqual([name for name in os.listdir(out) if name.startswith('stage-2')], [])
+
+    def test_a_limit_met_between_pipe_segments_leaks_no_descriptor(self):
+        # The read end kept as the stdin of the segment that never started is the parent's alone:
+        # it is closed when the limit stops the stage between two segments, on every run.
+        def open_descriptors():
+            return len(os.listdir('/dev/fd'))
+
+        before = open_descriptors()
+        for _ in range(2):
+            code, _out, record = self.run_in_process(
+                [{'pipe': [self.tool('emit', 'x'), self.tool('sleep', '30')]}], self.path('limit-between-starts'),
+                patches=self.limit_at_start(), timeout=5)
+            self.assertEqual((code, record['plan']['status']), (124, 'aborted'))
+        self.assertLessEqual(open_descriptors(), before,
+                             'the read end of the pipe waiting for the second segment is closed')
 
     def test_second_signal_during_the_grace_period_keeps_the_abort_record(self):
         out = self.path('out')

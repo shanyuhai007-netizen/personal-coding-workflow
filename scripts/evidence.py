@@ -1044,6 +1044,9 @@ def _shutdown(processes):
     problems = []
     taken = set()
     for process in processes:
+        # A leader whose status a judging round already took is signalled by its pid as well: its
+        # group may still hold background children the segment left, and a group that is gone
+        # answers ESRCH, which ends the wait instead of failing the run.
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
@@ -1158,19 +1161,59 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
 
     Returns (segment records, abort or None). Ordinary non-zero statuses are all collected before
     the stage is judged and no segment is killed at a first non-zero one; only a start failure,
-    the deadline or a cancelling signal ends segments early. A cancelling signal is raised by
-    cancel.check() inside the try, so the shutdown below always holds every started segment and is
-    itself never interrupted: a signal that arrives meanwhile waits for the next check.
+    the deadline or a cancelling signal ends segments early. The limit is the limit of the whole
+    plan: no segment starts once it passed. Each round of the wait reads the limit and a
+    cancelling signal first and takes the statuses of the segments that already exited next, and a
+    limit that passed or a signal that is held aborts only a stage with a segment still running
+    after that: the segment ran after the limit passed or after the signal arrived, whatever it
+    does before the cleanup takes its status: the stage is recorded by the statuses the reap of
+    that round takes, so a segment found exited there counts as ended even though the limit passed
+    or the signal arrived after the previous round. A stage whose every segment ended is recorded
+    by its statuses and a signal seen afterwards only ends the runner. A cancelling signal is
+    raised by cancel.check() inside the try, so the shutdown below always holds every started
+    segment and is itself never interrupted: a signal that arrives meanwhile waits for the next
+    check.
     """
-    started, drains, clocks, ended = [], [], [], set()
+    started, drains, clocks, ended, groups_ended = [], [], [], set(), set()
     abort = None
     failure = None
     problems = []
     read_fd = None
     last = len(argvs) - 1
+
+    def close_unstarted(*fds):
+        """Close every pipe end the parent still holds for a segment that will not start.
+
+        The read end kept as the stdin of the next segment and the ends of a pipe cut short by a
+        failed start belong to the parent alone; an end handed to a drain thread is never closed.
+        """
+        nonlocal read_fd
+        for fd in (read_fd, *fds):
+            if fd is not None:
+                os.close(fd)
+        read_fd = None
+
+    def take_statuses(end_groups):
+        """Reap the segments that exited since the last round and end the groups they left.
+
+        A round that judges a passed limit or a held signal only takes the statuses: the groups
+        are then ended by the one shutdown below, which shares a single grace period.
+        """
+        for index, process in enumerate(started):
+            if index not in ended and process.poll() is not None:
+                ended.add(index)
+                if end_groups:
+                    # A finished leader may leave background children holding pipe ends: end its group now.
+                    groups_ended.add(index)
+                    problem = _end_group(process.pid)
+                    if problem is not None:
+                        problems.append(problem)
+
     try:
         for index, argv in enumerate(argvs):
             cancel.check()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _StageAbort('timed out: the %s second limit passed' % timeout, 124)
             final = index == last
             prefix = 'stage-%d.seg-%d' % (position, index + 1)
             next_read = next_write = out_read = out_write = None
@@ -1188,11 +1231,11 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
                     shell=False, executable=argv[0], start_new_session=True)
             except OSError as exc:
                 failure = exc
-                for fd in (read_fd, err_read, err_write, out_read, out_write, next_read, next_write):
-                    if fd is not None:
-                        os.close(fd)
-                read_fd = None
+                close_unstarted(err_read, err_write, out_read, out_write, next_read, next_write)
                 break
+            except BaseException:
+                close_unstarted(err_read, err_write, out_read, out_write, next_read, next_write)
+                raise
             # The parent keeps no end of a segment pipe, so a closed reader reaches its writer as EPIPE.
             for fd in (read_fd, err_write, out_write, next_write):
                 if fd is not None:
@@ -1206,24 +1249,35 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
             drains.append(stream_drains)
             started.append(process)
         while failure is None and any(process.returncode is None for process in started):
-            cancel.check()
-            if deadline is not None and time.monotonic() >= deadline:
-                raise _StageAbort('timed out: the %s second limit passed' % timeout, 124)
-            for index, process in enumerate(started):
-                if index not in ended and process.poll() is not None:
-                    ended.add(index)
-                    # A finished leader may leave background children holding pipe ends: end its group now.
-                    problem = _end_group(process.pid)
-                    if problem is not None:
-                        problems.append(problem)
+            # The limit and a cancelling signal are read before the statuses of this round, so a
+            # segment found running below ran after the limit passed or after the signal arrived.
+            pending = None
+            try:
+                cancel.check()
+            except _StageAbort as seen:
+                pending = seen
+            if pending is None and deadline is not None and time.monotonic() >= deadline:
+                pending = _StageAbort('timed out: the %s second limit passed' % timeout, 124)
+            # Every round takes the statuses of the segments that already exited before anything is
+            # judged, so a stage that ended is never aborted by a deadline or signal seen afterwards.
+            take_statuses(end_groups=pending is None)
+            if len(ended) == len(started):
+                break
+            if pending is not None:
+                # A segment still runs after the limit passed or after the signal arrived: the stage
+                # is aborted, and the cleanup ends it and records the status it ends with.
+                raise pending
             time.sleep(0.005)
     except _StageAbort as exc:
         abort = exc
+        close_unstarted()
     except BaseException:
-        _shutdown([process for index, process in enumerate(started) if index not in ended])
+        _shutdown([process for index, process in enumerate(started) if index not in groups_ended])
+        close_unstarted()
         raise
-    # Leaders already reaped in the loop had their group ended there; the rest are ended now.
-    problems += _shutdown([process for index, process in enumerate(started) if index not in ended])
+    # Leaders whose group was ended in the loop are left alone; the rest are ended now, within
+    # one shared grace period.
+    problems += _shutdown([process for index, process in enumerate(started) if index not in groups_ended])
     every_drain = [drain for stream_drains in drains for drain in stream_drains.values()]
     for drain in every_drain:
         drain.join(5)
@@ -1263,7 +1317,11 @@ def _run_stage_plan(repo, out, plan, timeout, retain_bytes, cancel):
 
     Returns (stage records, plan summary fields, abort or None). An aborted stage carries the
     statuses of the segments that started and is not a failed stage: failed_stages lists only the
-    stages that ran to a non-zero end, so it is empty for every aborted plan.
+    stages that ran to a non-zero end, so it is empty for every aborted plan. The limit is the
+    limit of the whole plan: a stage whose turn comes after it passed never starts, is recorded as
+    skipped and ends the plan as an abort of 124. A failed stage keeps its own status and exit
+    code when the limit passes after it: the stages that follow it are skipped as its dependents,
+    and the plan stays failed with that code instead of turning into the abort of 124.
     """
     started_at = time.monotonic()
     deadline = None if timeout is None else started_at + timeout
@@ -1274,6 +1332,10 @@ def _run_stage_plan(repo, out, plan, timeout, retain_bytes, cancel):
         argvs = [stage['argv']] if shape == 'argv' else stage['pipe']
         record = {'index': position, shape: [list(argv) for argv in argvs] if shape == 'pipe'
                   else list(argvs[0])}
+        if (abort is None and deadline is not None and time.monotonic() >= deadline
+                and (not records or records[-1]['exit_code'] == 0)):
+            # The turn of this stage came after the limit passed: nothing of it starts.
+            abort = _StageAbort('timed out: the %s second limit passed' % timeout, 124)
         if abort is not None or (records and records[-1]['exit_code'] != 0):
             # A dependent of an aborted or failed stage never starts.
             record.update({'status': 'skipped', 'exit_code': None, 'segments': []})
