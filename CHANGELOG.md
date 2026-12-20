@@ -1,5 +1,15 @@
 # 版本记录
 
+## 0.8.2 — 2026-12-20
+
+本条补记 `0.8.1` 发布说明（PR #26，发布提交 `3383dc4`，合并 `9ea205c1`）之后合入 main 的变更（PR #25、PR #27、PR #28），只记已合并的代码与文档事实。`0.8.1` 已收集的证据以 `3383dc4` 为冻结基线；`0.8.2` 的安装与验收结果尚未产生，待安装完成后另行补记。
+
+- 受限阶段管道（PR #25；pcfw #12 首期受限 A）：v2 `run` 新增 `--stages <file>` 结构化阶段/管道，阶段为直接 argv 或单层管道 `{"pipe": [[argv], ...]}`，runner 不经 shell 包装直接并发 exec 各段，按声明顺序收齐逐段退出状态，汇总码取首个非零（信号终止记 128+signum）；任一段非零或被信号终止即该阶段失败，依赖它的后续阶段记 `skipped` 不执行。fail-closed 预检在创建输出目录、启动任何段之前校验完整计划（白名单可执行程序与参数模式；fd 脚本路径与 shebang 解释器在链接链每一级按 casefold 归一后判定），中段 `/bin/bash` 整条拒绝且首段无副作用。捕获流持续排空并留存首尾（默认每流 65536 字节，`--retain-bytes` 可调），记录字节数、截断标记与 raw sha256，`verify_check` 对截断流一律不通过；收尾按 SIGTERM→最多 2 秒→SIGKILL 终止受管进程组，启动失败 127、超时 124，清理失败原因保留在 `abort.reason`。`result.json` 记 `plan{sha256, stage_count, status, failed_stages, exit_code}` 与 `stages[...]`，`verify_check(..., stages_file=)` 重算整份计划，只拒绝与记录不一致的改写；`V2_RESULT_FIELDS` 扩展，旧 v2 结果兼容读取，默认行为（直接 argv / `--steps` / `--template`）与记录格式未改。`docs/SPEC.md`、`docs/EXECUTION.md`、`docs/TOOLS.md`、`docs/COMPATIBILITY.md`、`WORKFLOW.md`、`README.md` 同步，`tests/test_v2_stages.py` 新增 35 项，`tests/test_v2_docs.py` 新增 2 项（受限阶段文档契约、README 测试计数对照 unittest 实际发现数）；合并后测试由 371 项增至 408 项。
+- 阶段等待、时限与取消的竞态修复（PR #27；pcfw #25；合并 `6ab5fee6`，提交 `c92b220`、`b63c09d`、`6005bf3`、`c1e7b16`）：等待循环改为每轮先读总时限与取消信号、再回收已退出段的状态然后判定，段在时限或取消之前已退出但尚未被回收时不再误记 `aborted`；`--timeout` 统一为整个阶段计划的总时限，到期后不再启动新段或新阶段；段间因时限或取消中止时，关闭父进程为未启动段保留的管道读端。`tests/test_v2_stages.py` 由 35 项增至 51 项。完整语义与边界记法见下方 `0.8.1` 条目内的「阶段计划的总时限」一条（该条由本 PR 写入，本条不重复展开）。
+- 阶段计划总时限的评审 follow-up（PR #28；pcfw #25 两轴 R2 复评的 Low A/B/D 与 Note；合并 `27d47d4c`，提交 `cf3ba7e`）：只改文档、docstring/注释与测试，实现与已发布行为不变。取消落在非末阶段回收窗口、时限落在阶段级检查之后首段启动之前这两个窄窗口的记法写入 `docs/TOOLS.md` 与下方 `0.8.1` 条目内的 follow-up 一条，并各补一项确定性用例；新增取消段间、启动失败段间两项 fd 回归。`tests/test_v2_stages.py` 由 51 项增至 55 项。
+- 打包与升级路径：VERSION 递增至 `0.8.2`。当前受管文件白名单仍为 39 个，测试 428 项（`tests/` 下测试函数数，与 README 一致；`0.8.1` 版本号递增的验证时点为 371 项）；`scripts/install.py` 与 `scripts/workflow_rules.json` 在上述各 PR 中未改。`0.8.2` 的全新安装、由旧版本升级与两机共享安装的实际结果尚未验证，待安装完成后补记。
+- 验证记录（devbox，Python 3.14，2026-12-20）：定向运行 `tests.test_v2_docs`、`tests.test_v11_docs`、`tests.test_install`、`tests.test_cli_help`、`tests.test_pr1_tools` 共 83 项，全部通过，耗时约 34 秒（`0.8.1` 验证时点的 81 项加上 PR #25 在 `tests/test_v2_docs.py` 新增的 2 项）。VERSION 递增后的第一遍运行有 2 项失败（`test_install_ships_glossary_and_check_matches_marker`、`test_upgrade_from_072_26_file_layout_keeps_the_old_copy_as_backup`），原因是断言写死了 `INSTALLED 0.8.1`，而检出现在报 `INSTALLED 0.8.2`；本提交把 `tests/test_install.py` 里对当前检出断言的 3 处版本号（连同 2 行注释）同步为 `0.8.2` 后通过，未增减测试函数。全量 428 项未在本机重跑，由 CI 给出。`0.8.2` 的全新安装、由旧版本升级与两机共享安装的实际安装结果仍待安装后补记（见上一条）。
+
 ## 0.8.1 — 2026-12-19
 
 本条补记 `0.8.0` 发布说明定稿之后合入 main 的变更（PR #20–#24、PR #27 及其评审 follow-up），只记已合并的代码与文档事实。`0.8.1` 的安装与验收结果尚未产生，待安装完成后另行补记。
