@@ -991,7 +991,10 @@ class RestrictedStageTests(unittest.TestCase):
         ``met_at_start()`` runs right after the real start, so the first round reads the limit or
         the signal as pending. The poll of that round then waits for the real end and reports it:
         the segment ran past the limit, exited, and the reap of the round that saw the limit takes
-        its status. Met on every run instead of by timing.
+        its status. Met on every run instead of by timing. ``Segment.poll()`` waits for the real
+        end without a limit, so the fixture is only for segments that end on their own (a short
+        sleep or a quick exit): with a long-running or hung segment the test hangs instead of
+        timing out.
         """
         real_popen = subprocess.Popen
 
@@ -1026,6 +1029,24 @@ class RestrictedStageTests(unittest.TestCase):
         clock = _Clock()
         return [self.patch_exit_before_reap(lambda: setattr(clock, 'passed', True)),
                 mock.patch.object(evidence, 'time', clock)]
+
+    def limit_before_first_segment(self):
+        """The runner's clock passes the limit after the plan took its start time and the check of
+        the first stage read it, so the check before its first segment is the first to see it.
+
+        The stage was entered, so nothing of it starts: the first segment reads the limit, not the
+        stage-level check that would have recorded the stage as skipped.
+        """
+        class Clock(_Clock):
+            reads = 0
+
+            def monotonic(self):
+                self.reads += 1
+                if self.reads >= 3:
+                    self.passed = True
+                return _Clock.monotonic(self)
+
+        return [mock.patch.object(evidence, 'time', Clock())]
 
     def test_a_segment_still_running_when_the_limit_is_read_aborts_the_stage_as_124(self):
         code, out, record = self.run_in_process(
@@ -1202,6 +1223,54 @@ class RestrictedStageTests(unittest.TestCase):
         self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']], [0])
         self.verify(out, head='current')
 
+    def test_a_dependent_is_recorded_aborted_when_the_signal_lands_in_the_reap_window_of_its_predecessor(self):
+        # The cancel lands in the window of an earlier stage: that stage keeps its completed
+        # record, and the dependent is not skipped but aborted before any segment starts, with
+        # the 127 placeholder; the runner ends by the signal and verify refuses the aborted plan.
+        def signal_now():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        marker = self.path('signal-reap-marker')
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('exit', '0', '0.3'), self.tool('touch', marker)], self.path('dependent-at-signal-reap'),
+                patches=[self.patch_exit_before_reap(signal_now)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (143, 143, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'cancelled by signal 15', 'signal': signal.SIGTERM})
+        self.assertEqual(record['plan']['failed_stages'], [])
+        first, second = record['stages']
+        self.assertEqual((first['status'], first['exit_code'], [segment['returncode'] for segment in first['segments']]),
+                         ('completed', 0, [0]))
+        self.assertEqual((second['status'], [(segment['returncode'], segment['pid']) for segment in second['segments']]),
+                         ('aborted', [(127, None)]))
+        self.assertEqual((out / second['segments'][0]['stderr']).read_bytes(),
+                         b'[evidence runner] segment 1 never started: cancelled by signal 15\n')
+        self.assertFalse(marker.exists(), 'the dependent never ran after the signal')
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
+    def test_a_limit_read_before_the_first_segment_records_the_stage_aborted_with_a_placeholder(self):
+        # The limit lands after the stage-level check and before the first segment: the stage is
+        # recorded as aborted with its segment never started (127, no pid), not as skipped; the
+        # plan ends as 124, nothing starts and verify refuses the aborted result.
+        marker = self.path('limit-before-first-segment-marker')
+        code, out, record = self.run_in_process(
+            [self.tool('touch', marker)], self.path('limit-before-first-segment'),
+            patches=self.limit_before_first_segment(), timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'timed out: the 5 second limit passed', 'signal': None})
+        self.assertEqual(record['plan']['failed_stages'], [])
+        stage = record['stages'][0]
+        self.assertEqual((stage['status'], [(segment['returncode'], segment['pid']) for segment in stage['segments']]),
+                         ('aborted', [(127, None)]))
+        self.assertEqual((out / stage['segments'][0]['stderr']).read_bytes(),
+                         b'[evidence runner] segment 1 never started: timed out: the 5 second limit passed\n')
+        self.assertFalse(marker.exists(), 'no process started')
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
     def test_a_failed_stage_keeps_its_code_when_the_limit_passes_before_its_dependent(self):
         # The failure code comes first: the limit that passes afterwards does not turn the plan
         # into the abort of 124; the dependent is skipped either way.
@@ -1237,6 +1306,42 @@ class RestrictedStageTests(unittest.TestCase):
             self.assertEqual((code, record['plan']['status']), (124, 'aborted'))
         self.assertLessEqual(open_descriptors(), before,
                              'the read end of the pipe waiting for the second segment is closed')
+
+    def count_open_descriptors(self):
+        return len(os.listdir('/dev/fd'))
+
+    def test_a_signal_met_between_pipe_segments_leaks_no_descriptor(self):
+        # The same read end is closed when a cancelling signal stops the stage between two segments.
+        def signal_now():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        before = self.count_open_descriptors()
+        for _ in range(2):
+            exited = mock.patch.object(evidence, '_exit_by_signal')
+            with exited as exit_by_signal:
+                code, _out, record = self.run_in_process(
+                    [{'pipe': [self.tool('emit', 'x'), self.tool('sleep', '30')]}], self.path('signal-between-starts'),
+                    patches=[self.patch_at_start(signal_now)])
+            exit_by_signal.assert_called_once_with(signal.SIGTERM)
+            self.assertEqual((code, record['plan']['status']), (143, 'aborted'))
+        self.assertLessEqual(self.count_open_descriptors(), before,
+                             'the read end of the pipe waiting for the second segment is closed')
+
+    def test_a_start_failure_between_pipe_segments_leaks_no_descriptor(self):
+        # And when the next segment cannot start: its read end is closed on the OSError path too.
+        broken = self.repo / 'tools' / 'not-executable'
+        broken.write_text('not a program\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'broken')
+        self.commit_config({'trusted_executables': [sys.executable, str(broken)], 'templates': {}})
+        before = self.count_open_descriptors()
+        for _ in range(2):
+            code, _out, record = self.run_in_process(
+                [{'pipe': [self.tool('sleep', '30'), [str(broken)], self.tool('upper')]}],
+                self.path('start-failure-between-starts'))
+            self.assertEqual((code, record['plan']['status']), (127, 'aborted'))
+        self.assertLessEqual(self.count_open_descriptors(), before,
+                             'the read end of the pipe waiting for the segment that could not start is closed')
 
     def test_second_signal_during_the_grace_period_keeps_the_abort_record(self):
         out = self.path('out')

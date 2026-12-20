@@ -1044,9 +1044,10 @@ def _shutdown(processes):
     problems = []
     taken = set()
     for process in processes:
-        # A leader whose status a judging round already took is signalled by its pid as well: its
-        # group may still hold background children the segment left, and a group that is gone
-        # answers ESRCH, which ends the wait instead of failing the run.
+        # A leader whose status a judging round already took is signalled by its process group as
+        # well (os.killpg; a segment starts a session, so the pgid is the leader pid): its group
+        # may still hold background children the segment left, and a group that is gone answers
+        # ESRCH, which ends the wait instead of failing the run.
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
@@ -1165,10 +1166,9 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     plan: no segment starts once it passed. Each round of the wait reads the limit and a
     cancelling signal first and takes the statuses of the segments that already exited next, and a
     limit that passed or a signal that is held aborts only a stage with a segment still running
-    after that: the segment ran after the limit passed or after the signal arrived, whatever it
-    does before the cleanup takes its status: the stage is recorded by the statuses the reap of
-    that round takes, so a segment found exited there counts as ended even though the limit passed
-    or the signal arrived after the previous round. A stage whose every segment ended is recorded
+    after that, whatever it does before the cleanup takes its status. A stage whose segments the
+    reap of that round finds exited is recorded by their statuses, even though the limit passed or
+    the signal arrived after the previous round. A stage whose every segment ended is recorded
     by its statuses and a signal seen afterwards only ends the runner. A cancelling signal is
     raised by cancel.check() inside the try, so the shutdown below always holds every started
     segment and is itself never interrupted: a signal that arrives meanwhile waits for the next
