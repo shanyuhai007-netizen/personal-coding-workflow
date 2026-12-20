@@ -100,6 +100,19 @@ def alive(pid):
     return True
 
 
+class _Clock:
+    """The runner's clock: real time, then far past every deadline once ``passed`` is set."""
+
+    def __init__(self):
+        self.passed = False
+
+    def monotonic(self):
+        return time.monotonic() + (3600 if self.passed else 0)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class RestrictedStageTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -809,6 +822,129 @@ class RestrictedStageTests(unittest.TestCase):
                 patches=[mock.patch.object(evidence, '_shutdown', shutdown_signalled)])
         exit_by_signal.assert_called_once_with(signal.SIGTERM)
         self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+
+    # Issue #25 leftover: the wait loop judged the deadline and a cancelling signal before it took
+    # the statuses of the segments that had already exited, so a finished stage read as aborted
+    # (124 or 128+signal) and verify_check refused a check that had passed.
+
+    def patch_segments(self, after_poll):
+        """Patch Popen so a stage segment hides for one poll the exit its real poll found.
+
+        The segment really runs and really exits. The runner is told once that it still runs, and
+        ``after_poll(status)`` runs with the status the real poll found. The runner's next deadline
+        or cancel decision therefore falls after the exit and before it took the status: the window
+        of the race, met on every run instead of by timing.
+        """
+        real_popen = subprocess.Popen
+
+        class Segment:
+            def __init__(self, process):
+                self.process, self.hidden, self.pid = process, None, process.pid
+
+            def poll(self):
+                if self.hidden is not None:
+                    status, self.hidden = self.hidden, None
+                    return status
+                status = self.process.poll()
+                after_poll(status)
+                if status is not None:
+                    self.hidden, status = status, None
+                return status
+
+            @property
+            def returncode(self):
+                # The status stays hidden until the next poll takes it or the cleanup waits.
+                return None if self.hidden is not None else self.process.returncode
+
+            def wait(self, timeout=None):
+                self.hidden = None
+                return self.process.wait(timeout=timeout)
+
+            def __getattr__(self, name):
+                return getattr(self.process, name)
+
+        def popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            # Only a stage segment starts a session; git and other calls keep the real Popen.
+            return Segment(process) if kwargs.get('start_new_session') else process
+
+        return mock.patch.object(evidence.subprocess, 'Popen', popen)
+
+    def test_a_deadline_seen_after_every_segment_exited_keeps_the_completed_record(self):
+        clock = _Clock()
+
+        def exit_seen(status):
+            if status is not None:
+                clock.passed = True
+
+        code, out, record = self.run_in_process(
+            [self.tool('emit', 'x')], self.path('exited-before-deadline'),
+            patches=[self.patch_segments(exit_seen), mock.patch.object(evidence, 'time', clock)], timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+        self.assertNotIn('abort', record)
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']], [0])
+        self.verify(out, head='current')
+
+    def test_a_signal_in_the_unpolled_window_keeps_the_completed_record_and_exits_by_it(self):
+        def exit_seen(status):
+            if status is not None:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('emit', 'x')], self.path('exited-before-signal'), patches=[self.patch_segments(exit_seen)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (0, 0, 'completed'))
+        self.assertNotIn('abort', record)
+        self.verify(out, head='current')
+
+    def test_a_deadline_seen_while_a_segment_still_runs_still_aborts_as_124(self):
+        clock = _Clock()
+
+        def still_running(status):
+            if status is None:
+                clock.passed = True
+
+        def exit_seen(status):
+            if status is not None:
+                clock.passed = True
+
+        patches = [self.patch_segments(still_running), mock.patch.object(evidence, 'time', clock)]
+        code, out, record = self.run_in_process(
+            [self.tool('sleep', '30')], self.path('live-at-deadline'), patches=patches, timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'timed out: the 5 second limit passed', 'signal': None})
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [-int(signal.SIGTERM)])
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+        self.assert_gone(record, 'live-at-deadline')
+        # A neighbour that already exited keeps its own status; the one still running ends the stage.
+        patches = [self.patch_segments(exit_seen), mock.patch.object(evidence, 'time', _Clock())]
+        code, _out, record = self.run_in_process(
+            [{'pipe': [self.tool('emit', 'x'), self.tool('sleep', '30')]}], self.path('pipe-live-at-deadline'),
+            patches=patches, timeout=5)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (124, 124, 'aborted'))
+        self.assertEqual([segment['returncode'] for segment in record['stages'][0]['segments']],
+                         [0, -int(signal.SIGTERM)])
+        self.assert_gone(record, 'pipe-live-at-deadline')
+
+    def test_a_signal_while_a_segment_still_runs_still_aborts_and_exits_by_it(self):
+        def still_running(status):
+            if status is None:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('sleep', '30')], self.path('live-at-signal'), patches=[self.patch_segments(still_running)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (143, 143, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'cancelled by signal 15', 'signal': signal.SIGTERM})
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+        self.assert_gone(record, 'live-at-signal')
 
     def test_second_signal_during_the_grace_period_keeps_the_abort_record(self):
         out = self.path('out')

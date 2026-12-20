@@ -1158,7 +1158,11 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
 
     Returns (segment records, abort or None). Ordinary non-zero statuses are all collected before
     the stage is judged and no segment is killed at a first non-zero one; only a start failure,
-    the deadline or a cancelling signal ends segments early. A cancelling signal is raised by
+    the deadline or a cancelling signal ends segments early. Each round of the wait first takes the
+    statuses of the segments that already exited, and takes them again before a deadline or a
+    cancelling signal is carried out, so only a stage with a segment still running is aborted: one
+    whose every segment ended is recorded by its statuses and a signal seen afterwards only ends
+    the runner. A cancelling signal is raised by
     cancel.check() inside the try, so the shutdown below always holds every started segment and is
     itself never interrupted: a signal that arrives meanwhile waits for the next check.
     """
@@ -1168,6 +1172,17 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     problems = []
     read_fd = None
     last = len(argvs) - 1
+
+    def take_statuses():
+        """Reap the segments that exited since the last round and end the groups they left."""
+        for index, process in enumerate(started):
+            if index not in ended and process.poll() is not None:
+                ended.add(index)
+                # A finished leader may leave background children holding pipe ends: end its group now.
+                problem = _end_group(process.pid)
+                if problem is not None:
+                    problems.append(problem)
+
     try:
         for index, argv in enumerate(argvs):
             cancel.check()
@@ -1206,16 +1221,25 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
             drains.append(stream_drains)
             started.append(process)
         while failure is None and any(process.returncode is None for process in started):
-            cancel.check()
-            if deadline is not None and time.monotonic() >= deadline:
-                raise _StageAbort('timed out: the %s second limit passed' % timeout, 124)
-            for index, process in enumerate(started):
-                if index not in ended and process.poll() is not None:
-                    ended.add(index)
-                    # A finished leader may leave background children holding pipe ends: end its group now.
-                    problem = _end_group(process.pid)
-                    if problem is not None:
-                        problems.append(problem)
+            # Every round takes the statuses of the segments that already exited before anything is
+            # judged, so a stage that ended is never aborted by a deadline or signal seen afterwards.
+            take_statuses()
+            if len(ended) == len(started):
+                break
+            # Only a stage with a segment still running meets the deadline and a cancelling signal:
+            # a segment that ended in between is taken below before the decision is carried out.
+            pending = None
+            try:
+                cancel.check()
+            except _StageAbort as seen:
+                pending = seen
+            if pending is None and deadline is not None and time.monotonic() >= deadline:
+                pending = _StageAbort('timed out: the %s second limit passed' % timeout, 124)
+            if pending is not None:
+                take_statuses()
+                if len(ended) < len(started):
+                    raise pending
+                break
             time.sleep(0.005)
     except _StageAbort as exc:
         abort = exc
