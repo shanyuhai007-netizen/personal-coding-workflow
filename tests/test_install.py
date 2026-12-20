@@ -292,7 +292,7 @@ class WorkflowInstallTests(unittest.TestCase):
         install_result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode'],
                                         env=env, capture_output=True, text=True)
         self.assertEqual(install_result.returncode, 0, install_result.stderr)
-        self.assertIn('INSTALLED 0.8.1', install_result.stdout)
+        self.assertIn('INSTALLED 0.8.2', install_result.stdout)
         self.assertTrue((installed / 'GLOSSARY.md').is_file())
         marker = json.loads((installed / installer.MARKER).read_text())
         self.assertIn('GLOSSARY.md', marker['files'])
@@ -384,8 +384,8 @@ class WorkflowInstallTests(unittest.TestCase):
         self.assertEqual(self.strays(), [])
 
     def test_upgrade_from_072_26_file_layout_keeps_the_old_copy_as_backup(self):
-        # The install command run from the 0.8.1 checkout against the HOME holding the first 0.7.2
-        # layout: its marker lists 26 files the 0.8.1 list still carries, so the copy upgrades.
+        # The install command run from the 0.8.2 checkout against the HOME holding the first 0.7.2
+        # layout: its marker lists 26 files the 0.8.2 list still carries, so the copy upgrades.
         added = sorted(set(self.RELEASED_072_FILES) - set(self.RELEASED_072_FIRST_FILES))
         self.assertEqual((len(self.RELEASED_072_FIRST_FILES), len(added)), (26, 9))
         home = self.root / 'home'
@@ -397,9 +397,9 @@ class WorkflowInstallTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(SCRIPT), '--target', 'zcode'],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('INSTALLED 0.8.1', result.stdout)
+        self.assertIn('INSTALLED 0.8.2', result.stdout)
         marker = json.loads((installed / installer.MARKER).read_text())
-        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.1', 39))
+        self.assertEqual((marker['version'], len(marker['files'])), ('0.8.2', 39))
         self.assertEqual(sorted(marker['files']), sorted(installer.FILES))
         self.assertEqual(sorted(set(marker['files']) - set(old_marker['files'])),
                          sorted([*added, *FIRST_SHIPPED_IN_080]))
