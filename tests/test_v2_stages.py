@@ -1344,14 +1344,15 @@ class RestrictedStageTests(unittest.TestCase):
                 patches=self.limit_at_start(), timeout=5)
             self.assertEqual((code, record['plan']['status']), (124, 'aborted'))
         # Kept as <=, not ==: a serial unittest process can open or close unrelated descriptors
-        # between the probes; a leaked pipe end still raises the count above the baseline.
+        # between the probes; a leaked pipe end is usually detectable above the baseline, though
+        # an unrelated close in between can mask a single one.
         self.assertLessEqual(open_descriptors(), before,
                              'the read end of the pipe waiting for the second segment is closed')
 
     def count_open_descriptors(self):
         # Parent-level /dev/fd count; assertLessEqual against the baseline tolerates unrelated fd
-        # noise in the serial unittest process, while a leaked end still shows above the baseline.
-        # If tests ever run concurrently, filter by pipe type or take a per-run difference instead.
+        # noise in the serial unittest process, and a leaked end is usually detectable above the
+        # baseline. If tests ever run concurrently, filter by pipe type or take a per-run difference.
         return len(os.listdir('/dev/fd'))
 
     def test_a_signal_met_between_pipe_segments_leaks_no_descriptor(self):
@@ -1444,10 +1445,14 @@ class RestrictedStageTests(unittest.TestCase):
         cases = [
             ('final-out-pipe', [self.tool('sleep', '30')], 1,
              ['could not start'], 'segment 1 could not start'),
+            ('final-stderr-pipe', [self.tool('sleep', '30')], 2,
+             ['could not start'], 'segment 1 could not start'),
             ('pipeline-next-pipe', [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}], 1,
              ['could not start', 'never started'], 'segment 1 could not start'),
             ('pipeline-err-pipe', [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}], 2,
              ['could not start', 'never started'], 'segment 1 could not start'),
+            ('pipeline-second-final-out-pipe', [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}], 3,
+             ['started', 'could not start'], 'segment 2 could not start'),
             ('pipeline-second-final-err-pipe', [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}], 4,
              ['started', 'could not start'], 'segment 2 could not start'),
         ]
@@ -1528,6 +1533,9 @@ class RestrictedStageTests(unittest.TestCase):
 
                 self.addCleanup(cleanup_leftover)
                 self.assertEqual(len(calls), fail_at, 'the injected _Drain.start() call was reached')
+                for drain in calls:
+                    if drain.ident is not None:
+                        self.assertFalse(drain.is_alive(), '%s: the started drain was joined' % label)
                 self.assertEqual((code, record['exit_code'], record['plan']['status']),
                                  (125, 125, 'aborted'))
                 self.assertEqual(record['abort'],
@@ -1545,6 +1553,240 @@ class RestrictedStageTests(unittest.TestCase):
                                      label + ': a drain read end or carried stdin leaked')
                 with self.assertRaisesRegex(ValueError, 'aborted run'):
                     self.verify(out, head='current')
+
+    def test_a_drain_start_failure_covers_pipeline_read_fds_started_drains_and_base_exceptions(self):
+        # The non-final segment of a pipeline carries the next pipe's read end in read_fd; a drain
+        # whose start raises after the thread started has ident set and must be joined, not have
+        # its read end closed again; a non-OSError BaseException takes the same outer cleanup but
+        # is not turned into a 125 result by the Exception handler. A drain that is slow to finish
+        # is joined before the runner error escapes, so dropping that join leaves it alive here.
+        error = RuntimeError('cannot start drain thread')
+
+        def capture_processes():
+            real_popen = subprocess.Popen
+            processes = []
+
+            def popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                if kwargs.get('start_new_session'):
+                    processes.append(process)
+                return process
+
+            return processes, mock.patch.object(evidence.subprocess, 'Popen', popen)
+
+        def cleanup_processes(processes):
+            for process in processes:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+
+        with self.subTest(case='pipeline-nonfinal-drain'):
+            before = self.count_open_descriptors()
+            processes, popen_patch = capture_processes()
+            calls, drain_patch = self.patch_drain_start_failure(1, error)
+            code, out, record = self.run_in_process(
+                [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}],
+                self.path('pipeline-nonfinal-drain-failure'), patches=[popen_patch, drain_patch])
+            cleanup_processes(processes)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+            self.assertEqual(record['abort'],
+                             {'reason': "runner error in stage 1: RuntimeError('cannot start drain thread')",
+                              'signal': None})
+            self.assertEqual(record['stages'][0]['segments'], [])
+            self.assertEqual(len(processes), 1, 'the second segment never started')
+            self.assertIsNotNone(processes[0].poll())
+            self.assertFalse(alive(processes[0].pid))
+            self.assert_group_gone(processes[0].pid, 'pipeline-nonfinal-drain')
+            self.assertLessEqual(self.count_open_descriptors(), before,
+                                 'the carried read_fd and drain read end were closed')
+            with self.assertRaisesRegex(ValueError, 'aborted run'):
+                self.verify(out, head='current')
+
+        with self.subTest(case='ident-set-drain'):
+            before = self.count_open_descriptors()
+            processes, popen_patch = capture_processes()
+            real_start = evidence._Drain.start
+            calls = []
+
+            def start_then_raise(drain):
+                calls.append(drain)
+                real_start(drain)
+                raise error
+
+            drain_patch = mock.patch.object(evidence._Drain, 'start', start_then_raise)
+            code, out, record = self.run_in_process(
+                [self.tool('sleep', '30')], self.path('ident-set-drain-failure'),
+                patches=[popen_patch, drain_patch])
+            cleanup_processes(processes)
+            self.assertEqual(len(calls), 1)
+            self.assertIsNotNone(calls[0].ident, 'the drain thread started before the error')
+            self.assertFalse(calls[0].is_alive(), 'the started drain was joined')
+            self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+            self.assertEqual(record['abort'],
+                             {'reason': "runner error in stage 1: RuntimeError('cannot start drain thread')",
+                              'signal': None})
+            self.assertEqual(record['stages'][0]['segments'], [])
+            self.assertEqual(len(processes), 1)
+            self.assertIsNotNone(processes[0].poll())
+            self.assertFalse(alive(processes[0].pid))
+            self.assert_group_gone(processes[0].pid, 'ident-set-drain')
+            self.assertLessEqual(self.count_open_descriptors(), before,
+                                 'no descriptor was closed twice or leaked')
+            with self.assertRaisesRegex(ValueError, 'aborted run'):
+                self.verify(out, head='current')
+
+        with self.subTest(case='base-exception'):
+            class DrainBaseFailure(BaseException):
+                pass
+
+            before = self.count_open_descriptors()
+            processes, popen_patch = capture_processes()
+            calls, drain_patch = self.patch_drain_start_failure(1, DrainBaseFailure('not an Exception'))
+            out = self.path('base-exception-drain-failure')
+            with self.assertRaises(DrainBaseFailure):
+                self.run_in_process([self.tool('sleep', '30')], out, patches=[popen_patch, drain_patch])
+            cleanup_processes(processes)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(out.exists(), 'the failed run leaves no half-written output directory')
+            self.assertEqual(len(processes), 1)
+            self.assertIsNotNone(processes[0].poll())
+            self.assertFalse(alive(processes[0].pid))
+            self.assert_group_gone(processes[0].pid, 'base-exception')
+            self.assertLessEqual(self.count_open_descriptors(), before,
+                                 'no descriptor leaked on the escape')
+
+        with self.subTest(case='delayed-drain-join'):
+            real_run = evidence._Drain.run
+
+            def delayed_run(drain):
+                time.sleep(0.5)
+                return real_run(drain)
+
+            processes, popen_patch = capture_processes()
+            calls, drain_patch = self.patch_drain_start_failure(2, error)
+            code, _out, record = self.run_in_process(
+                [self.tool('sleep', '30')], self.path('delayed-drain-failure'),
+                patches=[popen_patch, drain_patch, mock.patch.object(evidence._Drain, 'run', delayed_run)])
+            cleanup_processes(processes)
+            self.assertEqual(len(calls), 2)
+            self.assertIsNotNone(calls[0].ident)
+            self.assertFalse(calls[0].is_alive(), 'the started drain was joined before the error escaped')
+            self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+            self.assertEqual(record['abort'],
+                             {'reason': "runner error in stage 1: RuntimeError('cannot start drain thread')",
+                              'signal': None})
+
+    def test_a_runner_error_merges_cleanup_problems_and_live_drains_into_the_abort_reason(self):
+        # The outer BaseException cleanup of _run_stage keeps the problems returned by _shutdown
+        # and a drain still alive after the bounded join, and the 125 runner error reports them
+        # after its own reason; the plan stays fail-closed and the process is still ended.
+        error = RuntimeError('cannot start drain thread')
+
+        def capture_processes():
+            real_popen = subprocess.Popen
+            processes = []
+
+            def popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                if kwargs.get('start_new_session'):
+                    processes.append(process)
+                return process
+
+            return processes, mock.patch.object(evidence.subprocess, 'Popen', popen)
+
+        def cleanup_processes(processes):
+            for process in processes:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+
+        with self.subTest(case='shutdown-problem'):
+            before = self.count_open_descriptors()
+            processes, popen_patch = capture_processes()
+            real_shutdown = evidence._shutdown
+
+            def shutdown_with_problem(started):
+                return real_shutdown(started) + ['synthetic cleanup problem']
+
+            calls, drain_patch = self.patch_drain_start_failure(1, error)
+            code, out, record = self.run_in_process(
+                [self.tool('sleep', '30')], self.path('runner-error-shutdown-problem'),
+                patches=[popen_patch, drain_patch,
+                         mock.patch.object(evidence, '_shutdown', shutdown_with_problem)])
+            cleanup_processes(processes)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+            self.assertEqual(record['abort'], {
+                'reason': "runner error in stage 1: RuntimeError('cannot start drain thread'); "
+                          'a segment process group could not be ended: synthetic cleanup problem',
+                'signal': None})
+            self.assertEqual(record['plan']['failed_stages'], [])
+            self.assertEqual((record['stages'][0]['status'], record['stages'][0]['exit_code'],
+                              record['stages'][0]['segments']), ('aborted', None, []))
+            self.assertEqual(len(processes), 1)
+            self.assertIsNotNone(processes[0].poll())
+            self.assertFalse(alive(processes[0].pid))
+            self.assert_group_gone(processes[0].pid, 'shutdown-problem')
+            self.assertLessEqual(self.count_open_descriptors(), before)
+            with self.assertRaisesRegex(ValueError, 'aborted run'):
+                self.verify(out, head='current')
+
+        with self.subTest(case='live-drain'):
+            before = self.count_open_descriptors()
+            release = threading.Event()
+            real_run = evidence._Drain.run
+            real_join = evidence._Drain.join
+
+            def blocked_run(drain):
+                release.wait(10)
+                return real_run(drain)
+
+            def short_join(drain, timeout=None):
+                return real_join(drain, 0.05)
+
+            processes, popen_patch = capture_processes()
+            calls, drain_patch = self.patch_drain_start_failure(2, error)
+            try:
+                code, out, record = self.run_in_process(
+                    [self.tool('sleep', '30')], self.path('runner-error-live-drain'),
+                    patches=[popen_patch, drain_patch,
+                             mock.patch.object(evidence._Drain, 'run', blocked_run),
+                             mock.patch.object(evidence._Drain, 'join', short_join)])
+                self.assertEqual(len(calls), 2)
+                self.assertIsNotNone(calls[0].ident)
+                self.assertEqual((code, record['exit_code'], record['plan']['status']), (125, 125, 'aborted'))
+                self.assertEqual(record['abort'], {
+                    'reason': "runner error in stage 1: RuntimeError('cannot start drain thread'); "
+                              'a captured stream stayed open after every segment ended: a program '
+                              'left the managed process group',
+                    'signal': None})
+                self.assertEqual(record['stages'][0]['segments'], [])
+                self.assertEqual(len(processes), 1)
+                self.assertIsNotNone(processes[0].poll())
+                self.assertFalse(alive(processes[0].pid))
+                self.assert_group_gone(processes[0].pid, 'live-drain')
+                self.assertTrue(calls[0].is_alive(), 'the stuck drain was still alive when reported')
+                with self.assertRaisesRegex(ValueError, 'aborted run'):
+                    self.verify(out, head='current')
+            finally:
+                release.set()
+                for drain in calls:
+                    if drain.ident is not None:
+                        real_join(drain, 5)
+            self.assertLessEqual(self.count_open_descriptors(), before, 'the released drain closed its read end')
 
     def test_second_signal_during_the_grace_period_keeps_the_abort_record(self):
         out = self.path('out')

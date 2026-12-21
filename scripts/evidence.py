@@ -1172,9 +1172,14 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     by its statuses; a cancelling signal seen afterwards does not change that stage's record.
     The next stage, if its turn comes after the signal, reads the cancellation before starting
     any segment and is recorded aborted with a 127 placeholder (stages after it are skipped);
-    when no stage follows, the signal only ends the runner. A cancelling signal is raised by
-    cancel.check() inside the try, so the shutdown below always holds every started segment and
-    is itself never interrupted: a signal that arrives meanwhile waits for the next check.
+    when no stage follows, the signal only ends the runner. Inside a stage the signal is read
+    before the limit; at a stage boundary _run_stage_plan checks the limit first, so when the
+    limit has passed and a signal is held at the same time the next stage is recorded skipped as
+    timed out (plan 124) while the runner still exits by the held signal. A cancelling signal is
+    raised by cancel.check() inside the try, so the shutdown below always holds every started
+    segment and is itself never interrupted: a signal that arrives meanwhile waits for the next
+    check. A cleanup problem or a drain still alive after an escaped exception stays attached to
+    that exception and is merged after its runner-error reason.
     """
     started, drains, clocks, ended, groups_ended = [], [], [], set(), set()
     live_drains = []
@@ -1296,11 +1301,25 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     except _StageAbort as exc:
         abort = exc
         close_unstarted()
-    except BaseException:
-        _shutdown([process for index, process in enumerate(started) if index not in groups_ended])
+    except BaseException as exc:
+        cleanup_problems = _shutdown(
+            [process for index, process in enumerate(started) if index not in groups_ended])
         close_unstarted()
         for drain in live_drains:
             drain.join(5)
+        cleanup_reasons = []
+        if any(drain.is_alive() for drain in live_drains):
+            cleanup_reasons.append('a captured stream stayed open after every segment ended: a program '
+                                   'left the managed process group')
+        if cleanup_problems:
+            cleanup_reasons.append('a segment process group could not be ended: '
+                                   + '; '.join(cleanup_problems))
+        if cleanup_reasons:
+            # The plan turns the exception into a 125 runner error; keep cleanup facts with it.
+            try:
+                exc._stage_cleanup_reasons = cleanup_reasons
+            except (AttributeError, TypeError):
+                pass
         raise
     # Leaders whose group was ended in the loop are left alone; the rest are ended now, within
     # one shared grace period.
@@ -1348,7 +1367,10 @@ def _run_stage_plan(repo, out, plan, timeout, retain_bytes, cancel):
     limit of the whole plan: a stage whose turn comes after it passed never starts, is recorded as
     skipped and ends the plan as an abort of 124. A failed stage keeps its own status and exit
     code when the limit passes after it: the stages that follow it are skipped as its dependents,
-    and the plan stays failed with that code instead of turning into the abort of 124.
+    and the plan stays failed with that code instead of turning into the abort of 124. At a
+    stage boundary the limit is checked before cancellation is read: when both are due, the next
+    stage is recorded skipped with exit_code None and segments [], the plan aborts as timed out
+    with 124, and the runner still exits by the held cancelling signal.
     """
     started_at = time.monotonic()
     deadline = None if timeout is None else started_at + timeout
@@ -1372,7 +1394,11 @@ def _run_stage_plan(repo, out, plan, timeout, retain_bytes, cancel):
             except Exception as exc:
                 # _run_stage ended its groups before anything escaped it: the run keeps the evidence
                 # collected so far and ends as an aborted plan instead of an uncaught error.
-                segments, abort = [], _StageAbort('runner error in stage %d: %r' % (position, exc), 125)
+                reason = 'runner error in stage %d: %r' % (position, exc)
+                cleanup_reasons = getattr(exc, '_stage_cleanup_reasons', None)
+                if cleanup_reasons:
+                    reason = '%s; %s' % (reason, '; '.join(cleanup_reasons))
+                segments, abort = [], _StageAbort(reason, 125)
             if abort is not None:
                 record.update({'status': 'aborted', 'exit_code': None, 'segments': segments})
             else:
