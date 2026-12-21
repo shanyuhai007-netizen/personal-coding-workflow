@@ -10,6 +10,7 @@ whole-plan preflight, and plan/result binding. Fixtures are controlled tools (a 
 run through a whitelisted interpreter with a script path), never ``python3 -c``.
 """
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -1031,22 +1032,23 @@ class RestrictedStageTests(unittest.TestCase):
                 mock.patch.object(evidence, 'time', clock)]
 
     def limit_before_first_segment(self):
-        """The runner's clock passes the limit after the plan took its start time and the check of
-        the first stage read it, so the check before its first segment is the first to see it.
+        """The runner's clock passes the limit at the call site of the first stage's _run_stage.
 
-        The stage was entered, so nothing of it starts: the first segment reads the limit, not the
-        stage-level check that would have recorded the stage as skipped.
+        The plan took its start time and the stage-level check read the limit before that call, so
+        the check before the first segment is the first to see it. Injecting by call site keeps the
+        window independent of how many monotonic reads the plan takes earlier: extra reads before
+        the stage keep it targeting this window, and removing the segment check lets the segment
+        start and fails the test on its placeholder assertion.
         """
-        class Clock(_Clock):
-            reads = 0
+        clock = _Clock()
+        real_run_stage = evidence._run_stage
 
-            def monotonic(self):
-                self.reads += 1
-                if self.reads >= 3:
-                    self.passed = True
-                return _Clock.monotonic(self)
+        def run_stage(*args, **kwargs):
+            clock.passed = True
+            return real_run_stage(*args, **kwargs)
 
-        return [mock.patch.object(evidence, 'time', Clock())]
+        return [mock.patch.object(evidence, '_run_stage', run_stage),
+                mock.patch.object(evidence, 'time', clock)]
 
     def test_a_segment_still_running_when_the_limit_is_read_aborts_the_stage_as_124(self):
         code, out, record = self.run_in_process(
@@ -1251,6 +1253,43 @@ class RestrictedStageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'aborted run'):
             self.verify(out, head='current')
 
+    def test_stages_after_the_aborted_stage_are_skipped_when_the_signal_lands_in_the_first_reap_window(self):
+        # With three stages the cancel lands in the first stage's reap window: stage 1 keeps its
+        # completed record, the immediately following stage is aborted before any segment starts
+        # with the 127 placeholder, and the stage after it is skipped because the abort already
+        # holds. The runner ends by the signal once and verify refuses the aborted plan.
+        def signal_now():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        marker_two, marker_three = self.path('signal-reap-marker-2'), self.path('signal-reap-marker-3')
+        exited = mock.patch.object(evidence, '_exit_by_signal')
+        with exited as exit_by_signal:
+            code, out, record = self.run_in_process(
+                [self.tool('exit', '0', '0.3'), self.tool('touch', marker_two), self.tool('touch', marker_three)],
+                self.path('three-stage-at-signal-reap'),
+                patches=[self.patch_exit_before_reap(signal_now)])
+        exit_by_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((code, record['exit_code'], record['plan']['status']), (143, 143, 'aborted'))
+        self.assertEqual(record['abort'], {'reason': 'cancelled by signal 15', 'signal': signal.SIGTERM})
+        self.assertEqual(record['plan']['failed_stages'], [])
+        first, second, third = record['stages']
+        self.assertEqual([stage['status'] for stage in record['stages']],
+                         ['completed', 'aborted', 'skipped'])
+        self.assertEqual((first['exit_code'], [segment['returncode'] for segment in first['segments']]),
+                         (0, [0]))
+        self.assertEqual((second['status'], second['exit_code'],
+                          [(segment['returncode'], segment['pid']) for segment in second['segments']]),
+                         ('aborted', None, [(127, None)]))
+        self.assertEqual((out / second['segments'][0]['stderr']).read_bytes(),
+                         b'[evidence runner] segment 1 never started: cancelled by signal 15\n')
+        self.assertEqual((third['status'], third['exit_code'], third['segments']),
+                         ('skipped', None, []))
+        self.assertFalse(marker_two.exists(), 'the aborted stage never started its segment')
+        self.assertFalse(marker_three.exists(), 'the skipped stage never ran')
+        self.assertEqual([name for name in os.listdir(out) if name.startswith('stage-3')], [])
+        with self.assertRaisesRegex(ValueError, 'aborted run'):
+            self.verify(out, head='current')
+
     def test_a_limit_read_before_the_first_segment_records_the_stage_aborted_with_a_placeholder(self):
         # The limit lands after the stage-level check and before the first segment: the stage is
         # recorded as aborted with its segment never started (127, no pid), not as skipped; the
@@ -1304,10 +1343,15 @@ class RestrictedStageTests(unittest.TestCase):
                 [{'pipe': [self.tool('emit', 'x'), self.tool('sleep', '30')]}], self.path('limit-between-starts'),
                 patches=self.limit_at_start(), timeout=5)
             self.assertEqual((code, record['plan']['status']), (124, 'aborted'))
+        # Kept as <=, not ==: a serial unittest process can open or close unrelated descriptors
+        # between the probes; a leaked pipe end still raises the count above the baseline.
         self.assertLessEqual(open_descriptors(), before,
                              'the read end of the pipe waiting for the second segment is closed')
 
     def count_open_descriptors(self):
+        # Parent-level /dev/fd count; assertLessEqual against the baseline tolerates unrelated fd
+        # noise in the serial unittest process, while a leaked end still shows above the baseline.
+        # If tests ever run concurrently, filter by pipe type or take a per-run difference instead.
         return len(os.listdir('/dev/fd'))
 
     def test_a_signal_met_between_pipe_segments_leaks_no_descriptor(self):
@@ -1342,6 +1386,165 @@ class RestrictedStageTests(unittest.TestCase):
             self.assertEqual((code, record['plan']['status']), (127, 'aborted'))
         self.assertLessEqual(self.count_open_descriptors(), before,
                              'the read end of the pipe waiting for the segment that could not start is closed')
+
+    def assert_group_gone(self, pid, label):
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                return
+            if time.monotonic() >= deadline:
+                self.fail('%s: process group %d is still alive' % (label, pid))
+            time.sleep(0.05)
+
+    def patch_pipe_fault(self, fail_at, error):
+        """Make the given os.pipe() call in the evidence runner raise ``error`` instead.
+
+        The proxy replaces only the runner's os reference, so pipes opened inside subprocess.Popen
+        (and any other module) keep the real os.pipe; the injected call is deterministic.
+        """
+        real_os = evidence.os
+
+        class OsProxy:
+            def __init__(self):
+                self.calls = 0
+
+            def pipe(self):
+                self.calls += 1
+                if self.calls == fail_at:
+                    raise error
+                return real_os.pipe()
+
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+        proxy = OsProxy()
+        return proxy, mock.patch.object(evidence, 'os', proxy)
+
+    def patch_drain_start_failure(self, fail_at, error):
+        """Make the given _Drain.start() call raise ``error`` instead of starting its thread."""
+        real_start = evidence._Drain.start
+        calls = []
+
+        def start(drain):
+            calls.append(drain)
+            if len(calls) == fail_at:
+                raise error
+            return real_start(drain)
+
+        return calls, mock.patch.object(evidence._Drain, 'start', start)
+
+    def test_a_pipe_failure_while_starting_segments_closes_allocated_ends_and_aborts(self):
+        # The start loop creates the not-final next pipe, the final out pipe and the err pipe in
+        # that order. When a later os.pipe() fails (EMFILE here), every end the round allocated
+        # and the read end carried as stdin must be closed, started segments ended within the
+        # bounded shutdown, and the stage recorded aborted with a start failure (127), never done.
+        error = OSError(errno.EMFILE, 'Too many open files')
+        cases = [
+            ('final-out-pipe', [self.tool('sleep', '30')], 1,
+             ['could not start'], 'segment 1 could not start'),
+            ('pipeline-next-pipe', [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}], 1,
+             ['could not start', 'never started'], 'segment 1 could not start'),
+            ('pipeline-err-pipe', [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}], 2,
+             ['could not start', 'never started'], 'segment 1 could not start'),
+            ('pipeline-second-final-err-pipe', [{'pipe': [self.tool('sleep', '30'), self.tool('upper')]}], 4,
+             ['started', 'could not start'], 'segment 2 could not start'),
+        ]
+        for label, plan, fail_at, kinds, subject in cases:
+            with self.subTest(case=label):
+                before = self.count_open_descriptors()
+                proxy, patch = self.patch_pipe_fault(fail_at, error)
+                code, out, record = self.run_in_process(
+                    plan, self.path('pipe-failure-' + label), patches=[patch])
+                self.assertEqual(proxy.calls, fail_at, 'the injected os.pipe() call was reached')
+                self.assertEqual((code, record['exit_code'], record['plan']['status']),
+                                 (127, 127, 'aborted'))
+                self.assertEqual(record['abort'],
+                                 {'reason': '%s: %s' % (subject, error), 'signal': None})
+                self.assertEqual(record['plan']['failed_stages'], [])
+                stage = record['stages'][0]
+                self.assertEqual((stage['status'], stage['exit_code']), ('aborted', None))
+                segments = stage['segments']
+                self.assertEqual(len(segments), len(kinds))
+                if kinds == ['started', 'could not start']:
+                    self.assertGreater(segments[0]['pid'], 0)
+                    self.assertEqual(segments[0]['returncode'], -int(signal.SIGTERM))
+                else:
+                    self.assertEqual([(segment['returncode'], segment['pid']) for segment in segments],
+                                     [(127, None)] * len(segments))
+                reason = str(error)
+                if 'never started' in kinds:
+                    stderr = ('[evidence runner] segment 2 never started: segment 1 could not start: %s\n'
+                              % reason).encode()
+                    self.assertEqual((out / segments[1]['stderr']).read_bytes(), stderr)
+                if kinds[-1] == 'could not start':
+                    number = len(kinds)
+                    stderr = ('[evidence runner] segment %d could not start: %s\n' % (number, reason)).encode()
+                    self.assertEqual((out / segments[-1]['stderr']).read_bytes(), stderr)
+                self.assertLessEqual(self.count_open_descriptors(), before,
+                                     label + ': a pipe end allocated this round leaked')
+                for pid in self.pids(record):
+                    self.assertFalse(alive(pid), '%s: pid %d still alive' % (label, pid))
+                    self.assert_group_gone(pid, label)
+                with self.assertRaisesRegex(ValueError, 'aborted run'):
+                    self.verify(out, head='current')
+
+    def test_a_drain_start_failure_ends_the_registered_segment_and_closes_unstarted_ends(self):
+        # Popen succeeded and a drain may already be started when a later _Drain.start() raises.
+        # The process must already be registered for the bounded shutdown and reaped, the read end
+        # of every drain that never started must be closed, started drains joined, and the run
+        # must fail explicitly as a runner error (125) instead of a completed stage.
+        error = RuntimeError('cannot start drain thread')
+        for fail_at, label in ((1, 'first-drain'), (2, 'second-drain')):
+            with self.subTest(case=label):
+                before = self.count_open_descriptors()
+                calls, drain_patch = self.patch_drain_start_failure(fail_at, error)
+                real_popen = subprocess.Popen
+                processes = []
+
+                def popen(*args, **kwargs):
+                    process = real_popen(*args, **kwargs)
+                    if kwargs.get('start_new_session'):
+                        processes.append(process)
+                    return process
+
+                popen_patch = mock.patch.object(evidence.subprocess, 'Popen', popen)
+                code, out, record = self.run_in_process(
+                    [self.tool('sleep', '30')], self.path('drain-failure-' + label),
+                    patches=[popen_patch, drain_patch])
+
+                def cleanup_leftover():
+                    for process in processes:
+                        if process.poll() is None:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                            try:
+                                process.wait(timeout=5)
+                            except OSError:
+                                pass
+
+                self.addCleanup(cleanup_leftover)
+                self.assertEqual(len(calls), fail_at, 'the injected _Drain.start() call was reached')
+                self.assertEqual((code, record['exit_code'], record['plan']['status']),
+                                 (125, 125, 'aborted'))
+                self.assertEqual(record['abort'],
+                                 {'reason': 'runner error in stage 1: RuntimeError(\'cannot start drain thread\')',
+                                  'signal': None})
+                self.assertEqual(record['plan']['failed_stages'], [])
+                stage = record['stages'][0]
+                self.assertEqual((stage['status'], stage['exit_code'], stage['segments']),
+                                 ('aborted', None, []))
+                self.assertEqual(len(processes), 1)
+                self.assertIsNotNone(processes[0].poll(), 'the started segment was ended and reaped')
+                self.assertFalse(alive(processes[0].pid), '%s: segment pid still alive' % label)
+                self.assert_group_gone(processes[0].pid, label)
+                self.assertLessEqual(self.count_open_descriptors(), before,
+                                     label + ': a drain read end or carried stdin leaked')
+                with self.assertRaisesRegex(ValueError, 'aborted run'):
+                    self.verify(out, head='current')
 
     def test_second_signal_during_the_grace_period_keeps_the_abort_record(self):
         out = self.path('out')

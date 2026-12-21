@@ -1169,12 +1169,15 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     after that, whatever it does before the cleanup takes its status. A stage whose segments the
     reap of that round finds exited is recorded by their statuses, even though the limit passed or
     the signal arrived after the previous round. A stage whose every segment ended is recorded
-    by its statuses and a signal seen afterwards only ends the runner. A cancelling signal is
-    raised by cancel.check() inside the try, so the shutdown below always holds every started
-    segment and is itself never interrupted: a signal that arrives meanwhile waits for the next
-    check.
+    by its statuses; a cancelling signal seen afterwards does not change that stage's record.
+    The next stage, if its turn comes after the signal, reads the cancellation before starting
+    any segment and is recorded aborted with a 127 placeholder (stages after it are skipped);
+    when no stage follows, the signal only ends the runner. A cancelling signal is raised by
+    cancel.check() inside the try, so the shutdown below always holds every started segment and
+    is itself never interrupted: a signal that arrives meanwhile waits for the next check.
     """
     started, drains, clocks, ended, groups_ended = [], [], [], set(), set()
+    live_drains = []
     abort = None
     failure = None
     problems = []
@@ -1216,12 +1219,20 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
                 raise _StageAbort('timed out: the %s second limit passed' % timeout, 124)
             final = index == last
             prefix = 'stage-%d.seg-%d' % (position, index + 1)
-            next_read = next_write = out_read = out_write = None
-            if not final:
-                next_read, next_write = os.pipe()
-            if final:
-                out_read, out_write = os.pipe()
-            err_read, err_write = os.pipe()
+            next_read = next_write = out_read = out_write = err_read = err_write = None
+            try:
+                if not final:
+                    next_read, next_write = os.pipe()
+                if final:
+                    out_read, out_write = os.pipe()
+                err_read, err_write = os.pipe()
+            except OSError as exc:
+                failure = exc
+                close_unstarted(err_read, err_write, out_read, out_write, next_read, next_write)
+                break
+            except BaseException:
+                close_unstarted(err_read, err_write, out_read, out_write, next_read, next_write)
+                raise
             clocks.append(time.time())
             try:
                 process = subprocess.Popen(
@@ -1244,10 +1255,24 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
             stream_drains = {'stderr': _Drain(err_read, out / (prefix + '.stderr.log'), retain_bytes)}
             if final:
                 stream_drains['stdout'] = _Drain(out_read, out / (prefix + '.stdout.log'), retain_bytes)
-            for drain in stream_drains.values():
-                drain.start()
-            drains.append(stream_drains)
+            # Register the process before starting its drains: a drain that fails to start still
+            # leaves this running segment to end and reap, and its unhanded read end to close.
             started.append(process)
+            try:
+                for drain in stream_drains.values():
+                    drain.start()
+                    live_drains.append(drain)
+            except BaseException:
+                for drain in stream_drains.values():
+                    if drain in live_drains:
+                        continue
+                    if drain.ident is not None:
+                        # The drain did start and its run owns the read end.
+                        live_drains.append(drain)
+                    else:
+                        os.close(drain.read_fd)
+                raise
+            drains.append(stream_drains)
         while failure is None and any(process.returncode is None for process in started):
             # The limit and a cancelling signal are read before the statuses of this round, so a
             # segment found running below ran after the limit passed or after the signal arrived.
@@ -1274,6 +1299,8 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     except BaseException:
         _shutdown([process for index, process in enumerate(started) if index not in groups_ended])
         close_unstarted()
+        for drain in live_drains:
+            drain.join(5)
         raise
     # Leaders whose group was ended in the loop are left alone; the rest are ended now, within
     # one shared grace period.
