@@ -1500,9 +1500,9 @@ class RestrictedStageTests(unittest.TestCase):
         # The process must already be registered for the bounded shutdown and reaped, the read end
         # of every drain that never started must be closed, started drains joined, and the run
         # must fail explicitly as a runner error (125) instead of a completed stage.
-        error = RuntimeError('cannot start drain thread')
         for fail_at, label in ((1, 'first-drain'), (2, 'second-drain')):
             with self.subTest(case=label):
+                error = RuntimeError('cannot start drain thread')
                 before = self.count_open_descriptors()
                 calls, drain_patch = self.patch_drain_start_failure(fail_at, error)
                 real_popen = subprocess.Popen
@@ -1519,7 +1519,7 @@ class RestrictedStageTests(unittest.TestCase):
                     [self.tool('sleep', '30')], self.path('drain-failure-' + label),
                     patches=[popen_patch, drain_patch])
 
-                def cleanup_leftover():
+                def cleanup_leftover(processes):
                     for process in processes:
                         if process.poll() is None:
                             try:
@@ -1531,7 +1531,7 @@ class RestrictedStageTests(unittest.TestCase):
                             except OSError:
                                 pass
 
-                self.addCleanup(cleanup_leftover)
+                self.addCleanup(cleanup_leftover, processes)
                 self.assertEqual(len(calls), fail_at, 'the injected _Drain.start() call was reached')
                 for drain in calls:
                     if drain.ident is not None:
@@ -1643,7 +1643,7 @@ class RestrictedStageTests(unittest.TestCase):
                 joined.append(drain)
                 return real_join(drain, timeout)
 
-            self.addCleanup(lambda: [drain.join(5) for drain in calls if drain.ident is not None])
+            self.addCleanup(lambda calls=calls: [drain.join(5) for drain in calls if drain.ident is not None])
             self.addCleanup(cleanup_processes, processes)
             drain_patch = mock.patch.object(evidence._Drain, 'start', start_then_raise)
             code, out, record = self.run_in_process(

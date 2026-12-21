@@ -1367,12 +1367,17 @@ def _run_stage_plan(repo, out, plan, timeout, retain_bytes, cancel):
     statuses of the segments that started and is not a failed stage: failed_stages lists only the
     stages that ran to a non-zero end, so it is empty for every aborted plan. The limit is the
     limit of the whole plan: a stage whose turn comes after it passed never starts, is recorded as
-    skipped and ends the plan as an abort of 124. A failed stage keeps its own status and exit
-    code when the limit passes after it: the stages that follow it are skipped as its dependents,
-    and the plan stays failed with that code instead of turning into the abort of 124. At a
-    stage boundary the limit is checked before cancellation is read: when both are due, the next
-    stage is recorded skipped with exit_code None and segments [], the plan aborts as timed out
-    with 124, and the runner still exits by the held cancelling signal.
+    skipped and, when every earlier stage exited 0 and the plan has not already aborted, ends the
+    plan as an abort of 124. A failed stage keeps its own status and exit code when the limit
+    passes after it: the stages that follow it are skipped as its dependents, and the plan stays
+    failed with that code instead of turning into the abort of 124; a plan that already aborted
+    likewise keeps its abort and exit code. At a stage boundary the limit is checked before
+    cancellation is read: when both are due and no earlier stage failed and the plan has not
+    already aborted, the next stage is recorded skipped with exit_code None and segments [], the
+    plan aborts as timed out with 124, and the runner still exits by the held cancelling signal;
+    when an earlier stage failed or the plan already aborted, that failure or abort and its exit
+    code stand and the next stage is recorded skipped while the runner still exits by the held
+    cancelling signal.
     """
     started_at = time.monotonic()
     deadline = None if timeout is None else started_at + timeout
