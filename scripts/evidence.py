@@ -1173,13 +1173,15 @@ def _run_stage(repo, out, position, argvs, retain_bytes, deadline, timeout, canc
     The next stage, if its turn comes after the signal, reads the cancellation before starting
     any segment and is recorded aborted with a 127 placeholder (stages after it are skipped);
     when no stage follows, the signal only ends the runner. Inside a stage the signal is read
-    before the limit; at a stage boundary _run_stage_plan checks the limit first, so when the
-    limit has passed and a signal is held at the same time the next stage is recorded skipped as
-    timed out (plan 124) while the runner still exits by the held signal. A cancelling signal is
-    raised by cancel.check() inside the try, so the shutdown below always holds every started
-    segment and is itself never interrupted: a signal that arrives meanwhile waits for the next
-    check. A cleanup problem or a drain still alive after an escaped exception stays attached to
-    that exception and is merged after its runner-error reason.
+    before the limit; at a stage boundary _run_stage_plan checks the limit first, so when every
+    earlier stage exited 0 and the limit has passed while a signal is held at the same time the
+    next stage is recorded skipped as timed out (plan 124) while the runner still exits by the
+    held signal; when an earlier stage failed or the plan already aborted, that failure or abort
+    and its exit code stand instead. A cancelling signal is raised by cancel.check() inside the
+    try, so the shutdown below always holds every started segment and is itself never
+    interrupted: a signal that arrives meanwhile waits for the next check. A cleanup problem or
+    a drain still alive after an escaped exception stays attached to that exception and is
+    merged after its runner-error reason.
     """
     started, drains, clocks, ended, groups_ended = [], [], [], set(), set()
     live_drains = []
